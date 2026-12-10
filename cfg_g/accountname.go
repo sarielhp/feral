@@ -60,6 +60,25 @@ func IsReservedAccountName(name string) bool {
 	return false
 }
 
+// accountKey is the one comparison key for an account's name: the fold
+// Lookup matches by, lower-cased. Every account-name comparison in the
+// sync and merge code goes through it, so "Work" and "work" -- a case-only
+// rename of the same account -- are the one account there as everywhere
+// else. The spelling written out is this machine's; the key only decides
+// what matches what.
+func accountKey(name string) string { return strings.ToLower(name) }
+
+// hasAccountName reports whether names holds name, matched by accountKey.
+func hasAccountName(names []string, name string) bool {
+	key := accountKey(name)
+	for _, n := range names {
+		if accountKey(n) == key {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckNewAccountName validates name and checks that it identifies no other
 // account: not its name, display name or alias, since Lookup accepts all
 // three. self is the index of the account being renamed, or -1 for a new one.

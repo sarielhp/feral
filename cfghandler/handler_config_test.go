@@ -388,3 +388,64 @@ func TestHandleConfigSetGetReset_SaveLocations(t *testing.T) {
 		t.Errorf("after reset the locations are %v, want the default pair", got)
 	}
 }
+
+// `config set editor` takes a whole command line: the program goes to
+// editor, the rest to editor_args, exactly.
+func TestHandleConfigSetGetReset_Editor(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.json")
+	fc := &cfg_g.FileConfig{Accounts: &[]cfg_acc.AccountConfig{{Name: "a", Type: "jmap"}}}
+	if err := cfg_g.SaveConfigFile(configPath, fc); err != nil {
+		t.Fatal(err)
+	}
+	config := &cfg_g.Config{Accounts: *fc.Accounts, Paths: cfg_g.Paths{ConfigDir: tmpDir}}
+
+	if err := HandleConfigSet(io.Discard, config, "editor", `emacs -nw -q --eval "(setq x 1)"`); err != nil {
+		t.Fatal(err)
+	}
+	onDisk, err := cfg_g.LoadConfigFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantArgs := []string{"-nw", "-q", "--eval", "(setq x 1)"}
+	if onDisk.Editor != "emacs" || !slices.Equal(onDisk.EditorArgs, wantArgs) {
+		t.Errorf("saved editor %q %q, want emacs %q", onDisk.Editor, onDisk.EditorArgs, wantArgs)
+	}
+	var out bytes.Buffer
+	if err := HandleConfigGet(&out, config, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(out.String()); got != `emacs -nw -q --eval '(setq x 1)'` {
+		t.Errorf("config get editor = %q", got)
+	}
+
+	// A program alone has no arguments: the old ones do not linger.
+	if err := HandleConfigSet(io.Discard, config, "editor", "vim"); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg_g.EditorWords(config); !slices.Equal(got, []string{"vim"}) {
+		t.Errorf("after set editor vim, runs %q", got)
+	}
+	if onDisk, _ = cfg_g.LoadConfigFile(configPath); onDisk.Editor != "vim" || len(onDisk.EditorArgs) != 0 {
+		t.Errorf("saved %q %q, want vim with no args", onDisk.Editor, onDisk.EditorArgs)
+	}
+
+	for _, bad := range []string{"", "   ", `emacs "unclosed`} {
+		if err := HandleConfigSet(io.Discard, config, "editor", bad); err == nil {
+			t.Errorf("set editor %q was accepted", bad)
+		}
+	}
+	if got := cfg_g.EditorWords(config); !slices.Equal(got, []string{"vim"}) {
+		t.Errorf("a refused set changed the editor to %q", got)
+	}
+
+	if err := HandleConfigReset(io.Discard, config, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg_g.EditorWords(config); !slices.Equal(got, cfg_g.DefaultEditor()) {
+		t.Errorf("after unset, runs %q, want the default", got)
+	}
+	if onDisk, _ = cfg_g.LoadConfigFile(configPath); onDisk.Editor != "" || onDisk.EditorArgs != nil {
+		t.Errorf("unset left %q %q on disk", onDisk.Editor, onDisk.EditorArgs)
+	}
+}

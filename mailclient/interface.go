@@ -15,6 +15,57 @@ import (
 // non-interactive process cannot perform.
 var ErrInteractiveAuthRequired = errors.New("account needs re-authentication")
 
+// ErrMessageGone reports that a message a change named no longer exists on
+// the server. A backend returns it where the server says so; a caller that
+// was only finishing a removal may take it as done.
+var ErrMessageGone = errors.New("the message no longer exists on the server")
+
+// ErrSendOutcomeUnknown wraps a send failure after which the server may have
+// sent the message all the same: it failed (a 5xx other than 503) or its
+// answer was unreadable at the step that sends. Sending it again may deliver
+// it twice, so an outbox flush holds such a message for the user instead.
+// Failures of the transport itself (a reset, a timeout after connecting) are
+// recognised by the caller and need no wrapping.
+var ErrSendOutcomeUnknown = errors.New("the server may have sent the message; its answer was lost")
+
+// ServerMayHaveActed reports whether an HTTP status answering a request that
+// sends means the server may have acted: a 5xx, except 503, which says it
+// did not.
+func ServerMayHaveActed(status int) bool { return status >= 500 && status != 503 }
+
+// CopyIndexer is a backend whose copy is a new message with an ID of its
+// own -- Outlook's: Graph's /copy answers with the new message. It indexes
+// each copy under the destination itself, from that answer, including when
+// the batch partly failed. CheckingMailClient, which knows only the
+// originals' IDs, does not index them there: it used to, so the destination
+// listed the original, and deleting or moving "the copy" from there acted on
+// the original until the folder was listed again.
+type CopyIndexer interface {
+	IndexesCopies()
+}
+
+// IndexesCopies reports whether c's copies carry IDs of their own that the
+// backend indexes itself, looking through the CheckingMailClient and
+// ReadOnlyMailClient decorators: a direct type assertion on the outermost
+// client misses a backend nested under either, which is how a checking
+// client over a checking client ended up indexing the originals.
+func IndexesCopies(c MailClient) bool {
+	for c != nil {
+		if _, ok := c.(CopyIndexer); ok {
+			return true
+		}
+		switch v := c.(type) {
+		case *CheckingMailClient:
+			c = v.Delegate
+		case *ReadOnlyMailClient:
+			c = v.Delegate
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // Role interfaces — consumers depend on the smallest relevant one.
 //
 // A folder is a label.Folder wherever one is passed in or handed back, so a
@@ -125,6 +176,31 @@ type EmailSearcher interface {
 	SearchEmails(query string, limit int) ([]email.ID, error)
 }
 
+// ConversationFinder asks the server for candidates for a conversation
+// view: the server's own thread of one message, and recent mail with one
+// person. Candidates only: a server thread groups mail its own way (Gmail
+// by subject, for one), so the caller still decides membership with the
+// header rule over the union of the cache and these refs. Returning a
+// message's folder with its ID lets the caller prefetch and cache the
+// bodies it does not hold yet. Both methods are reads: they pass through
+// the read-only decorator unchanged, and a backend with no server thread
+// to ask (mbox, whose cache is the whole file) answers with no candidates
+// and no error.
+type ConversationFinder interface {
+	// ConversationCandidates returns the server thread of id: every
+	// message the server groups with it, in any folder, as ID/folder
+	// refs. An ID the server no longer holds answers ErrMessageGone.
+	ConversationCandidates(ctx context.Context, id email.ID) ([]cfg_acc.MessageFolderRef, error)
+	// RecentWith returns, newest first as the backend ranks them, at
+	// most limit messages received at or after since: messages from
+	// addr, and messages from one of own addressed to addr (To, Cc or
+	// Bcc). A limit of zero or less means the backend's own bound. The
+	// caller re-checks sender, recipients and date over the returned
+	// bodies, so a backend may answer a superset its search language
+	// can express.
+	RecentWith(ctx context.Context, addr string, own []string, since time.Time, limit int) ([]cfg_acc.MessageFolderRef, error)
+}
+
 // EmailWriter is the mutating side of message handling: move, copy, mark read
 // or unread, return to the inbox, and upload a new message.
 type EmailWriter interface {
@@ -136,6 +212,13 @@ type EmailWriter interface {
 	// server-side read state treats it as a no-op, and the local read cache
 	// remains the record.
 	MarkAsUnread(messageIDs []email.ID) error
+	// SetFlagged sets or clears the star/flag on messages: Gmail's STARRED
+	// label, JMAP's $flagged keyword, Outlook's flag status. A backend
+	// that has no flags (mbox), or is read-only by construction (IMAP),
+	// refuses with an unsupported error. A batch that partly succeeds
+	// reports a *PartialMoveError naming the messages it refused, as a
+	// move does: everything else got the flag state asked for.
+	SetFlagged(messageIDs []email.ID, flagged bool) error
 	MoveToInbox(messageIDs []email.ID, source label.Folder) error
 	UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID, error)
 	// DeleteMessages permanently deletes messages, bypassing the trash. It
@@ -224,9 +307,12 @@ type ConfigProvider interface {
 	Config() *cfg_g.Config
 }
 
-// BackendInfo exposes backend identity.
+// BackendInfo exposes backend identity and what the backend declares about
+// itself. BackendType is identity (display, account comparison); behaviour
+// branches on Capabilities, never on the name.
 type BackendInfo interface {
 	BackendType() string
+	Capabilities() Capabilities
 }
 
 // Reader is everything that cannot change server state.
@@ -241,6 +327,7 @@ type Reader interface {
 	LabelReader
 	EmailFetcher
 	EmailSearcher
+	ConversationFinder
 	MessageAccessor
 	RuleReader
 	ConfigProvider

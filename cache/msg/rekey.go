@@ -1,7 +1,9 @@
 package msg
 
 import (
+	"errors"
 	"fmt"
+	"os"
 
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/dirlock"
@@ -25,6 +27,11 @@ type RekeyReport struct {
 // keeps it. from is not changed.
 func Rekey(from, to cachedir.Account, rename map[email.ID]email.ID) (RekeyReport, error) {
 	var rep RekeyReport
+	// An index that could not be read names no messages to carry; reporting
+	// zero carried would read as "nothing to copy", not as a failure.
+	if err := ensureLoaded(from.Path()); err != nil {
+		return rep, err
+	}
 	var ids []email.ID
 	ForEachID(from, func(id email.ID) bool {
 		ids = append(ids, id)
@@ -36,9 +43,12 @@ func Rekey(from, to cachedir.Account, rename map[email.ID]email.ID) (RekeyReport
 			rep.Dropped++
 			continue
 		}
-		decided, err := rekeyOne(from, to, id, newID)
+		carried, decided, err := rekeyOne(from, to, id, newID)
 		if err != nil {
 			return rep, fmt.Errorf("carrying %s: %w", id, err)
+		}
+		if !carried {
+			continue
 		}
 		rep.Carried++
 		if decided {
@@ -48,33 +58,43 @@ func Rekey(from, to cachedir.Account, rename map[email.ID]email.ID) (RekeyReport
 	return rep, nil
 }
 
-// rekeyOne copies one message, reporting whether it holds the user's decision.
-func rekeyOne(from, to cachedir.Account, id, newID email.ID) (bool, error) {
-	c := getCompact(from.Path(), id)
+// rekeyOne copies one message, reporting whether it was carried and holds the user's decision.
+func rekeyOne(from, to cachedir.Account, id, newID email.ID) (bool, bool, error) {
+	c, loadErr := getCompactErr(from.Path(), id)
+	if loadErr != nil {
+		return false, false, loadErr
+	}
 	if c == nil {
-		return false, nil
+		return false, false, nil
 	}
 	decided := c.Override != message_info.OverrideNone
 	raw, readErr := Read(from, id)
+	// A body that is there but cannot be read is not a missing body:
+	// treating every read error as "no body" would silently drop the
+	// message while reporting success. Only ErrNotExist carries the
+	// record-only-when-decided rule below.
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return false, false, readErr
+	}
 	if readErr != nil && !decided {
-		return false, nil
+		return false, false, nil
 	}
 	if err := setCompact(to.Path(), newID, *c); err != nil {
-		return decided, err
+		return false, decided, err
 	}
 	if readErr != nil {
-		return decided, nil
+		return true, decided, nil
 	}
 	p, err := lookupPath(to.Path(), newID)
 	if err != nil {
-		return decided, err
+		return true, decided, err
 	}
 	if err := dirlock.AtomicWrite(p, raw, 0600); err != nil {
-		return decided, err
+		return true, decided, err
 	}
 	summary, sumErr := ReadSummary(from, id)
 	if sumErr != nil {
-		return decided, nil
+		return true, decided, nil
 	}
-	return decided, StoreSummary(to, newID, summary)
+	return true, decided, StoreSummary(to, newID, summary)
 }

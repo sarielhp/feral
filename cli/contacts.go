@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"fmt"
+
 	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/contactsui"
 
@@ -24,11 +26,13 @@ func ContactsCmd(session *Session) clihelp.Command {
 			contactsListSubcmd(session),
 			contactsTUISubcmd(session),
 			contactsPickSubcmd(session),
+			contactsLookupSubcmd(session),
 			contactsSearchSubcmd(session),
 			contactsSuggestSubcmd(session),
 			contactsHarvestSubcmd(session),
 			contactsImportMuttSubcmd(session),
 			contactsSyncSubcmd(session),
+			contactsCheckSubcmd(session),
 			contactsPathSubcmd(session),
 		},
 		Examples: []clihelp.Example{
@@ -47,6 +51,7 @@ func ContactsCmd(session *Session) clihelp.Command {
 func contactsListSubcmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:            "list",
+		Aliases:         []string{"ls"},
 		Title:           "contacts list [filter]",
 		Description:     "List stored contacts and aliases.",
 		LongDescription: "List stored contacts and aliases with an optional substring filter.",
@@ -65,6 +70,16 @@ func contactsListSubcmd(session *Session) clihelp.Command {
 	}
 }
 
+// emitBookJSON loads the contact book and writes what selectRows picks from
+// it as JSON. A damaged book is an error, never an empty listing.
+func (s *Session) emitBookJSON(selectRows func(*contacts.Book) any) error {
+	book, err := contacts.LoadBook(contacts.DefaultPath(s.Config))
+	if err != nil {
+		return err
+	}
+	return s.emitJSON(selectRows(book))
+}
+
 // runContactsList lists stored contacts, applying an optional substring filter.
 // It backs both the bare `contacts` command and `contacts list`, which are the
 // same listing.
@@ -74,14 +89,95 @@ func runContactsList(session *Session, args []string) error {
 		filter = args[0]
 	}
 	if wantJSON() {
-		path := contacts.DefaultPath(session.Config)
-		book, err := contacts.LoadBook(path)
-		if err != nil {
-			return err
-		}
-		return session.emitJSON(contacts.Filter(book, filter))
+		return session.emitBookJSON(func(book *contacts.Book) any { return contacts.Filter(book, filter) })
 	}
 	return session.contacts().List(session.Config, filter)
+}
+
+var (
+	flagLookupLimit int
+	flagLookupAll   bool
+)
+
+func contactsLookupSubcmd(session *Session) clihelp.Command {
+	return clihelp.Command{
+		Name:        "lookup",
+		Aliases:     []string{"who"},
+		Title:       "contacts lookup <name>",
+		Description: "Show the contacts matching a name.",
+		LongDescription: "Show in full -- every address, alias, group, source and note -- the contacts that match " +
+			"<name>, a case-insensitive substring of a name, address, alias, group or note (several words must " +
+			"all match). Both the contact book and the addresses harvested from mail (`contacts harvest`) are " +
+			"searched; a harvested address a contact already has is not repeated. The best matches come first: " +
+			"an alias equal to <name>, then an alias it begins, then a name with a word it begins or an address " +
+			"it begins, then the rest; within each, the book before harvested addresses. At most ten are shown, " +
+			"with a note on stderr saying how many more matched; -n raises the limit, -a removes it. " +
+			"--json applies the same limit and prints no note.",
+		UsageLine: "feral contacts lookup [flags] <name>",
+		Parameters: []clihelp.Param{
+			{Name: "<name>", Description: "Text to look for; quote several words."},
+		},
+		Options: []clihelp.Option{
+			clihelp.Int(&flagLookupLimit, "-n, --limit <num>", contacts.DefaultLookupLimit, "Show at most this many contacts."),
+			clihelp.Bool(&flagLookupAll, "-a, --all", false, "Show every matching contact."),
+		},
+		Examples: []clihelp.Example{
+			{Line: "feral contacts lookup dror", Description: "The ten contacts best matching dror"},
+			{Line: "feral contacts lookup -a dror", Description: "Every contact matching dror"},
+			{Line: "feral contacts lookup -n 25 \"dave m\"", Description: "Up to 25 matching both words"},
+		},
+		Args: clihelp.ExactArgs(1),
+		Run: func(ctx *clihelp.Context) error {
+			limit := flagLookupLimit
+			if flagLookupAll {
+				limit = 0
+			} else if limit <= 0 {
+				return fmt.Errorf("--limit must be positive, got %d", limit)
+			}
+			if wantJSON() {
+				history, _ := contacts.LoadHistory(contacts.DefaultHistoryPath(session.Config))
+				return session.emitBookJSON(func(book *contacts.Book) any {
+					shown, _ := contacts.Lookup(book, history, ctx.Args[0], limit)
+					return append([]contacts.Contact{}, shown...)
+				})
+			}
+			return session.contacts().Lookup(session.Config, ctx.Args[0], limit)
+		},
+	}
+}
+
+var flagContactsCheckFix bool
+
+func contactsCheckSubcmd(session *Session) clihelp.Command {
+	return clihelp.Command{
+		Name:        "check",
+		Title:       "contacts check [--fix]",
+		Description: "Find and repair malformed contacts.",
+		LongDescription: "Check the contact book (contacts.json) for entries an import misread, and with --fix repair " +
+			"them there. Repaired: a name holding an address (\"Jo <jo@x.example>\" becomes \"Jo\"); two mutt aliases " +
+			"run together on one line, which left the first alias with the second's address (the first gets its own " +
+			"address back, and the second's alias goes to the contact holding its address); a list of addresses " +
+			"with no commas, read as one person who would get only the last address (it becomes a group under the " +
+			"same alias, and the misread contact is hidden); stray spaces or quotes around a name. Reported only, " +
+			"for you to fix in `contacts tui`: an address that does not parse, a contact with no address, and an " +
+			"alias that names two contacts. A repair to an imported contact is kept as your edit, beside what the " +
+			"source says, so the next import-mutt or sync does not bring the error back; fixing the source file as " +
+			"well is still worth doing. Each repair is made whole or not at all. Under --read-only or --dry-run, " +
+			"--fix shows what it would do and saves nothing.",
+		UsageLine: "feral contacts check [--fix]",
+		Args:      clihelp.NoArgs,
+		Options: []clihelp.Option{
+			clihelp.Bool(&flagContactsCheckFix, "--fix", false, "Repair what can be repaired, in contacts.json."),
+		},
+		Examples: []clihelp.Example{
+			{Line: "feral contacts check", Description: "Report malformed contacts"},
+			{Line: "feral contacts check --fix", Description: "Repair them"},
+			{Line: "feral --dry-run contacts check --fix", Description: "Show the repairs without saving"},
+		},
+		Run: func(_ *clihelp.Context) error {
+			return session.contacts().Check(session.Config, flagContactsCheckFix)
+		},
+	}
 }
 
 func contactsSearchSubcmd(session *Session) clihelp.Command {
@@ -101,12 +197,7 @@ func contactsSearchSubcmd(session *Session) clihelp.Command {
 		Args: clihelp.ExactArgs(1),
 		Run: func(ctx *clihelp.Context) error {
 			if wantJSON() {
-				path := contacts.DefaultPath(session.Config)
-				book, err := contacts.LoadBook(path)
-				if err != nil {
-					return err
-				}
-				return session.emitJSON(contacts.Search(book, ctx.Args[0]))
+				return session.emitBookJSON(func(book *contacts.Book) any { return contacts.Search(book, ctx.Args[0]) })
 			}
 			return session.contacts().Search(session.Config, ctx.Args[0])
 		},
@@ -244,7 +335,7 @@ func contactsPickSubcmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:        "pick",
 		Title:       "contacts pick",
-		Description: "Choose contacts full screen; print them on stdout.",
+		Description: "Pick contacts full screen; print to stdout.",
 		LongDescription: "Open a full-screen contacts picker on the terminal and print the chosen contacts on stdout, " +
 			"for other programs to use (a calendar invite, a script). The list is ranked as Tab-completion ranks it: " +
 			"stored contacts and aliases, then the addresses harvested from mail. Space marks, Enter chooses the " +
@@ -264,7 +355,7 @@ func contactsPickSubcmd(session *Session) clihelp.Command {
 		Examples: []clihelp.Example{
 			{Line: "feral contacts pick", Description: "Pick contacts; print Name <addr> per line"},
 			{Line: "feral contacts pick --format=json", Description: "Print the choice as JSON for a program"},
-			{Line: `feral contacts pick -p "a@x.org,b@y.org" --title "Invitees"`, Description: "Edit an existing list of invitees"},
+			{Line: `feral contacts pick -p "a@x.example,b@y.example" --title "Invitees"`, Description: "Edit an existing list of invitees"},
 			{Line: "feral contacts pick -1 -f addr", Description: "Choose one address"},
 		},
 		Run: func(_ *clihelp.Context) error {

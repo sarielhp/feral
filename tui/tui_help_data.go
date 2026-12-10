@@ -1,202 +1,127 @@
 package tui
 
-// The help tree's data: the keys of each screen, in the section that
-// describes it. A key that works on several screens is listed on each. The
-// overlay is never a flat wall of keys: the top level is these sections, and
-// each screen opens the section that describes it. TestHelp_RowsNameBoundKeys
-// fails when a row names a key that no handler answers to.
+// The literal half of the help index (tui_help_index.go): the keys of the
+// screens that still match literals rather than named actions -- compose,
+// the folder tree, the overlays and the prompts -- declared as data, in one
+// table. An entry linked to a named action (action set, linkGroup its keymap
+// group) shows that action's bound keys and runs in its group; a plain
+// literal shows the keys it was declared with and is documented, not run.
+// Every row of the old F1 pages lives here or as a named action, so nothing
+// the help listed before has disappeared: combined rows ("Reply / group /
+// to the list") are now one entry per action, and the fixed navigation keys
+// (Home, PgUp, the arrows) are literals on the screens that use them.
 
-// helpRow is one key binding: the key (or keys) and what they do.
-type helpRow struct {
-	keys string
-	desc string
+// literalHelp is one declared literal entry.
+type literalHelp struct {
+	screen, group, desc string
+	keys                []string // plain literal: keys as bubbletea spells them
+	cell                string   // plain literal: keys as shown, when DisplayKeys is not it
+	action, linkGroup   string   // linked entry: the named action and its group
 }
 
-// helpSection is one page of the help tree. Which screen opens which page is
-// decided by contextualHelpSection.
-type helpSection struct {
-	name string
-	desc string // the one line the section menu shows
-	rows []helpRow
+// literalHelpEntries are the literal screens' keys, grouped as the hierarchy
+// shows them.
+var literalHelpEntries = []literalHelp{
+	// Messages: the list's fixed navigation and view keys.
+	{screen: "Messages", group: "Navigation", desc: "Move down / up (arrows)", keys: []string{"up", "down"}},
+	{screen: "Messages", group: "Navigation", desc: "First / last email", keys: []string{"home", "end"}},
+	{screen: "Messages", group: "Navigation", desc: "Page up / down", keys: []string{"pgup", "pgdown"}},
+	{screen: "Messages", group: "Navigation", desc: "Prev / next email (split)", keys: []string{"left", "right"}},
+	{screen: "Messages", group: "Navigation", desc: "Scroll preview (split)", keys: []string{"up", "down"}},
+	{screen: "Messages", group: "Navigation", desc: "Unfold thread (10 rows) / fold", keys: []string{"tab"}},
+	{screen: "Messages", group: "Navigation", desc: "Toggle folder tree", keys: []string{"f", "F"}, cell: "f / F"},
+	{screen: "Messages", group: "Navigation", desc: "Back / forward a view", keys: []string{"shift+left", "shift+right"}, cell: "Shift+← / →"},
+	{screen: "Messages", group: "View", desc: "Save message (disk / label)", keys: []string{"f2"}},
+	{screen: "Messages", group: "View", desc: "Recent folders", keys: []string{"f8"}},
+	{screen: "Messages", group: "Tagging", desc: "Save tagged set / to mbox", keys: []string{";", "v", "x"}, cell: "; v / x"},
+	{screen: "Messages", group: "Tagging", desc: "Move tagged to acct:folder", keys: []string{";", "a"}, cell: "; a"},
+	{screen: "Messages", group: "Tagging", desc: "Move prompt: pick a folder below", keys: []string{"tab", "up", "down", "enter"}, cell: "Tab ↑/↓ Enter"},
+	{screen: "Messages", group: "Spam", desc: "Screener: new senders waiting", keys: []string{";", "n"}, cell: "; n"},
+	{screen: "Messages", group: "Spam", desc: "Approve sender (in Screener)", keys: []string{"y"}},
+	{screen: "Messages", group: "Spam", desc: "Block sender (in Screener)", keys: []string{"B"}},
+	{screen: "Messages", group: "Spam", desc: "Later: leave in Screener", keys: []string{"l"}},
+	// Reading: the open message's fixed navigation.
+	{screen: "Reading", group: "Navigation", desc: "Scroll the message (arrows)", keys: []string{"up", "down"}},
+	{screen: "Reading", group: "Navigation", desc: "Page the message", keys: []string{"pgup", "pgdown"}},
+	{screen: "Reading", group: "Navigation", desc: "Top / bottom", keys: []string{"home", "end"}},
+	{screen: "Reading", group: "Navigation", desc: "Prev / next email", keys: []string{"left", "right"}},
+	{screen: "Reading", group: "Navigation", desc: "Back to the list", keys: []string{"esc"}},
+	{screen: "Reading", group: "View", desc: "Save message (disk / label)", keys: []string{"f2"}},
+	{screen: "Reading", group: "View", desc: "Summarize email (LLM)", keys: []string{"f4"}},
+	{screen: "Reading", group: "View", desc: "Recent folders", keys: []string{"f8"}},
+	{screen: "Reading", group: "View", desc: "Previous / next view", keys: []string{"shift+left", "shift+right"}, cell: "Shift+← / →"},
+	// Compose: writing and sending, by literals in handleComposeKey.
+	{screen: "Compose", group: "Sending", desc: "Send email", keys: []string{"y"}},
+	{screen: "Compose", group: "Sending", desc: "Send later (ask when)", keys: []string{"ctrl+y"}},
+	{screen: "Compose", group: "Sending", desc: "Save draft & exit", keys: []string{"q", "esc"}, cell: "q / Esc"},
+	{screen: "Compose", group: "Sending", desc: "Save draft & exit", keys: []string{"ctrl+c"}, cell: "Ctrl+C"},
+	{screen: "Compose", group: "Sending", desc: "Discard draft", keys: []string{"x"}},
+	{screen: "Compose", group: "Editing", desc: "Edit To / Cc / Bcc", keys: []string{"t", "c", "b"}, cell: "t / c / b"},
+	{screen: "Compose", group: "Editing", desc: "Edit subject", keys: []string{"s"}},
+	{screen: "Compose", group: "Editing", desc: "Generate subject with LLM", keys: []string{"f4"}},
+	{screen: "Compose", group: "Editing", desc: "Draft a reply with the LLM", keys: []string{"ctrl+r"}},
+	{screen: "Compose", group: "Editing", desc: "Edit body ($EDITOR)", keys: []string{"e"}},
+	{screen: "Compose", group: "Editing", desc: "Complete recipient / next att.", keys: []string{"tab"}},
+	{screen: "Compose", group: "Attachments", desc: "Add / delete / view attachment", keys: []string{"a", "d", "v"}, cell: "a / d / v"},
+	{screen: "Compose", group: "Security", desc: "Sign this message (PGP)", keys: []string{"p"}},
+	{screen: "Compose", group: "Security", desc: "Encrypt this message (PGP)", keys: []string{"P"}},
+	{screen: "Compose", group: "Pickers", desc: "Pick recipients from contacts", keys: []string{"f5"}},
+	{screen: "Compose", group: "Pickers", desc: "Aliases — view, search, add", keys: []string{"f6"}},
+	{screen: "Compose", group: "Pickers", desc: "Choose sending account", keys: []string{"f3"}},
+	// Search: the list's search actions, linked to their bindings, plus the
+	// search prompt's own keys.
+	{screen: "Search", group: "Search", desc: "Search/filter emails", action: "search", linkGroup: groupList},
+	{screen: "Search", group: "Search", desc: "Only this list (or /list:<id>)", action: "filter_list", linkGroup: groupList},
+	{screen: "Search", group: "Search", desc: "Fuzzy search (every folder, this account)", action: "fuzzy_all", linkGroup: groupList},
+	{screen: "Search", group: "Search", desc: "Fuzzy search (this folder)", action: "fuzzy_folder", linkGroup: groupList},
+	{screen: "Search", group: "Search", desc: "Search the server (newest 25)", action: "server_search", linkGroup: groupList},
+	{screen: "Search", group: "Search", desc: "In search results: load more", action: "load_more", linkGroup: groupList},
+	{screen: "Search", group: "Navigation", desc: "Return to the active filter", keys: []string{"tab"}},
+	{screen: "Search", group: "Navigation", desc: "Clear filter / close", keys: []string{"esc"}},
+	// Folders: the tree's literal keys (kFolder), its accounts, and the
+	// list actions the old page named here.
+	{screen: "Folders", group: "Navigation", desc: "Toggle the folder tree", keys: []string{"f", "F"}, cell: "f / F"},
+	{screen: "Folders", group: "Navigation", desc: "Move in the tree", keys: []string{"j", "k", "up", "down"}, cell: "j / k, ↑ / ↓"},
+	{screen: "Folders", group: "Navigation", desc: "Open the selected folder", keys: []string{"enter"}},
+	{screen: "Folders", group: "Navigation", desc: "Search folders", keys: []string{"/"}},
+	{screen: "Folders", group: "Navigation", desc: "Expand folder", keys: []string{"right", "+"}, cell: "→ / +"},
+	{screen: "Folders", group: "Navigation", desc: "Collapse folder", keys: []string{"left", "-"}, cell: "← / -"},
+	{screen: "Folders", group: "Navigation", desc: "Toggle expansion", keys: []string{" "}},
+	{screen: "Folders", group: "Navigation", desc: "Cycle expansion", keys: []string{"tab"}},
+	{screen: "Folders", group: "Accounts", desc: "Switch account", keys: []string{"f3"}},
+	{screen: "Folders", group: "Accounts", desc: "Recent folders", keys: []string{"f8"}},
+	{screen: "Folders", group: "Accounts", desc: "Lock folder (read-only)", action: "lock_folder", linkGroup: groupList},
+	{screen: "Folders", group: "Accounts", desc: "Refresh folder", action: "refresh", linkGroup: groupList},
+	{screen: "Folders", group: "Accounts", desc: "Save message as .eml", keys: []string{"f2"}},
+	// Contacts: the picker and the aliases browser, by literals.
+	{screen: "Contacts", group: "Picker", desc: "Pick recipients (compose)", keys: []string{"f5"}},
+	{screen: "Contacts", group: "Picker", desc: "Search contacts & history", cell: "type"},
+	{screen: "Contacts", group: "Picker", desc: "Move (PgUp / PgDn page)", keys: []string{"up", "down", "pgup", "pgdown"}, cell: "↑ / ↓"},
+	{screen: "Contacts", group: "Picker", desc: "Mark one — Enter adds all", keys: []string{" "}},
+	{screen: "Contacts", group: "Picker", desc: "Target To → Cc → Bcc", keys: []string{"tab"}},
+	{screen: "Contacts", group: "Aliases", desc: "Aliases browser", keys: []string{"f6"}},
+	{screen: "Contacts", group: "Aliases", desc: "Search saved aliases", cell: "type"},
+	{screen: "Contacts", group: "Aliases", desc: "New alias: address, then name", keys: []string{"ctrl+n"}},
+	{screen: "Contacts", group: "Aliases", desc: "Open entry (insert in picker)", keys: []string{"enter"}},
+	{screen: "Contacts", group: "Aliases", desc: "Compose / latest mail (entry)", keys: []string{"c", "l"}, cell: "c / l"},
+	{screen: "Contacts", group: "Aliases", desc: "Edit or add the alias (entry)", keys: []string{"e"}},
+	{screen: "Contacts", group: "Aliases", desc: "Back — picker or close", keys: []string{"esc"}},
+	// Tools: the overlays and panels, linked where they are actions.
+	{screen: "Tools", group: "Overlays", desc: "Menu (spam, account, exit)", keys: []string{"m", "alt"}, action: "menu", linkGroup: groupList},
+	{screen: "Tools", group: "Overlays", desc: "Summarize email (LLM)", keys: []string{"f4"}},
+	{screen: "Tools", group: "Overlays", desc: "Upcoming deadlines", action: "deadlines", linkGroup: groupList},
+	{screen: "Tools", group: "Overlays", desc: "Meeting time to .ics (LLM)", action: "meeting_ics", linkGroup: groupList},
+	{screen: "Tools", group: "Overlays", desc: "Diagnostics panel", keys: []string{"ctrl+d"}},
+	{screen: "Tools", group: "Overlays", desc: "Mouse on/off", keys: []string{"f9"}},
+	// General: what the reserved keys do not say in so many words. The
+	// reserved entries themselves come from reservedKeys.
+	{screen: "General", group: "General", desc: "Search help", action: "help_search", linkGroup: groupList},
+	{screen: "General", group: "General", desc: "Search help (Esc clears)", keys: []string{"/"}},
+	{screen: "General", group: "General", desc: "Close help; outside, quit", keys: []string{"q"}},
+	{screen: "General", group: "General", desc: "Read-only: server actions simulated", cell: "[RO]"},
 }
 
-// helpSections are the pages, in menu order.
-var helpSections = []helpSection{
-	{
-		name: "Messages",
-		desc: "the list: move, act, tag",
-		rows: []helpRow{
-			{"j / k, ↑ / ↓", "Move down / up"},
-			{"Home / End", "First / last email"},
-			{"PgUp / PgDn", "Page up / down"},
-			{"Space", "Toggle split preview"},
-			{"← / →", "Prev / next email (split)"},
-			{"↑ / ↓", "Scroll preview (split)"},
-			{"Tab", "Unfold thread (10 rows) / fold"},
-			{"e / Enter", "Read full email"},
-			{"w", "Open in web browser"},
-			{"c", "Compose new email"},
-			{"r / g / G", "Reply / group / to the list"},
-			{"b", "Forward email"},
-			{"E", "Archive email"},
-			{"H", "Hide (snooze) until a time"},
-			{"d / z", "Delete / undo last move"},
-			{"N", "Toggle read / unread"},
-			{"x", "Mark all in folder read"},
-			{"S", "Mark as spam"},
-			{"U / u", "Unspam / undo spam"},
-			{"B", "Block sender (Spam/Trash)"},
-			{"M / X", "Mute thread / leave list"},
-			{"s", "Save message to folder"},
-			{"F2", "Save message (disk / label)"},
-			{"o / O", "Sort / reverse-sort folder"},
-			{"t / T / ;", "Tag / pattern / prefix"},
-			{"; v / x", "Save tagged set / to mbox"},
-			{"; a", "Move tagged to acct:folder"},
-			{"Ctrl+a / u", "Tag all / clear tags"},
-			{"v", "Attachments & parts"},
-			{"a", "Alias the sender"},
-			{"F5", "Spam menu"},
-			{"F6", "Aliases — view & add"},
-			{"F7", "Saved searches"},
-			{"F8", "Recent folders"},
-			{"Shift+← / →", "Back / forward a view"},
-			{"R", "Refresh folder"},
-			{"L", "Lock folder (read-only)"},
-			{"f / F", "Toggle folder tree"},
-			{"|", "Pipe message to a command"},
-		},
-	},
-	{
-		name: "Reading",
-		desc: "the open message",
-		rows: []helpRow{
-			{"j / k, ↑ / ↓", "Scroll the message"},
-			{"PgUp / PgDn", "Page the message"},
-			{"Home / End", "Top / bottom"},
-			{"← / →", "Prev / next email"},
-			{"/", "Search the body"},
-			{"w", "Open in web browser"},
-			{"E / d / S", "Archive / delete / spam"},
-			{"H", "Hide (snooze) until a time"},
-			{"z", "Undo last move (last ten)"},
-			{"N", "Toggle read / unread"},
-			{"x", "Mark all in folder read"},
-			{"B", "Block sender"},
-			{"X", "Unsubscribe from the list"},
-			{"U / u", "Unspam / undo spam"},
-			{"s", "Save message to folder"},
-			{"v", "Attachments & parts"},
-			{"a", "Alias the sender"},
-			{"Tab / p", "Focus / hide the right pane"},
-			{"F2", "Save message (disk / label)"},
-			{"F4", "Summarize email (LLM)"},
-			{"r / g / G", "Reply / group / to the list"},
-			{"b", "Forward email"},
-			{"M", "Mute / unmute the thread"},
-			{"F6", "Aliases — view & add"},
-			{"F7", "Saved searches"},
-			{"F8", "Recent folders"},
-			{"Shift+← / →", "Previous / next view"},
-			{"Esc", "Back to the list"},
-		},
-	},
-	{
-		name: "Compose",
-		desc: "writing and sending",
-		rows: []helpRow{
-			{"y", "Send email"},
-			{"t / c / b", "Edit To / Cc / Bcc"},
-			{"s", "Edit subject"},
-			{"F4", "Generate subject with LLM"},
-			{"e", "Edit body ($EDITOR)"},
-			{"Tab", "Complete recipient / next att."},
-			{"a / d / v", "Add / delete / view attachment"},
-			{"p", "Sign this message (PGP)"},
-			{"P", "Encrypt this message (PGP)"},
-			{"F5", "Pick recipients from contacts"},
-			{"F6", "Aliases — view, search, add"},
-			{"F3", "Choose sending account"},
-			{"q / Esc", "Save draft & exit"},
-			{"Ctrl+C", "Save draft & exit"},
-			{"x", "Discard draft"},
-		},
-	},
-	{
-		name: "Search",
-		desc: "filters, fuzzy and remote search",
-		rows: []helpRow{
-			{"/", "Search/filter emails"},
-			{"=", "Only this list (or /list:<id>)"},
-			{"~", "Fuzzy search (all accounts)"},
-			{"!", "Fuzzy search (this folder)"},
-			{"Ctrl+f", "Search the server (newest 25)"},
-			{"+", "In search results: load more"},
-			{"Tab", "Return to the active filter"},
-			{"Esc", "Clear filter / close"},
-		},
-	},
-	{
-		name: "Folders",
-		desc: "the tree, accounts, archiving",
-		rows: []helpRow{
-			{"f", "Toggle the folder tree"},
-			{"j / k, ↑ / ↓", "Move in the tree"},
-			{"Enter", "Open the selected folder"},
-			{"/", "Search folders"},
-			{"F3", "Switch account"},
-			{"F8", "Recent folders"},
-			{"L", "Lock folder (read-only)"},
-			{"R", "Refresh folder"},
-			{"F2", "Save message as .eml"},
-		},
-	},
-	{
-		name: "Contacts",
-		desc: "aliases and the address picker",
-		rows: []helpRow{
-			{"F5", "Pick recipients (compose)"},
-			{"type", "Search contacts & history"},
-			{"↑ / ↓", "Move (PgUp / PgDn page)"},
-			{"Space", "Mark one — Enter adds all"},
-			{"Tab", "Target To → Cc → Bcc"},
-			{"F6", "Aliases browser"},
-			{"type", "Search saved aliases"},
-			{"Ctrl+n", "New alias: address, then name"},
-			{"Enter", "Open entry (insert in picker)"},
-			{"c / l", "Compose / latest mail (entry)"},
-			{"e", "Edit or add the alias (entry)"},
-			{"Esc", "Back — picker or close"},
-		},
-	},
-	{
-		name: "Tools",
-		desc: "overlays, panels and the mouse",
-		rows: []helpRow{
-			{"m / Alt", "Menu (spam, account, exit)"},
-			{"F4", "Summarize email (LLM)"},
-			{"D", "Upcoming deadlines"},
-			{"Ctrl+d", "Diagnostics panel"},
-			{"F9", "Mouse on/off"},
-		},
-	},
-	{
-		name: "General",
-		desc: "help, quitting, read-only",
-		rows: []helpRow{
-			{"F1 / h / ?", "Open this help"},
-			{"/", "Search help (Esc clears)"},
-			{"Esc", "Back a page, or close it"},
-			{"q", "Close help; outside, quit"},
-			{"Esc", "On the list: back a view, then quit?"},
-			{"Ctrl+q", "Quit from anywhere"},
-			{"Ctrl+C", "Quit"},
-			{"[RO]", "Read-only: server actions simulated"},
-		},
-	},
-}
-
-// contextualHelpSection is the page the current screen opens help on,
+// contextualHelpSection is the screen the current state opens help on,
 // checking from the most specific overlay to the plain screens.
 func contextualHelpSection(m *tuiModel) int {
 	switch {
@@ -213,14 +138,4 @@ func contextualHelpSection(m *tuiModel) int {
 	default:
 		return sectionIndex("Messages")
 	}
-}
-
-// sectionIndex is where a named section sits in the menu, or -1.
-func sectionIndex(name string) int {
-	for i, sec := range helpSections {
-		if sec.name == name {
-			return i
-		}
-	}
-	return -1
 }

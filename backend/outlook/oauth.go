@@ -19,6 +19,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/sarielhp/feral/app"
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/report"
@@ -256,6 +257,12 @@ func pollDeviceCodeOnce(ctx context.Context, deviceCode string, interval *time.D
 // non-interactive process cannot perform.
 var ErrInteractiveAuthRequired = mailclient.ErrInteractiveAuthRequired
 
+// errTokenUnavailable wraps a token acquisition failure in
+// oauthTransport, raised before any request reaches Graph, so a caller
+// that sends can tell the message certainly was not sent -- unlike a
+// failure after the request went out, whose outcome is unknown.
+var errTokenUnavailable = errors.New("outlook token unavailable")
+
 // interactiveAuthPossible reports whether there is a person here to read a code
 // off the screen and type it into a browser.
 //
@@ -336,6 +343,12 @@ func getNewTokenViaDeviceCode(ctx context.Context, rep report.Reporter) (*Token,
 	}
 }
 
+type authRejectedError struct {
+	msg string
+}
+
+func (e *authRejectedError) Error() string { return e.msg }
+
 func refreshToken(ctx context.Context, tok *Token) (*Token, error) {
 	resp, err := postOAuthForm(ctx, tokenURL, url.Values{
 		"grant_type":    {"refresh_token"},
@@ -353,7 +366,11 @@ func refreshToken(ctx context.Context, tok *Token) (*Token, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		b := readErrorBody(resp.Body)
-		return nil, fmt.Errorf("token refresh returned status %d: %s", resp.StatusCode, b)
+		msg := fmt.Sprintf("token refresh returned status %d: %s", resp.StatusCode, b)
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			return nil, &authRejectedError{msg: msg}
+		}
+		return nil, errors.New(msg)
 	}
 
 	var tr tokenResponse
@@ -361,7 +378,7 @@ func refreshToken(ctx context.Context, tok *Token) (*Token, error) {
 		return nil, err
 	}
 	if tr.Error != "" {
-		return nil, fmt.Errorf("token refresh rejected: %s", tr.Error)
+		return nil, &authRejectedError{msg: fmt.Sprintf("token refresh rejected: %s", tr.Error)}
 	}
 	if tr.AccessToken == "" || tr.ExpiresIn <= 0 {
 		return nil, fmt.Errorf("token refresh returned no usable access token")
@@ -379,11 +396,12 @@ func refreshToken(ctx context.Context, tok *Token) (*Token, error) {
 }
 
 type tokenSource struct {
-	tokenPath  string
-	legacyPath string
-	initErr    error
-	mu         sync.Mutex
-	token      *Token
+	tokenPath    string
+	legacyPath   string
+	initErr      error
+	mu           sync.Mutex
+	token        *Token
+	tokenModTime time.Time
 
 	// rep carries the device-code sign-in instructions, which the user has to
 	// read for the flow to complete.
@@ -421,6 +439,80 @@ func migrateLegacyToken(tokenPath, legacyPath string) (*Token, error) {
 	return tok, nil
 }
 
+func (ts *tokenSource) recordModTime() {
+	if fi, err := os.Stat(ts.tokenPath); err == nil {
+		ts.tokenModTime = fi.ModTime()
+	}
+}
+
+func tokenFresh(tok *Token) bool {
+	return tok != nil && !time.Now().Add(1*time.Minute).After(tok.Expiry)
+}
+
+func (ts *tokenSource) loadInitialToken(ctx context.Context) (*Token, error) {
+	tok, err := loadToken(ts.tokenPath)
+	if err != nil && (os.IsNotExist(err) || errors.Is(err, os.ErrNotExist)) {
+		tok, err = migrateLegacyToken(ts.tokenPath, ts.legacyPath)
+		if err != nil && !os.IsNotExist(err) && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	if err != nil {
+		tok, err = getNewTokenViaDeviceCode(ctx, report.Or(ts.rep))
+		if err != nil {
+			return nil, err
+		}
+		if err := saveToken(ts.tokenPath, tok); err != nil {
+			return nil, fmt.Errorf("failed to persist initial outlook token: %w", err)
+		}
+	}
+	ts.recordModTime()
+	return tok, nil
+}
+
+func (ts *tokenSource) reloadFreshDiskToken() (*Token, bool) {
+	if ts.tokenModTime.IsZero() {
+		return nil, false
+	}
+	fi, err := os.Stat(ts.tokenPath)
+	if err != nil || !fi.ModTime().After(ts.tokenModTime) {
+		return nil, false
+	}
+	diskTok, err := loadToken(ts.tokenPath)
+	if err != nil || !tokenFresh(diskTok) {
+		return nil, false
+	}
+	ts.tokenModTime = fi.ModTime()
+	return diskTok, true
+}
+
+func (ts *tokenSource) refreshOrReloadToken(ctx context.Context) (*Token, error) {
+	if diskTok, ok := ts.reloadFreshDiskToken(); ok {
+		return diskTok, nil
+	}
+	tok, err := refreshToken(ctx, ts.token)
+	if err != nil {
+		var rejected *authRejectedError
+		if !errors.As(err, &rejected) {
+			return nil, err
+		}
+		if diskTok, dErr := loadToken(ts.tokenPath); dErr == nil &&
+			diskTok.RefreshToken != "" && diskTok.RefreshToken != ts.token.RefreshToken &&
+			tokenFresh(diskTok) {
+			ts.recordModTime()
+			return diskTok, nil
+		}
+		if tok, err = getNewTokenViaDeviceCode(ctx, report.Or(ts.rep)); err != nil {
+			return nil, err
+		}
+	}
+	if err := saveToken(ts.tokenPath, tok); err != nil {
+		return nil, fmt.Errorf("failed to persist refreshed outlook token: %w", err)
+	}
+	ts.recordModTime()
+	return tok, nil
+}
+
 func (ts *tokenSource) TokenContext(ctx context.Context) (*Token, error) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -428,41 +520,27 @@ func (ts *tokenSource) TokenContext(ctx context.Context) (*Token, error) {
 	if ts.initErr != nil {
 		return nil, fmt.Errorf("invalid token configuration: %w", ts.initErr)
 	}
+	if tokenFresh(ts.token) {
+		return ts.token, nil
+	}
+
+	release, _ := dirlock.GuardFile(ts.tokenPath)
+	defer release()
 
 	if ts.token == nil {
-		tok, err := loadToken(ts.tokenPath)
-		if err != nil && (os.IsNotExist(err) || errors.Is(err, os.ErrNotExist)) {
-			tok, err = migrateLegacyToken(ts.tokenPath, ts.legacyPath)
-			if err != nil && !os.IsNotExist(err) && !errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
-		}
+		tok, err := ts.loadInitialToken(ctx)
 		if err != nil {
-			tok, err = getNewTokenViaDeviceCode(ctx, report.Or(ts.rep))
-			if err != nil {
-				return nil, err
-			}
-			if err := saveToken(ts.tokenPath, tok); err != nil {
-				return nil, fmt.Errorf("failed to persist initial outlook token: %w", err)
-			}
+			return nil, err
 		}
 		ts.token = tok
 	}
-
-	if time.Now().Add(1 * time.Minute).After(ts.token.Expiry) {
-		tok, err := refreshToken(ctx, ts.token)
+	if !tokenFresh(ts.token) {
+		tok, err := ts.refreshOrReloadToken(ctx)
 		if err != nil {
-			tok, err = getNewTokenViaDeviceCode(ctx, report.Or(ts.rep))
-			if err != nil {
-				return nil, err
-			}
+			return nil, err
 		}
 		ts.token = tok
-		if err := saveToken(ts.tokenPath, tok); err != nil {
-			return nil, fmt.Errorf("failed to persist refreshed outlook token: %w", err)
-		}
 	}
-
 	return ts.token, nil
 }
 
@@ -491,7 +569,7 @@ func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	tok, err := t.tokenSource.TokenContext(tokCtx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errTokenUnavailable, err)
 	}
 	cloned := req.Clone(req.Context())
 	cloned.Header.Set("Authorization", "Bearer "+tok.AccessToken)

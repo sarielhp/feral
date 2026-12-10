@@ -190,6 +190,9 @@ func SplitPGP(raw []byte) PGPEnvelope {
 	body := rawBody(raw)
 	mediaType, params, err := topMediaType(raw)
 	if err != nil {
+		if !bytes.Contains(raw, []byte("-----BEGIN PGP")) {
+			return PGPEnvelope{}
+		}
 		return inlineEnvelope(rawBodyText(raw))
 	}
 
@@ -204,6 +207,9 @@ func SplitPGP(raw []byte) PGPEnvelope {
 			return PGPEnvelope{}
 		}
 		return mimeEncryptedEnvelope(body, params["boundary"])
+	}
+	if !bytes.Contains(raw, []byte("-----BEGIN PGP")) {
+		return PGPEnvelope{}
 	}
 	return inlineEnvelope(rawBodyText(raw))
 }

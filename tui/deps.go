@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"context"
 	"errors"
+
 	"github.com/sarielhp/feral/label"
 
 	"github.com/sarielhp/feral/calendar"
@@ -9,6 +11,7 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/related"
 )
 
 // What the TUI needs from the layers beneath it, declared here and bound in
@@ -77,22 +80,39 @@ type MboxExporter interface {
 	AppendMessagesToMbox(path string, sources []MboxSource) (int, error)
 }
 
-// AccountMover moves messages from a folder of one account into a folder of
-// another: the upload, the confirmation and the removal from the source that
-// a server-side move does in one step within an account.
+// AccountMover moves or copies messages from a folder of one account into a
+// folder of another: the upload, the confirmation and (for moves) the removal
+// from the source that a server-side move does in one step within an account.
 type AccountMover interface {
 	// MoveAcross moves ids out of source on src into dest on dst and returns
 	// those that left src; the error names each one that did not.
 	MoveAcross(src, dst mailclient.MailClient, source label.Folder, ids []email.ID, dest label.Folder) ([]email.ID, error)
+	// CopyAcross copies ids from src into dest on dst without modifying src,
+	// returning the uploaded IDs and the count of messages already in dest.
+	CopyAcross(src, dst mailclient.MailClient, ids []email.ID, dest label.Folder) ([]email.ID, int, error)
+}
+
+// ConversationOps builds the conversation around a message from the
+// account's local cache and saves it as a virtual mailbox, returning the
+// result whose Name opens through openVirtualMailbox. Saving the result
+// set is caching, so it runs under --read-only and --dry-run alike; the
+// context is the busy notice's, and cancelling it (Esc) abandons the
+// build. An implementation that can also take the TUI's current client
+// (clientConversationOps in tui_conversation.go) is asked through it, so
+// the server's candidates arrive over the same decorated client the
+// list is showing.
+type ConversationOps interface {
+	Conversation(ctx context.Context, cfg *cfg_g.Config, seed *email.Email) (related.Result, error)
 }
 
 // Backend is everything the TUI needs from below.
 type Backend struct {
-	Clients  ClientProvider
-	Folders  FolderResolver
-	Calendar CalendarOps
-	Mbox     MboxExporter
-	Transfer AccountMover
+	Clients      ClientProvider
+	Folders      FolderResolver
+	Calendar     CalendarOps
+	Mbox         MboxExporter
+	Transfer     AccountMover
+	Conversation ConversationOps
 }
 
 // Accessors tolerate both a nil Backend and a nil member, so call sites need no
@@ -135,10 +155,29 @@ func (b *Backend) transfer() AccountMover {
 	return b.Transfer
 }
 
+// conversation is the wired conversation builder, or one that reports
+// not-configured, so pressing V needs no nil guard.
+func (b *Backend) conversation() ConversationOps {
+	if b == nil || b.Conversation == nil {
+		return noConversation{}
+	}
+	return b.Conversation
+}
+
+type noConversation struct{}
+
+func (noConversation) Conversation(context.Context, *cfg_g.Config, *email.Email) (related.Result, error) {
+	return related.Result{}, ErrNotConfigured
+}
+
 type noTransfer struct{}
 
 func (noTransfer) MoveAcross(mailclient.MailClient, mailclient.MailClient, label.Folder, []email.ID, label.Folder) ([]email.ID, error) {
 	return nil, ErrNotConfigured
+}
+
+func (noTransfer) CopyAcross(mailclient.MailClient, mailclient.MailClient, []email.ID, label.Folder) ([]email.ID, int, error) {
+	return nil, 0, ErrNotConfigured
 }
 
 type noMbox struct{}

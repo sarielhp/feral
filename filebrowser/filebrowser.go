@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	zone "github.com/lrstanley/bubblezone"
+	"github.com/sarielhp/feral/terminal"
 )
 
 type entry struct {
@@ -642,16 +643,15 @@ func (m *Model) View() string {
 			icon = "📄 "
 		}
 
-		name := e.Name
-		maxNameW := boxW - 12
-		if len(name) > maxNameW && maxNameW > 3 {
-			name = name[:maxNameW-3] + "..."
-		}
+		// A file name is cut and padded by cells: cut by bytes, a Hebrew or
+		// Japanese name broke inside a letter.
+		maxNameW := max(4, boxW-12)
+		name := terminal.Truncate(e.Name, maxNameW)
 
 		var lineStr string
 		if isSel {
 			style := lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("#333366")).Foreground(lipgloss.Color("#ffffff"))
-			lineStr = style.Render(fmt.Sprintf("%s%s%-*s", prefix, icon, maxNameW, name))
+			lineStr = style.Render(prefix + icon + terminal.Pad(name, maxNameW))
 		} else {
 			fg := "#dddddd"
 			if e.IsDir {

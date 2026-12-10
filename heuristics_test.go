@@ -30,6 +30,13 @@ func TestValidateAccountParams(t *testing.T) {
 			Name: "test", Type: "outlook", Username: "a@b.com",
 			SpamFolder: "Junk Email", ReceivedFolder: "Archive",
 		}, false, ""},
+		{"valid imap", AccountConfig{
+			Name: "test", Type: "imap", Username: "a@b.com",
+			Password: "pass", IMAPHost: "imap.example.com:993",
+		}, false, ""},
+		{"imap missing host", AccountConfig{
+			Name: "test", Type: "imap", Username: "a@b.com", Password: "pass",
+		}, true, "imap_host is missing"},
 		{"received folder cannot be inbox", AccountConfig{
 			Name: "test", Type: "outlook", Username: "a@b.com",
 			SpamFolder: "Junk Email", ReceivedFolder: "Inbox",

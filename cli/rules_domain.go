@@ -138,6 +138,25 @@ func addRuleFromMessageID(session *Session, messageID, label string) error {
 	return addRuleToConfig(session, fromEmail, label, "")
 }
 
+// listIDForCachedMessage resolves arg as a cached message and returns its
+// List-Id ("" when the message has none). found is false when no cached
+// message matches arg, so the caller treats arg as a List-Id written out.
+func listIDForCachedMessage(session *Session, targetAcc *cfg_acc.AccountConfig, arg string) (listID string, found bool, err error) {
+	foundID, _, downloadDir, err := resolveCachedEmail(session, targetAcc, arg)
+	if err != nil {
+		return "", false, nil
+	}
+	rawMsg, err := msg.Read(downloadDir, foundID)
+	if err != nil {
+		return "", true, fmt.Errorf("failed to read cached message %s: %w", arg, err)
+	}
+	parsedMsg, err := mail.ReadMessage(bytes.NewReader(rawMsg))
+	if err != nil {
+		return "", true, fmt.Errorf("failed to parse cached message %s: %w", arg, err)
+	}
+	return email.ParseListID(parsedMsg.Header.Get("List-Id")), true, nil
+}
+
 // resolveCachedEmail finds a cached message in an account's cache: the
 // selected client's first, then the target account's, then every other
 // configured account's. It used to also search the cache root and every

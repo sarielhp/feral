@@ -158,7 +158,7 @@ func (m *tuiModel) currentSender() (string, string) {
 // when it has one.
 func senderOf(e email.Email) (string, string) {
 	name := ""
-	if parsed, err := mail.ParseAddress(e.FromRaw); err == nil {
+	if parsed, err := email.ParseAddress(e.FromRaw); err == nil {
 		name = parsed.Name
 	}
 	return e.FromEmail, name
@@ -468,6 +468,7 @@ func (m *tuiModel) insertAliasRecipient() (tea.Model, tea.Cmd) {
 	m.contactPick = nil
 	if p.editing {
 		m.compose.FieldInput = appendRecipients(m.compose.FieldInput, []string{recipient})
+		m.compose.FieldCursor.Back = 0
 		return m, nil
 	}
 	field := m.recipientField(p.target)
@@ -647,6 +648,7 @@ func (m *tuiModel) aliasComposeToEntry() (tea.Model, tea.Cmd) {
 	// picker insert does, rather than a field the user is not editing.
 	if m.compose.FieldEditing != fieldNone {
 		m.compose.FieldInput = appendRecipients(m.compose.FieldInput, []string{recipient})
+		m.compose.FieldCursor.Back = 0
 		return m, nil
 	}
 	m.compose.To = appendRecipients(m.compose.To, []string{recipient})

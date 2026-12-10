@@ -12,6 +12,7 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -396,6 +397,65 @@ func TestAttachmentDrawer_StaleAttCursorDoesNotPanic(t *testing.T) {
 			}
 			m.Update(msg)
 		})
+	}
+}
+
+// The attachment list is laid out for the pane it has: below ~72
+// columns the MIME column goes, the name takes the leftover width
+// (keeping its start and extension when cut), and a [DELETED] badge
+// always fits on its row instead of wrapping mid-word.
+func TestAttachmentList_ResponsiveColumns(t *testing.T) {
+	name := "Quarterly report draft 1 with a very long descriptive filename (final) (2).pdf"
+	makeModel := func(width int, deleted bool) *tuiModel {
+		mockClient := &mailclient.MockMailClient{Cfg: &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: t.TempDir()}, AccountCache: cachedir.At(t.TempDir())}}
+		m := newTuiModel(mockClient, "INBOX", nil)
+		m.width, m.height = width, 30
+		m.emails = []email.Email{{ID: "msg-1", Subject: "Report"}}
+		m.eIdx = 0
+		m.attachments = []email.Attachment{{Filename: name, ContentType: "application/pdf", Data: []byte("123456789")}}
+		m.attachmentListOpen = true
+		m.attachmentDeleted = map[int]bool{}
+		if deleted {
+			m.attachmentDeleted[0] = true
+		}
+		return m
+	}
+	rowWith := func(t *testing.T, view, sub string) string {
+		t.Helper()
+		for _, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, sub) {
+				return line
+			}
+		}
+		t.Fatalf("no line holds %q:\n%s", sub, view)
+		return ""
+	}
+
+	for _, width := range []int{60, 80, 120} {
+		view := stripANSI(makeModel(width, width == 80).renderAttachmentListMenu())
+		for _, line := range strings.Split(view, "\n") {
+			if w := terminal.Cells(line); w > width {
+				t.Errorf("width %d: line is %d cells: %q", width, w, line)
+			}
+		}
+		row := rowWith(t, view, "Quarterly")
+		if width < 72 && strings.Contains(row, "application/pdf") {
+			t.Errorf("width %d: MIME column kept on a narrow pane: %q", width, row)
+		}
+		if width == 80 {
+			if !strings.Contains(row, "[DELETED]") {
+				t.Errorf("width 80: [DELETED] badge wrapped or overflowed off its row: %q", row)
+			}
+			if !strings.Contains(row, "….pdf") && !strings.Contains(row, ".pdf") {
+				t.Errorf("width 80: truncated name lost its extension: %q", row)
+			}
+			if strings.Contains(row, "final)") && !strings.Contains(row, "(final)") {
+				t.Errorf("width 80: truncated name splices the tail onto the start: %q", row)
+			}
+		}
+		if width == 120 && !strings.Contains(view, name) {
+			t.Errorf("width 120: full attachment name not shown though the pane has room:\n%s", view)
+		}
 	}
 }
 

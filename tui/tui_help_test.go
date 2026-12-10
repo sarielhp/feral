@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -48,20 +49,21 @@ func TestHelp_OpensTheScreenOwnSection(t *testing.T) {
 	}
 }
 
-// Esc closes a page its screen opened; ← steps back to the section menu,
-// and Enter on a menu row — or its number — opens the page again.
+// ← steps back from a screen to the topics menu, and Enter on a menu row —
+// or its number — opens the screen again. Esc on a browsed screen closes
+// help outright.
 func TestHelp_MenuNavigation(t *testing.T) {
 	m := helpModel(t)
-	press(m, "?") // the index screen opens the Messages page
+	press(m, "?") // the index screen opens the Messages screen
 	if m.helpDirect != true {
-		t.Fatal("the contextual page is not marked as direct")
+		t.Fatal("the contextual screen is not marked as direct")
 	}
 	press(m, "left")
 	if m.showHelp != true || m.helpSection != -1 {
-		t.Fatalf("page did not step back to the menu: help %v section %v", m.showHelp, m.helpSection)
+		t.Fatalf("screen did not step back to the menu: help %v section %v", m.showHelp, m.helpSection)
 	}
 	if !strings.Contains(m.View(), "HELP — topics") {
-		t.Fatal("the section menu is not drawn")
+		t.Fatal("the topics menu is not drawn")
 	}
 	press(m, "enter") // cursor starts on Messages
 	if m.helpSection != sectionIndex("Messages") {
@@ -74,21 +76,23 @@ func TestHelp_MenuNavigation(t *testing.T) {
 		t.Fatalf("cursor move + open landed on %d", m.helpSection)
 	}
 
-	// A page opened through the menu is not direct: Esc steps back out of it.
-	m.helpScroll = 0
-	press(m, "esc")
-	if m.helpSection != -1 {
-		t.Fatalf("esc on an indirect page went to %d, want the menu", m.helpSection)
+	press(m, "esc") // Esc on a browsed screen closes help
+	if m.showHelp {
+		t.Fatal("esc on a browsed screen did not close help")
 	}
-	press(m, "3") // digits jump from the menu
+	press(m, "?")
+	press(m, "left") // the menu
+	press(m, "3")    // digits jump from the menu
 	if m.helpSection != sectionIndex("Compose") {
 		t.Fatalf("digit jumped to %d", m.helpSection)
 	}
-	press(m, "esc") // direct, opened through the menu path? no — indirect
-	if m.showHelp != true {
-		t.Fatal("esc closed an indirect page; it should step back")
+	press(m, "esc")
+	if m.showHelp {
+		t.Fatal("esc on the Compose screen did not close help")
 	}
-	press(m, "q") // q closes from the menu
+	press(m, "?")
+	press(m, "left") // the menu
+	press(m, "q")    // q closes from the menu
 	if m.showHelp {
 		t.Fatal("q did not close help")
 	}
@@ -114,26 +118,30 @@ func TestHelp_HandFCloseAnywhere(t *testing.T) {
 
 // The overlay never exceeds the screen, at any of the tree's rungs.
 func TestHelp_NeverExceedsTheScreen(t *testing.T) {
+	t.Parallel()
 	for height := 6; height <= 60; height += 3 {
-		for width := 40; width <= 120; width += 20 {
-			sweepHelpSizes(t, width, height)
-		}
+		t.Run(fmt.Sprintf("h=%d", height), func(t *testing.T) {
+			t.Parallel()
+			for width := 40; width <= 120; width += 20 {
+				sweepHelpSizes(t, width, height)
+			}
+		})
 	}
 }
 
-// sweepHelpSizes checks one terminal size: every section page and the menu.
+// sweepHelpSizes checks one terminal size: every screen and the menu.
 func sweepHelpSizes(t *testing.T, width, height int) {
 	t.Helper()
-	for i := range helpSections {
+	for i := range helpScreens {
 		m := helpModel(t)
 		m.width, m.height = width, height
 		m.showHelp = true
 		m.helpSection = i
 		lines := strings.Split(m.View(), "\n")
-		if name := helpSections[i].name; len(lines) > height {
+		if name := helpScreens[i].name; len(lines) > height {
 			t.Errorf("%s at %dx%d: %d lines > %d", name, width, height, len(lines), height)
 		}
-		helpLinesFitWidth(t, helpSections[i].name, width, height, lines)
+		helpLinesFitWidth(t, helpScreens[i].name, width, height, lines)
 	}
 	m := helpModel(t)
 	m.width, m.height = width, height
@@ -159,25 +167,30 @@ func helpLinesFitWidth(t *testing.T, name string, width, height int, lines []str
 func TestHelp_ScrollReachesEveryKey(t *testing.T) {
 	m := helpModel(t)
 	m.width, m.height = 80, 14
-	press(m, "?") // Messages page, taller than the screen
-	sec := helpSections[sectionIndex("Messages")]
+	press(m, "?") // Messages screen, taller than the screen
 	bound := helpScrollBound(m)
+	var descs []string
+	for _, e := range m.helpEntries() {
+		if e.screen == "Messages" {
+			descs = append(descs, e.desc)
+		}
+	}
 	if bound < 1 {
-		t.Fatalf("no scroll bound on a tall page: bound %d, %d keys", bound, len(sec.rows))
+		t.Fatalf("no scroll bound on a tall screen: bound %d, %d keys", bound, len(descs))
 	}
 	body := helpBody(m, sectionIndex("Messages"), helpQuery{})
 	rows := m.helpBodyRows()
-	for _, row := range sec.rows {
+	for _, desc := range descs {
 		reached := false
 		for s := 0; s <= bound && !reached; s++ {
 			for _, line := range helpWindowLines(body, s, rows) {
-				if strings.Contains(line, row.desc) {
+				if strings.Contains(line, desc) {
 					reached = true
 				}
 			}
 		}
 		if !reached {
-			t.Errorf("scrolling never shows %q", row.desc)
+			t.Errorf("scrolling never shows %q", desc)
 		}
 	}
 }
@@ -188,6 +201,7 @@ func TestHelp_ScrollReachesEveryKey(t *testing.T) {
 func TestHelp_DocumentsAliasesEverywhere(t *testing.T) {
 	for _, mode := range []int{modeIndex, modeDetail, modeCompose} {
 		m := helpModel(t)
+		m.width, m.height = 100, 200 // tall enough that the screen is not windowed
 		m.mode = mode
 		if mode == modeCompose {
 			m.compose = &composeState{}
@@ -195,6 +209,53 @@ func TestHelp_DocumentsAliasesEverywhere(t *testing.T) {
 		helpMsg := renderHelp(m)
 		if !strings.Contains(helpMsg, "F6") {
 			t.Errorf("mode %d help does not name F6", mode)
+		}
+	}
+}
+
+// "~" searches this account's whole cache, not every account's: every
+// help row for it must say so.
+func TestHelp_FuzzySearchSaysThisAccount(t *testing.T) {
+	m := helpModel(t)
+	found := false
+	for _, e := range m.helpEntries() {
+		if e.action != "fuzzy_all" {
+			continue
+		}
+		found = true
+		if e.desc != "Fuzzy search (every folder, this account)" {
+			t.Errorf("fuzzy_all entry on %s = %q, want this-account wording", e.screen, e.desc)
+		}
+	}
+	if !found {
+		t.Fatal("no fuzzy_all help entry")
+	}
+}
+
+// At narrow widths the help footer drops whole hints from the end
+// instead of cutting a word in half ("…/: sea…" for "search").
+func TestHelp_FooterDropsWholeHintsAtNarrowWidths(t *testing.T) {
+	for _, width := range []int{60, 80} {
+		m := helpModel(t)
+		m.width, m.height = width, 40
+		m.showHelp = true
+		m.helpSection = sectionIndex("Messages")
+		view := stripANSI(m.View())
+		if strings.Contains(view, "sea…") || strings.Contains(view, "Es…") {
+			t.Errorf("width %d: help footer cuts a hint mid-word:\n%s", width, view)
+			continue
+		}
+		found := false
+		for _, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, "↑/↓: move") {
+				found = true
+				if strings.HasSuffix(strings.TrimSpace(line), "…") {
+					t.Errorf("width %d: footer hint line ends in an ellipsis: %q", width, line)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("width %d: no help footer line:\n%s", width, view)
 		}
 	}
 }

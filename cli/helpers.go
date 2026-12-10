@@ -72,6 +72,7 @@ func CompleteConfigKeys(toComplete string) []string {
 		{"badge", "Account tag in mixed-account listings"},
 		{"block_political", "Auto-block political spam senders"},
 		{"browser", "External HTML body viewer command"},
+		{"editor", "Editor command line, e.g. \"emacs -nw\""},
 		{"default_send_account", "Default account for outbound mail"},
 		{"download_dir", "Local mail cache directory"},
 		{"limit", "Default maximum messages to scan or search"},
@@ -366,6 +367,7 @@ func ErrUsage() error { return app.ErrUsage }
 func newRemoveByIDCmd(description, usageLine string, remove func([]string) error) clihelp.Command {
 	return clihelp.Command{
 		Name:        "rm",
+		Aliases:     []string{"del"},
 		NoAbbrev:    true,
 		Description: description,
 		UsageLine:   usageLine,

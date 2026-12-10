@@ -17,7 +17,7 @@ feral account <subcommand> [args...]
 
 | Command | Description |
 |---------|-------------|
-| [list](account-list.md) | List configured accounts. |
+| [list (ls)](account-list.md) | List configured accounts. |
 | [add (new)](account-add.md) | Add a new account template to config.json. |
 | [link (associate)](account-link.md) | Add a name -A accepts for an account. |
 | [test](account-test.md) | Check an account's config and connection. |
@@ -31,7 +31,8 @@ feral account <subcommand> [args...]
 | [user-email](account-user-email.md) | Set the address outgoing mail is sent from. |
 | [stale](account-stale.md) | Check relay inboxes for mail left too long. |
 | [inbox-max-age](account-inbox-max-age.md) | Mark an account as a relay to watch. |
-| [rm (delete, del)](account-rm.md) | Delete an account and its credentials. |
+| [screener](account-screener.md) | Screen mail from new senders. |
+| [rm (del, delete)](account-rm.md) | Delete an account and its credentials. |
 | [setup](account-setup.md) | Configure an email account interactively. |
 | [migrate](account-migrate.md) | Copy config and credentials via SSH. |
 

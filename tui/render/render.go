@@ -3,11 +3,11 @@ package render
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
-
-	"github.com/mattn/go-runewidth"
+	"github.com/sarielhp/feral/terminal"
 )
 
 type styBuilder struct {
@@ -71,20 +71,22 @@ func renderDate(date string, highlight bool) ColoredString {
 }
 
 func renderSender(e email.Email, highlight bool) ColoredString {
-	from := email.BidiDisplay(e.SenderColumn(false))
+	from := e.SenderColumn(false)
 	if e.ThreadHasReplies && e.ThreadCollapsed && e.ThreadSenderSummary != "" {
 		from = e.ThreadSenderSummary
 	}
 	if from == "" {
 		from = "(Unknown Sender)"
 	}
-	var senderCS ColoredString
+	// BidiCell cuts in reading order and only then reorders, for the thread
+	// summary as for an ordinary sender: reordered first, a cut kept a
+	// right-to-left name's end and dropped the words it starts with, and
+	// the summary branch used to replace the reordered column outright.
+	from = email.BidiCell(from, 20)
 	if highlight {
-		senderCS = Plain(from).WithFg(ColorHighlightFg).WithBg(ColorHighlightBg)
-	} else {
-		senderCS = Plain(from).WithFg(ColorSender).WithBg(ColorDefault)
+		return Plain(from).WithFg(ColorHighlightFg).WithBg(ColorHighlightBg)
 	}
-	return senderCS.TruncateRight(20).PadRight(20)
+	return Plain(from).WithFg(ColorSender).WithBg(ColorDefault)
 }
 
 func renderThreadSubjectPrefix(e email.Email, highlight bool) ColoredString {
@@ -104,14 +106,107 @@ func renderThreadSubjectPrefix(e email.Email, highlight bool) ColoredString {
 }
 
 func renderSubject(e email.Email, subjWidth int, highlight bool) ColoredString {
-	subjText := e.Subject
+	// A subject keeps LF/CR/TAB and bidi controls after parsing:
+	// sanitize the line before the cut and the reordering, so no
+	// control splits this row or reorders it twice.
+	subjText := email.SanitizeLine(e.Subject)
 	if e.ThreadDepth > 0 || e.ThreadPrefix != "" {
 		if cleaned := email.StripSubjectPrefix(subjText); cleaned != "" {
 			subjText = cleaned
 		}
 	}
-	subjText = email.BidiDisplay(subjText)
+	subjCS := decorateSubject(e, email.BidiDisplay(subjText), highlight)
+	if subjCS.Width() <= subjWidth {
+		return subjCS
+	}
+	// Cut in reading order, before reordering for display, and mark
+	// the cut: cut after reordering, a right-to-left subject kept its
+	// end and lost its first words, and a plain segment cut left a
+	// left-to-right subject ending mid-word with no ellipsis (or on a
+	// trailing space). The room is what the badges and thread prefix
+	// leave of the column.
+	room := subjWidth - (subjCS.Width() - terminal.Cells(subjText))
+	if room < 1 {
+		return subjCS.TruncateRight(subjWidth)
+	}
+	subjText = cutSubjectText(subjText, room)
+	return decorateSubject(e, email.BidiDisplay(subjText), highlight).TruncateRight(subjWidth)
+}
 
+// cutSubjectText is s cut to room cells in reading order, ending with
+// an ellipsis and no trailing space. A cut that would split a digit
+// run ("10:30", "2026-1107") backs off to before the run instead of
+// showing a mangled fragment of it.
+func cutSubjectText(s string, room int) string {
+	if room < 1 {
+		return ""
+	}
+	if terminal.Cells(s) <= room {
+		return s
+	}
+	head, _ := terminal.Cut(s, room-1)
+	if terminal.Cells(head) > room-1 {
+		head = ""
+	}
+	backedOff := false
+	if start, ok := splitDigitRun([]rune(s), len([]rune(head))); ok {
+		head = string([]rune(s)[:start])
+		backedOff = true
+	}
+	head = strings.TrimRight(head, " ")
+	if backedOff {
+		head = strings.TrimRight(strings.TrimSuffix(head, "-"), " ")
+	}
+	return head + terminal.Ellipsis
+}
+
+// splitDigitRun reports whether the cut after cut runes of runes falls
+// inside a digit run, and where that run starts: a run of digits with
+// single separators between digits, as in a time or a reference.
+func splitDigitRun(runes []rune, cut int) (int, bool) {
+	for i := 0; i < len(runes); {
+		if !unicode.IsDigit(runes[i]) {
+			i++
+			continue
+		}
+		end := digitRunEnd(runes, i)
+		if i < cut && cut < end {
+			return i, true
+		}
+		i = end
+	}
+	return 0, false
+}
+
+// digitRunEnd is where the digit run starting at start ends.
+func digitRunEnd(runes []rune, start int) int {
+	end := start + 1
+	for end < len(runes) {
+		if unicode.IsDigit(runes[end]) {
+			end++
+			continue
+		}
+		if !isDigitSeparator(runes[end]) || end+1 >= len(runes) || !unicode.IsDigit(runes[end+1]) {
+			break
+		}
+		end++
+	}
+	return end
+}
+
+// isDigitSeparator is a character that joins digits into one run when
+// a digit follows it: the colon in a time, the hyphen in a reference.
+func isDigitSeparator(r rune) bool {
+	switch r {
+	case ':', '.', ',', '-':
+		return true
+	}
+	return false
+}
+
+// decorateSubject is the subject cell around subjText, already in display
+// order: the thread prefix and the badges ahead of it, in the row's colours.
+func decorateSubject(e email.Email, subjText string, highlight bool) ColoredString {
 	prefixCS := renderThreadSubjectPrefix(e, highlight)
 	var textCS ColoredString
 	if highlight {
@@ -138,11 +233,10 @@ func renderSubject(e email.Email, subjWidth int, highlight bool) ColoredString {
 	if e.Account != "" {
 		// Padded to two cells, an emoji's width, so the subjects of rows with
 		// a letter and rows with an emoji start in the same column.
-		accBadge := runewidth.FillRight(AccountBadge(e), 2)
+		accBadge := terminal.Pad(AccountBadge(e), 2)
 		subjCS = withBadge(subjCS, accBadge, AccountColor(e.AccountIndex), highlight)
 	}
-
-	return subjCS.TruncateRight(subjWidth)
+	return subjCS
 }
 
 // withBadge puts badge, in fg, and a space ahead of subj, on the highlight
@@ -193,7 +287,7 @@ func AccountBadge(e email.Email) string {
 // are mutt's %Z letters, and the size is mutt's (%4c).
 const (
 	hiddenWidth = 2
-	flagsWidth  = 3
+	flagsWidth  = 4
 	iconsWidth  = 4
 	sizeWidth   = 4
 	// sizeColumnWidth is the size with its parentheses.
@@ -289,7 +383,11 @@ func renderHidden(e email.Email, highlight bool) ColoredString {
 
 // renderFlags is mutt's flag letters, each in a cell of its own so none hides
 // another: N for an unread message, or n for a collapsed thread whose hidden
-// messages include an unread one; r for replied; * for tagged.
+// messages include an unread one; r for replied; * for tagged by the
+// user in this session; ★ for flagged (starred) on the server. The
+// star is one cell in terminal.Cells -- the measure every column here
+// is held to -- which is what keeps a flagged row's subject in the
+// same column as every other row's.
 func renderFlags(e email.Email, highlight, tagged bool) ColoredString {
 	read := " "
 	switch {
@@ -298,17 +396,21 @@ func renderFlags(e email.Email, highlight, tagged bool) ColoredString {
 	case e.ThreadHiddenUnread:
 		read = "n"
 	}
-	replied, tag := " ", " "
+	replied, tag, flagged := " ", " ", " "
 	if e.IsReplied {
 		replied = "r"
 	}
 	if tagged {
 		tag = "*"
 	}
+	if e.Flagged {
+		flagged = "★"
+	}
 	return joinCols(
 		cell(read, ColorDate, highlight),
 		cell(replied, ColorHighlightFg, highlight),
 		cell(tag, ColorHighlightFg, highlight),
+		cell(flagged, ColorHighlightFg, highlight),
 	)
 }
 
@@ -320,6 +422,9 @@ func renderIcons(e email.Email, highlight bool) ColoredString {
 	}
 	if e.HasAttachment {
 		icons = append(icons, cell("📎", ColorHighlightFg, highlight))
+	}
+	if e.ThreadDetached {
+		icons = append(icons, cell("🧩", ColorHighlightFg, highlight))
 	}
 	return joinCols(icons...).TruncateRight(iconsWidth).PadRight(iconsWidth)
 }
@@ -400,13 +505,36 @@ func getBadgeFg(e email.Email) ColorID {
 // EndOfMsgGreen returns the centred "End of message" bar, width cells wide, on
 // the message-end background.
 func EndOfMsgGreen(width int, t *Theme) string {
+	if width <= 0 {
+		return ""
+	}
 	const label = " < End of message > "
 	b := newStyBuilder()
-	pad := max(0, (width-len(label))/2)
+	if width <= len(label) {
+		b.PushSegment(label[:width], ColorDefault, ColorMsgEndBg)
+		return b.Build().Render(t)
+	}
+	pad := (width - len(label)) / 2
+	rightPad := width - len(label) - pad
 	b.PushSegment(strings.Repeat(" ", pad), ColorDefault, ColorMsgEndBg)
 	b.PushSegment(label, ColorDefault, ColorMsgEndBg)
-	b.PushSegment(strings.Repeat(" ", width-len(label)-pad), ColorDefault, ColorMsgEndBg)
+	b.PushSegment(strings.Repeat(" ", rightPad), ColorDefault, ColorMsgEndBg)
 	return b.Build().Render(t)
+}
+
+// labelCountText is a tree node's count suffix: "(…)" when its counts
+// are a partial sum, "(unread/total)" or "(total)" otherwise, and ""
+// for no node.
+func labelCountText(n *label.TreeNode) string {
+	switch {
+	case n == nil:
+		return ""
+	case n.CountsUnknown:
+		return " (…)"
+	case n.MessagesUnread > 0:
+		return fmt.Sprintf(" (%d/%d)", n.MessagesUnread, n.MessagesTotal)
+	}
+	return fmt.Sprintf(" (%d)", n.MessagesTotal)
 }
 
 // MakeLabelLine renders one folder-tree row with its frame, expand arrow, name
@@ -441,22 +569,24 @@ func MakeLabelLine(e label.TreeEntry, isCursor bool, t *Theme, width int) string
 			segs = append(segs, Segment{Text: arrow, Fg: ColorDefault, Bg: ColorDefault})
 		}
 	}
-	folderText := e.Text
+	var suffix string
 	if e.Node != nil && len(e.Node.Children) > 0 {
-		folderText += fmt.Sprintf(" [%d]", label.CountAllDescendants(e.Node))
+		suffix = fmt.Sprintf(" [%d]", label.CountAllDescendants(e.Node))
 	}
+	count := labelCountText(e.Node)
+	// The name is cut to what the prefix, the descendant suffix and the
+	// counts leave of the width: uncut, a name wider than the pane drew
+	// past its edge and wrapped the tree panel, pushing rows off it.
+	nameW := terminal.Cells(e.Text)
+	if width > 0 {
+		prefixW := terminal.Cells("  ") + terminal.Cells(frame) + terminal.Cells(arrow)
+		nameW = width - prefixW - terminal.Cells(suffix) - terminal.Cells(count)
+	}
+	folderText := terminal.Truncate(e.Text, nameW) + suffix
 	if isCursor {
 		segs = append(segs, Segment{Text: folderText, Fg: ColorHighlightFg, Bg: ColorHighlightBg})
 	} else {
 		segs = append(segs, Segment{Text: folderText, Fg: ColorDefault, Bg: ColorDefault})
-	}
-	var count string
-	if e.Node != nil {
-		if e.Node.MessagesUnread > 0 {
-			count = fmt.Sprintf(" (%d/%d)", e.Node.MessagesUnread, e.Node.MessagesTotal)
-		} else {
-			count = fmt.Sprintf(" (%d)", e.Node.MessagesTotal)
-		}
 	}
 	if count != "" {
 		if isCursor {

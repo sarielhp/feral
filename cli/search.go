@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/sarielhp/feral/cache/cachedir"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -98,7 +97,7 @@ func runSearchContext(ctx context.Context, session *Session, query string) error
 	}
 
 	if flagSearchOutput != "" {
-		return exportSearchResults(ctx, session.out(), client, ids, query)
+		return exportSearchResults(ctx, session, client, ids, query)
 	}
 	return listSearchResults(ctx, session, client, ids, query)
 }
@@ -190,7 +189,8 @@ func saveSearchMailbox(client mailclient.Reader, emails []email.Email, query str
 // The messages are cached first and then read back one at a time rather than
 // held together in memory: --all can match thousands of messages, and some of
 // them carry large attachments.
-func exportSearchResults(ctx context.Context, w io.Writer, client mailclient.Reader, ids []email.ID, query string) error {
+func exportSearchResults(ctx context.Context, session *Session, client mailclient.Reader, ids []email.ID, query string) error {
+	w := session.out()
 	fmt.Fprintf(w, "%s Retrieving %d match(es) for %q...\n", app.PrefixInfo, len(ids), query)
 
 	ordered, err := cacheAndOrderForExport(ctx, client, ids)
@@ -199,6 +199,11 @@ func exportSearchResults(ctx context.Context, w io.Writer, client mailclient.Rea
 	}
 	if len(ordered) == 0 {
 		return fmt.Errorf("none of the %d match(es) could be retrieved", len(ids))
+	}
+
+	if session != nil && session.Config != nil && session.Config.DryRun {
+		fmt.Fprintf(w, "%s [DRY-RUN] Would write %d message(s) to %s\n", app.PrefixInfo, len(ordered), flagSearchOutput)
+		return nil
 	}
 
 	written, err := writeSearchMbox(client.Config().AccountCache, flagSearchOutput, ordered)

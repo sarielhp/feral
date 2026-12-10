@@ -19,7 +19,7 @@ feral link <subcommand> [args...]
 |---------|-------------|
 | [add](link-add.md) | Add a name that runs feral with arguments. |
 | [list (ls)](link-list.md) | List link names and what each one runs. |
-| [rm](link-rm.md) | Remove a link and its symlink. |
+| [rm (del)](link-rm.md) | Remove a link and its symlink. |
 
 ## Flags
 

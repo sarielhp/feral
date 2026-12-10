@@ -6,6 +6,8 @@ import (
 	"net/mail"
 	"slices"
 	"strings"
+
+	"github.com/sarielhp/feral/email"
 )
 
 // The user's edits to the book. An imported contact -- from Google or mutt --
@@ -320,7 +322,7 @@ func uniqueID(book *Book, id string) string {
 func normalizeAddresses(in []string) ([]string, error) {
 	var out []string
 	for _, entry := range in {
-		for part := range strings.SplitSeq(entry, ",") {
+		for _, part := range email.SplitAddressList(entry) {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue

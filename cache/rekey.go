@@ -28,9 +28,9 @@ func RekeyFlagState(from, to cachedir.Account, rename map[email.ID]email.ID) (ca
 		return carried, dropped, err
 	}
 	c, d := 0, 0
-	err = updateReadAndPending(to, func(_ map[email.ID]bool, pending map[email.ID]PendingRead) {
+	err = updateReadAndPendingMode(to, func(_ map[email.ID]bool, pending map[email.ID]PendingRead) {
 		c, d = rekeyInto(pending, oldPending, rename)
-	})
+	}, false)
 	return carried + c, dropped + d, err
 }
 

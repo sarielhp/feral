@@ -153,7 +153,9 @@ func (s MailService) out() io.Writer {
 
 // RunBackendTests exercises the selected account's Gmail REST surface, creating
 // and deleting a label and a message to prove the credentials can write. It is
-// refused under --read-only and --dry-run.
+// refused under --read-only and --dry-run, and on an account that refuses
+// changes, by gmail's doctorRefusal -- the one place that refusal lives,
+// because the diagnostic builds its own service and no decorator sees it.
 func (s MailService) RunBackendTests(config *cfg_g.Config) error {
 	return mailops.RunBackendTests(s.rep(), config)
 }
@@ -326,7 +328,7 @@ func (s OrganizeService) All(config *cfg_g.Config, client mailclient.MailClient,
 func (s OrganizeService) ByID(config *cfg_g.Config, client mailclient.MailClient, target label.Folder, ref string) error {
 	id := cachedID(client.Config().AccountCache, ref)
 	err := organize.ArchiveByID(s.rep(), config, client, target, ref)
-	if err == nil {
+	if err == nil && !mailclient.Refuses(client) && (config == nil || !config.ReadOnly) {
 		contacts.RecordArchivedSender(config, client.Config().AccountCache, id)
 	}
 	return err
@@ -549,6 +551,12 @@ func (s CalendarService) CheckICSDetailed(config *cfg_g.Config, icsData []byte) 
 // mbox. Both delegate straight to the factory and report nothing, so unlike the
 // other services this one carries no reporter.
 type AccountService struct{}
+
+// TokenFiles are the paths the account's token may be under; see
+// mailops.TokenFiles.
+func (AccountService) TokenFiles(configDir string, acc cfg_acc.AccountConfig) []string {
+	return mailops.TokenFiles(configDir, acc)
+}
 
 // TokenPath reports where the account's OAuth token lives, or "" for a backend
 // that has none.

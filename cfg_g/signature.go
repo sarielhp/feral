@@ -56,31 +56,61 @@ func WriteSignature(configDir, name, sig string) error {
 	if path == "" {
 		return fmt.Errorf("account %q has no configuration directory to keep a signature in", name)
 	}
+	if err := writeSignatureFile(path, sig); err != nil {
+		return fmt.Errorf("the signature of account %q: %w", name, err)
+	}
+	return nil
+}
+
+// writeSignatureFile writes a signature file: WriteSignature's, and the
+// sync's, which names the file by its account's directory.
+func writeSignatureFile(path, sig string) error {
+	if configWritesForbidden.Load() {
+		return ErrConfigWriteForbidden
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return fmt.Errorf("creating the directory of account %q: %w", name, err)
+		return err
 	}
 	return atomicWriteFile(path, []byte(sig), 0600)
 }
 
-// EditorCommand is the program and arguments that edit path: the configured
-// editor and its arguments, else $EDITOR, else "emacs -nw". A nil config is
-// the environment's choice alone.
+// removeSignatureFile removes a signature file: a signature deleted on
+// another machine, which leaves this one with none (not an empty one).
+func removeSignatureFile(path string) error {
+	if configWritesForbidden.Load() {
+		return ErrConfigWriteForbidden
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// EditorCommand is the program and arguments that edit path; see
+// EditorWords for which.
 func EditorCommand(cfg *Config, path string) (string, []string) {
-	editor := ""
-	if cfg != nil {
-		editor = cfg.Editor
+	words := EditorWords(cfg)
+	return words[0], append(words[1:], path)
+}
+
+// DefaultEditor is the editor a first run writes into config.json, program
+// first. It is a setting, not a rule: what runs is the configured editor
+// with exactly its editor_args, and nothing adds a flag to a program by name.
+func DefaultEditor() []string { return []string{"emacs", "-nw"} }
+
+// EditorWords is the editor EditorCommand runs, program first, without the
+// file -- what `config get editor` prints: the configured editor with
+// exactly its editor_args, else $EDITOR split into words, else
+// DefaultEditor. A nil config is the environment's choice alone.
+func EditorWords(cfg *Config) []string {
+	if cfg != nil && cfg.Editor != "" {
+		return append([]string{cfg.Editor}, cfg.EditorArgs...)
 	}
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
+	if env := os.Getenv("EDITOR"); env != "" {
+		if words, err := SplitCommandLine(env); err == nil && len(words) > 0 {
+			return words
+		}
+		return []string{env}
 	}
-	if editor == "" {
-		editor = "emacs"
-	}
-	var args []string
-	if cfg != nil && len(cfg.EditorArgs) > 0 {
-		args = append(args, cfg.EditorArgs...)
-	} else if editor == "emacs" {
-		args = append(args, "-nw")
-	}
-	return editor, append(args, path)
+	return DefaultEditor()
 }

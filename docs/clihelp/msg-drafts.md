@@ -18,8 +18,8 @@ feral msg drafts <ls | rm <id>... | server ...>
 
 | Command | Description |
 |---------|-------------|
-| [ls](msg-drafts-ls.md) | List saved drafts, newest first. |
-| [rm](msg-drafts-rm.md) | Delete saved drafts by ID. |
+| [ls (list)](msg-drafts-ls.md) | List saved drafts, newest first. |
+| [rm (del)](msg-drafts-rm.md) | Delete saved drafts by ID. |
 | [server](msg-drafts-server.md) | List, trash or prune drafts on the server. |
 
 ## Flags

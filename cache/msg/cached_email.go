@@ -165,6 +165,7 @@ func applyInfo(info *Info, parsed *email.Email) *email.Email {
 		parsed.IsSpam = info.IsSpam()
 		parsed.IsPolitical = info.IsPolitical()
 		parsed.IsBlacklisted = info.IsBlacklisted()
+		parsed.Flagged = info.Flagged
 	}
 	return parsed
 }

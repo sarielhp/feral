@@ -45,6 +45,7 @@ func TrashRemover(src mailclient.MailClient, trash label.Folder) Remover {
 // the source, and err says which step it was; a removal that fails stays owed
 // in the journal, for the next Mover over this account to finish.
 func (m *Mover) MoveAll(ids []email.ID, dest label.Folder) (moved []email.ID, err error) {
+	ids = email.DedupeIDs(ids)
 	var errs []error
 	for _, id := range ids {
 		raw, readErr := m.src.GetRawMessage(id)
@@ -71,6 +72,33 @@ func (m *Mover) MoveAll(ids []email.ID, dest label.Folder) (moved []email.ID, er
 		errs = append(errs, fmt.Errorf("remove from %s: %w", m.source, flushErr))
 	}
 	return moved, errors.Join(errs...)
+}
+
+// CopyAll copies ids from the Mover's source client into dest and returns the
+// IDs that were uploaded alongside the count of messages already present at
+// dest. The source is never modified.
+func (m *Mover) CopyAll(ids []email.ID, dest label.Folder) (copied []email.ID, existed int, err error) {
+	ids = email.DedupeIDs(ids)
+	var errs []error
+	for _, id := range ids {
+		raw, readErr := m.src.GetRawMessage(id)
+		if readErr != nil {
+			errs = append(errs, fmt.Errorf("%s: read: %w", id, readErr))
+			continue
+		}
+		parsed := email.ParseReader(bytes.NewReader(raw), id, "")
+		res := m.Copy(Item{ID: id, Parsed: parsed, Raw: raw, Dest: dest})
+		if !res.OK() {
+			errs = append(errs, fmt.Errorf("%s: %s: %w", id, res.Failed, errOr(res.Err)))
+			continue
+		}
+		if res.Existed {
+			existed++
+			continue
+		}
+		copied = append(copied, id)
+	}
+	return copied, existed, errors.Join(errs...)
 }
 
 // errOr is err, or a generic one for a step that failed without saying why

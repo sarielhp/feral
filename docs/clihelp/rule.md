@@ -19,8 +19,9 @@ feral rule <subcommand> [args...]
 |---------|-------------|
 | [add](rule-add.md) | Add rule by sender or message ID. |
 | [add-title](rule-add-title.md) | Add rule matching subject prefix. |
+| [add-list](rule-add-list.md) | Add rule matching a mailing list. |
 | [add-domain](rule-add-domain.md) | Add rule for a sender's domain. |
-| [rm (del)](rule-rm.md) | Remove rule by sender or subject. |
+| [rm (del)](rule-rm.md) | Remove rule by sender, subject or list. |
 | [list (ls)](rule-list.md) | List custom routing rules. |
 | [tidy](rule-tidy.md) | Remove duplicate routing rules. |
 | [rm-all](rule-rm-all.md) | Delete all rules for account. |

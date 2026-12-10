@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,14 +21,33 @@ import (
 	"time"
 
 	"github.com/sarielhp/feral/cache"
+	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/folderindex"
+	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/mailclient"
 )
 
 type graphMessage struct {
-	ID               string    `json:"id"`
-	IsRead           bool      `json:"isRead"`
-	ReceivedDateTime time.Time `json:"receivedDateTime"`
+	ID               string     `json:"id"`
+	IsRead           bool       `json:"isRead"`
+	ReceivedDateTime time.Time  `json:"receivedDateTime"`
+	Flag             *graphFlag `json:"flag"`
+}
+
+// graphFlag is Graph's follow-up flag on a message; FlagStatus is
+// "flagged", "complete" or "notFlagged".
+type graphFlag struct {
+	FlagStatus string `json:"flagStatus"`
+}
+
+// syncOutlookFlaggedState records the flag state a Graph listing
+// reported into the cache index. A failure is logged, not returned:
+// the listing succeeded, and the flag lane can be resynced by the
+// next one.
+func syncOutlookFlaggedState(cacheDir cachedir.Account, flagged map[email.ID]bool) {
+	if err := msg.SetFlaggedBatch(cacheDir, flagged); err != nil {
+		slog.Error("Failed to save flagged state after Outlook sync", slog.Any("error", err))
+	}
 }
 
 // graphThrottleRetries is how many times a throttled download waits and tries
@@ -39,55 +61,80 @@ func (c *client) downloadRawMessage(messageID email.ID) ([]byte, error) {
 }
 
 func (c *client) downloadRawMessageContext(ctx context.Context, messageID email.ID) ([]byte, error) {
-	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/$value", messageID)
-
-	var lastStatus int
-	var lastBody string
-	for attempt := range graphThrottleRetries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := c.client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-
-		if resp.StatusCode == http.StatusOK {
-			lr := io.LimitReader(resp.Body, maxMessageDownloadBytes+1)
-			data, readErr := io.ReadAll(lr)
-			_ = resp.Body.Close()
-			if readErr != nil {
-				return nil, readErr
-			}
-			if int64(len(data)) > maxMessageDownloadBytes {
-				return nil, fmt.Errorf("message download exceeded maximum allowed size (%d bytes)", maxMessageDownloadBytes)
-			}
-			return data, nil
-		}
-
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		lastStatus, lastBody = resp.StatusCode, strings.TrimSpace(string(body))
-		retryAfter, throttled := graphRetryAfter(resp)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/$value", url.PathEscape(string(messageID)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusOK {
+		lr := io.LimitReader(resp.Body, maxMessageDownloadBytes+1)
+		data, readErr := io.ReadAll(lr)
 		_ = resp.Body.Close()
-
-		if !throttled || attempt == graphThrottleRetries-1 {
-			break
+		if readErr != nil {
+			return nil, readErr
 		}
-		slog.Debug("throttled by Graph, waiting before retry",
-			slog.String("msgID", string(messageID)), slog.Duration("wait", retryAfter))
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(retryAfter):
+		if int64(len(data)) > maxMessageDownloadBytes {
+			return nil, fmt.Errorf("message download exceeded maximum allowed size (%d bytes)", maxMessageDownloadBytes)
+		}
+		if !looksLikeMIME(resp.Header.Get("Content-Type"), data) {
+			return nil, fmt.Errorf("download of message %s answered 200 with something that is not a message (Content-Type %q)",
+				messageID, resp.Header.Get("Content-Type"))
+		}
+		return data, nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	_ = resp.Body.Close()
+	return nil, fmt.Errorf("failed to download raw message %s, status %d: %s",
+		messageID, resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
+// looksLikeMIME reports whether a 200 from $value is a message: one that
+// begins with a header field and is not labelled JSON or HTML. A captive
+// portal or a broken proxy answers 200 with a page, and msgstore caches
+// whatever the fetch returns, so that page used to be stored -- and shown
+// from then on -- as the message. (Not checked against live Graph: if it
+// ever labelled a message JSON or HTML, that message would fail to download.)
+func looksLikeMIME(contentType string, data []byte) bool {
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	if mediaType == "application/json" || mediaType == "text/html" {
+		return false
+	}
+	first, _, _ := bytes.Cut(data, []byte("\n"))
+	name, _, found := bytes.Cut(first, []byte(":"))
+	if !found || len(name) == 0 {
+		return false
+	}
+	for _, b := range name {
+		if b < '!' || b > '~' { // RFC 5322 field-name: printable ASCII
+			return false
 		}
 	}
+	return true
+}
 
-	return nil, fmt.Errorf("failed to download raw message %s, status %d: %s",
-		messageID, lastStatus, lastBody)
+// decodeGraphAnswer reads a mutator's 2xx answer into out (nil discards it).
+// An empty body is Graph's 202 or 204; anything else must be JSON. A captive
+// portal's 200 page, or an answer cut off mid-read, used to be taken as
+// success on the status alone: a move, delete, mark or send that never
+// reached Graph -- or whose result, a moved message's new ID, was lost --
+// was reported done.
+func decodeGraphAnswer(resp *http.Response, what string, out any) error {
+	if out == nil {
+		out = &struct{}{}
+	}
+	// A PATCH or copy answers with the whole message entity; bound it.
+	err := json.NewDecoder(io.LimitReader(resp.Body, maxMessageDownloadBytes)).Decode(out)
+	if err == nil || err == io.EOF {
+		return nil
+	}
+	return fmt.Errorf("%s: status %d, but the answer is not Graph's: %w", what, resp.StatusCode, err)
 }
 
 // graphRetryAfter reports how long to wait before retrying, and whether the
@@ -104,25 +151,28 @@ func graphRetryAfter(resp *http.Response) (time.Duration, bool) {
 }
 
 func (c *client) fetchFolderMessages(folderID string, limit int) ([]graphMessage, error) {
-	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/messages?$top=%d&$select=id,isRead,receivedDateTime", folderID, limit)
-	resp, err := c.client.Get(urlStr)
-	if err != nil {
-		return nil, err
+	pageTop := limit
+	if pageTop > 1000 {
+		pageTop = 1000
 	}
-	defer resp.Body.Close()
+	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/messages?$top=%d&$select=id,isRead,receivedDateTime,flag", url.PathEscape(folderID), pageTop)
+	var all []graphMessage
+	for urlStr != "" && len(all) < limit {
+		page, nextLink, err := c.fetchFolderMessagePage(urlStr)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+		urlStr = nextLink
+	}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
+}
 
-	if resp.StatusCode != http.StatusOK {
-		b := readErrorBody(resp.Body)
-		return nil, fmt.Errorf("fetching messages failed: status %d: %s", resp.StatusCode, b)
-	}
-
-	var res struct {
-		Value []graphMessage `json:"value"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return nil, err
-	}
-	return res.Value, nil
+func (c *client) fetchFolderMessagePage(urlStr string) ([]graphMessage, string, error) {
+	return fetchGraphPage[graphMessage](c.client, urlStr, "messages")
 }
 
 func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]email.ID, error) {
@@ -172,6 +222,11 @@ func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]email.
 		slog.Warn("some messages in folder could not be downloaded",
 			slog.String("folder", folderName), slog.Any("error", err))
 	}
+	flagged := make(map[email.ID]bool, len(messages))
+	for _, msgItem := range messages {
+		flagged[email.ID(msgItem.ID)] = msgItem.Flag != nil && msgItem.Flag.FlagStatus == "flagged"
+	}
+	syncOutlookFlaggedState(cacheDir, flagged)
 
 	if err := folderindex.ReplaceAll(cacheDir, folderName, ids); err != nil {
 		slog.Error("FetchAndDownloadEmails: ReplaceAll failed", slog.String("folder", folderName), slog.Any("error", err))
@@ -180,9 +235,12 @@ func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]email.
 	return ids, nil
 }
 
-func (c *client) postGraphWithRetry(urlStr string, bodyBytes []byte) (*http.Response, error) {
+func (c *client) postGraphWithRetry(ctx context.Context, urlStr string, bodyBytes []byte) (*http.Response, error) {
 	for attempt := range graphThrottleRetries {
-		req, err := http.NewRequest(http.MethodPost, urlStr, bytes.NewReader(bodyBytes))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(bodyBytes))
 		if err != nil {
 			return nil, err
 		}
@@ -195,10 +253,18 @@ func (c *client) postGraphWithRetry(urlStr string, bodyBytes []byte) (*http.Resp
 		if !throttled || attempt == graphThrottleRetries-1 {
 			return resp, nil
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		if retryAfter > maxThrottleWait {
+			retryAfter = maxThrottleWait
+		}
 		slog.Debug("throttled by Graph, waiting before retry",
 			slog.String("url", urlStr), slog.Duration("wait", retryAfter))
-		time.Sleep(retryAfter)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(retryAfter):
+		}
 	}
 	return nil, fmt.Errorf("post to %s failed after %d retries", urlStr, graphThrottleRetries)
 }
@@ -207,20 +273,30 @@ func (c *client) moveSingleEmail(messageID email.ID, destFolderID string) (email
 	bodyBytes, _ := json.Marshal(map[string]string{
 		"destinationId": destFolderID,
 	})
-	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/move", messageID)
-	resp, err := c.postGraphWithRetry(urlStr, bodyBytes)
+	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/move", url.PathEscape(string(messageID)))
+	resp, err := c.postGraphWithRetry(context.Background(), urlStr, bodyBytes)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		b := readErrorBody(resp.Body)
-		return "", fmt.Errorf("move failed: status %d: %s", resp.StatusCode, b)
+		gse := graphStatusError{msg: fmt.Sprintf("move failed: status %d: %s", resp.StatusCode, b), status: resp.StatusCode}
+		if resp.StatusCode == http.StatusNotFound {
+			gse.err = mailclient.ErrMessageGone
+		}
+		return "", gse
 	}
 	var res struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err == nil && res.ID != "" {
+	if err := decodeGraphAnswer(resp, "move", &res); err != nil {
+		return "", err
+	}
+	if res.ID != "" {
 		return email.ID(res.ID), nil
 	}
 	return messageID, nil
@@ -232,23 +308,46 @@ func (c *client) DeleteMessages(messageIDs []email.ID, _ label.Folder) error {
 	if err := c.init(); err != nil {
 		return err
 	}
+	var failed []email.ID
+	var firstErr error
 	for _, id := range messageIDs {
-		urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/permanentDelete", id)
-		resp, err := c.postGraphWithRetry(urlStr, nil)
+		urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/permanentDelete", url.PathEscape(string(id)))
+		resp, err := c.postGraphWithRetry(context.Background(), urlStr, nil)
 		if err != nil {
-			return err
+			failed = append(failed, id)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
-		ok := resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK
-		detail := ""
-		if !ok {
-			detail = readErrorBody(resp.Body)
-		}
+		err = graphActionAnswer(resp, "permanent delete failed")
 		_ = resp.Body.Close()
-		if !ok {
-			return fmt.Errorf("permanent delete failed: status %d: %s", resp.StatusCode, detail)
+		if err != nil {
+			failed = append(failed, id)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
+	if firstErr != nil {
+		return &mailclient.PartialMoveError{Failed: failed, Err: firstErr}
+	}
 	return nil
+}
+
+// graphActionAnswer checks Graph's answer to an action that creates or
+// changes something -- a permanentDelete, a folder rename or delete, a rule
+// create or delete. Graph answers 204 with no body to deletes, 201 with the
+// created entity to a rule create, and 200 with the changed entity
+// elsewhere; a 200 or 201 is accepted only when its body decodes as Graph
+// JSON, so a captive portal's HTML page is an error rather than a change
+// reported done. what names the action in the status error.
+func graphActionAnswer(resp *http.Response, what string) error {
+	switch resp.StatusCode {
+	case http.StatusNoContent, http.StatusCreated, http.StatusOK:
+		return decodeGraphAnswer(resp, what, nil)
+	}
+	return fmt.Errorf("%s: status %d: %s", what, resp.StatusCode, readErrorBody(resp.Body))
 }
 
 func (c *client) MoveEmail(messageIDs []email.ID, _ label.Folder, dest label.Folder) error {
@@ -282,22 +381,36 @@ func (c *client) MoveEmail(messageIDs []email.ID, _ label.Folder, dest label.Fol
 	return nil
 }
 
-func (c *client) copySingleEmail(messageID email.ID, destFolderID string) error {
+// copySingleEmail copies a message and returns the copy's ID.
+func (c *client) copySingleEmail(messageID email.ID, destFolderID string) (email.ID, error) {
 	bodyBytes, _ := json.Marshal(map[string]string{
 		"destinationId": destFolderID,
 	})
-	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/copy", messageID)
-	resp, err := c.postGraphWithRetry(urlStr, bodyBytes)
+	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/copy", url.PathEscape(string(messageID)))
+	resp, err := c.postGraphWithRetry(context.Background(), urlStr, bodyBytes)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		b := readErrorBody(resp.Body)
-		return fmt.Errorf("copy failed: status %d: %s", resp.StatusCode, b)
+		return "", fmt.Errorf("copy failed: status %d: %s", resp.StatusCode, b)
 	}
-	return nil
+	var res struct {
+		ID string `json:"id"`
+	}
+	if err := decodeGraphAnswer(resp, "copy", &res); err != nil {
+		return "", err
+	}
+	return email.ID(res.ID), nil
 }
+
+// IndexesCopies marks a backend whose copies have IDs of their own; see
+// mailclient.CopyIndexer.
+func (c *client) IndexesCopies() {}
 
 func (c *client) CopyEmail(messageIDs []email.ID, _ label.Folder, dest label.Folder) error {
 	destLabelName := dest.String()
@@ -314,15 +427,22 @@ func (c *client) CopyEmail(messageIDs []email.ID, _ label.Folder, dest label.Fol
 			return err
 		}
 	}
-	var failed []email.ID
+	var failed, copies []email.ID
 	var firstErr error
 	for _, id := range messageIDs {
-		if err := c.copySingleEmail(id, destFolderID); err != nil {
+		copyID, err := c.copySingleEmail(id, destFolderID)
+		switch {
+		case err != nil:
 			failed = append(failed, id)
 			if firstErr == nil {
 				firstErr = err
 			}
+		case copyID != "":
+			copies = append(copies, copyID)
 		}
+	}
+	if err := folderindex.AppendBatch(c.config.AccountCache, destLabelName, copies); err != nil {
+		c.rep.Warnf("Indexing %d copied message(s) under %s failed: %v\n", len(copies), destLabelName, err)
 	}
 	if firstErr != nil {
 		return &mailclient.PartialMoveError{Failed: failed, Err: firstErr}
@@ -385,22 +505,20 @@ func (c *client) DeleteAllSpam() error {
 	return nil
 }
 
-// destroyBatch deletes each message and returns how many the server confirmed.
+// destroyBatch permanently deletes each message and returns how many the server confirmed.
 func (c *client) destroyBatch(ids []email.ID) int {
 	c.rep.Infof("Permanently destroying %d message(s) in Outlook Junk folder...\n", len(ids))
 	destroyed := 0
 	for _, id := range ids {
-		req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s", id), nil)
+		urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/permanentDelete", url.PathEscape(string(id)))
+		resp, err := c.postGraphWithRetry(context.Background(), urlStr, nil)
 		if err != nil {
 			continue
 		}
-		resp, err := c.client.Do(req)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
-				destroyed++
-			}
+		if graphActionAnswer(resp, "permanent delete failed") == nil {
+			destroyed++
 		}
+		_ = resp.Body.Close()
 	}
 	return destroyed
 }
@@ -414,7 +532,7 @@ func (c *client) MarkAsUnread(messageIDs []email.ID) error {
 }
 
 // setRead sets or clears isRead on each message. Graph has no batch PATCH, so
-// the messages go one request at a time.
+// the messages go one request at a time, stopping at the first failure.
 func (c *client) setRead(messageIDs []email.ID, read bool) error {
 	if err := c.init(); err != nil {
 		return err
@@ -423,23 +541,61 @@ func (c *client) setRead(messageIDs []email.ID, read bool) error {
 		bodyBytes, _ := json.Marshal(map[string]bool{
 			"isRead": read,
 		})
-		req, err := http.NewRequest(http.MethodPatch, fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s", id), bytes.NewBuffer(bodyBytes))
-		if err != nil {
+		if err := c.patchMessage(id, bodyBytes, "set read state"); err != nil {
 			return err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := c.client.Do(req)
-		if err != nil {
-			return err
-		}
-		if resp != nil {
-			resp.Body.Close()
-			if resp.StatusCode >= 400 {
-				return fmt.Errorf("outlook set read state returned status %d", resp.StatusCode)
-			}
 		}
 	}
 	return nil
+}
+
+func (c *client) SetFlagged(messageIDs []email.ID, flagged bool) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	if err := c.init(); err != nil {
+		return err
+	}
+	status, what := "notFlagged", "unflagged"
+	if flagged {
+		status, what = "flagged", "flagged"
+	}
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"flag": map[string]string{"flagStatus": status},
+	})
+	var failed []email.ID
+	var firstErr error
+	for _, id := range messageIDs {
+		if err := c.patchMessage(id, bodyBytes, "set flag status"); err != nil {
+			failed = append(failed, id)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if len(failed) > 0 {
+		return &mailclient.PartialMoveError{Failed: failed, Err: firstErr, What: what}
+	}
+	return nil
+}
+
+// patchMessage PATCHes one message with bodyBytes and reports Graph's
+// answer as an error unless it accepted the change: a failure status,
+// or a 2xx whose body is not Graph's JSON.
+func (c *client) patchMessage(id email.ID, bodyBytes []byte, what string) error {
+	req, err := http.NewRequest(http.MethodPatch, fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s", url.PathEscape(string(id))), bytes.NewReader(bodyBytes))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("outlook %s returned status %d: %s", what, resp.StatusCode, readErrorBody(resp.Body))
+	}
+	return decodeGraphAnswer(resp, what, nil)
 }
 
 func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID, error) {
@@ -450,7 +606,9 @@ func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID,
 
 	targetFolderID, err := c.getFolderID(targetLabel)
 	if err != nil {
-		_ = c.EnsureLabelExists(target)
+		if ensureErr := c.EnsureLabelExists(target); ensureErr != nil {
+			return "", fmt.Errorf("ensure upload target folder %q: %w", targetLabel, ensureErr)
+		}
 		targetFolderID, err = c.getFolderID(targetLabel)
 		if err != nil {
 			return "", err
@@ -478,20 +636,65 @@ func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID,
 	var res struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return "", err
+	if decodeErr := json.NewDecoder(resp.Body).Decode(&res); decodeErr != nil {
+		return "", decodeErr
 	}
 
-	return c.moveSingleEmail(email.ID(res.ID), targetFolderID)
+	id, err := c.moveSingleEmail(email.ID(res.ID), targetFolderID)
+	if refused(err) {
+		c.discardDraft(email.ID(res.ID))
+	}
+	return id, err
 }
 
+// graphStatusError is a request Graph answered with a failure status. err,
+// when set, is what the status means in mailclient terms -- a move's 404 is
+// ErrMessageGone -- and Unwrap exposes it without losing the status refused
+// reads.
+type graphStatusError struct {
+	msg    string
+	status int
+	err    error
+}
+
+func (e graphStatusError) Error() string { return e.msg }
+
+func (e graphStatusError) Unwrap() error { return e.err }
+
+// refused reports whether err is Graph's answer that it did not act: a 4xx,
+// or a 503 the throttle retries gave up on. After any other failure -- the
+// connection, a 5xx, an unreadable answer -- it may have acted.
+func refused(err error) bool {
+	var gse graphStatusError
+	return errors.As(err, &gse) && !mailclient.ServerMayHaveActed(gse.status)
+}
+
+// discardDraft deletes the draft an upload created before Graph refused
+// to file it; left, every failed attempt -- and its retry -- added one to
+// Drafts. Called only on a refusal: after an ambiguous failure the draft
+// may be the moved message, which keeps its ID under immutable IDs, and
+// deleting it would delete that message. A send creates no draft any
+// more (SendEmail posts to /me/sendMail), so this is the upload's alone.
+func (c *client) discardDraft(id email.ID) {
+	if err := c.DeleteMessages([]email.ID{id}, label.Folder{}); err != nil {
+		c.rep.Warnf("The draft %s left by the failed attempt could not be removed: %v\n", id, err)
+	}
+}
+
+// SendEmail sends rawBytes as MIME through Graph's /me/sendMail, which
+// keeps the message's headers as written. The draft path it replaces --
+// create a draft at POST /me/messages, then POST /messages/{id}/send --
+// dropped them: live, the delivered message and the Sent Items copy both
+// carried References and In-Reply-To empty, so a reply never threaded in
+// a header-based client. Nothing used the draft's ID (SendEmail returns
+// only an error), so no caller changes.
 func (c *client) SendEmail(rawBytes []byte) error {
 	if err := c.init(); err != nil {
 		return err
 	}
 
 	b64Content := base64.StdEncoding.EncodeToString(rawBytes)
-	req, err := http.NewRequest(http.MethodPost, "https://graph.microsoft.com/v1.0/me/messages", strings.NewReader(b64Content))
+	req, err := http.NewRequest(http.MethodPost, "https://graph.microsoft.com/v1.0/me/sendMail", strings.NewReader(b64Content))
 	if err != nil {
 		return err
 	}
@@ -499,38 +702,34 @@ func (c *client) SendEmail(rawBytes []byte) error {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return err
+		if errors.Is(err, mailclient.ErrInteractiveAuthRequired) || errors.Is(err, errTokenUnavailable) {
+			// No token, so no request reached Graph: the message was
+			// certainly not sent, and an outbox flush must leave it
+			// queued rather than hold it as may-have-been-sent.
+			return err
+		}
+		// The one request that sends is gone unanswered -- a reset, a
+		// cut-off or a timeout after connecting: the message may have
+		// gone out, and is marked so an outbox flush does not send it
+		// twice. A dial failure is recognised as offline by the caller
+		// beneath this wrap.
+		return fmt.Errorf("%w: sendMail: %w", mailclient.ErrSendOutcomeUnknown, err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
 		b := readErrorBody(resp.Body)
-		return fmt.Errorf("create draft for sending returned status %d: %s", resp.StatusCode, b)
+		sendErr := fmt.Errorf("sendMail returned status %d: %s", resp.StatusCode, b)
+		if mailclient.ServerMayHaveActed(resp.StatusCode) {
+			return fmt.Errorf("%w: %w", mailclient.ErrSendOutcomeUnknown, sendErr)
+		}
+		return sendErr
 	}
-
-	var res struct {
-		ID string `json:"id"`
+	if err := decodeGraphAnswer(resp, "sendMail", nil); err != nil {
+		return fmt.Errorf("%w: %w", mailclient.ErrSendOutcomeUnknown, err)
 	}
-	if decodeErr := json.NewDecoder(resp.Body).Decode(&res); decodeErr != nil {
-		return decodeErr
-	}
-
-	sendURL := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages/%s/send", res.ID)
-	reqSend, err := http.NewRequest(http.MethodPost, sendURL, nil)
-	if err != nil {
-		return err
-	}
-
-	respSend, err := c.client.Do(reqSend)
-	if err != nil {
-		return err
-	}
-	defer respSend.Body.Close()
-
-	if respSend.StatusCode != http.StatusAccepted && respSend.StatusCode != http.StatusOK {
-		b := readErrorBody(respSend.Body)
-		return fmt.Errorf("send draft returned status %d: %s", respSend.StatusCode, b)
-	}
-
 	return nil
 }

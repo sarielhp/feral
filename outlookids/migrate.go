@@ -11,8 +11,8 @@
 // The rebuild keeps what cannot be fetched again and lets the rest be
 // re-derived. Each cached body is copied under its new ID with the user's
 // override, the scan's evidence and any LLM summary; the read, replied and
-// pending-read state, the training ledgers, the saved result sets and the
-// watcher's seen IDs are renamed. The folder indexes are left to the next
+// pending-read state, the training ledgers, the saved result sets, the
+// watcher's seen IDs and the follow-up reminders are renamed. The folder indexes are left to the next
 // listing. The new cache is built beside the old one and swapped in by rename,
 // and the old one is kept, renamed, as the fallback.
 package outlookids
@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache"
@@ -33,6 +34,7 @@ import (
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cache/virtual"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/followup"
 	"github.com/sarielhp/feral/train"
 	"github.com/sarielhp/feral/watcher"
 )
@@ -160,6 +162,14 @@ func migrateLocked(ctx context.Context, opts Options, staging string, rep Report
 		return rep, err
 	}
 	rep.WatcherErr = watcher.RekeySeen(opts.CacheRoot, opts.AccountName, rename)
+	if opts.CacheRoot != "" {
+		if err := followup.Rekey(opts.CacheRoot, opts.AccountName, func(id email.ID) (email.ID, bool) {
+			newID, mapped := rename[id]
+			return newID, mapped
+		}); err != nil {
+			return rep, fmt.Errorf("renaming follow-up reminders: %w", err)
+		}
+	}
 	return rep, nil
 }
 
@@ -205,7 +215,8 @@ func spliceInFlight(live cachedir.Account) bool {
 	return json.Unmarshal(data, &j) != nil || len(j.Entries) > 0
 }
 
-// collectIDs is every message ID the account's cache and the watcher keep.
+// collectIDs is every message ID the account's cache, the watcher and
+// the follow-up record keep for the account.
 func collectIDs(live cachedir.Account, opts Options) ([]email.ID, error) {
 	set := make(map[email.ID]bool)
 	msg.ForEachID(live, func(id email.ID) bool {
@@ -245,11 +256,34 @@ func collectIDs(live cachedir.Account, opts Options) ([]email.ID, error) {
 	for _, id := range seen {
 		set[id] = true
 	}
+	if err := collectFollowupIDs(set, opts); err != nil {
+		return nil, err
+	}
 	ids := make([]email.ID, 0, len(set))
 	for id := range set {
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+// collectFollowupIDs adds the account's follow-up reminder IDs to
+// set: the record lives in the download directory, outside the
+// cache, and its IDs must be translated with the rest or the
+// reminders would name messages the migrated cache no longer holds.
+func collectFollowupIDs(set map[email.ID]bool, opts Options) error {
+	if opts.CacheRoot == "" {
+		return nil
+	}
+	record, err := followup.Load(opts.CacheRoot)
+	if err != nil {
+		return fmt.Errorf("reading follow-up reminders: %w", err)
+	}
+	for _, e := range record.Entries {
+		if strings.EqualFold(e.Account, opts.AccountName) {
+			set[e.ID] = true
+		}
+	}
+	return nil
 }
 
 // buildStaging writes the new cache: messages, flags, ledgers, saved sets and

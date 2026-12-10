@@ -164,6 +164,23 @@ func Remove(downloadDir, account string, id email.ID) error {
 	})
 }
 
+// RemoveIfUntil drops the account's entry for id only if its Until matches
+// until, so a concurrent re-snooze to a later time is not deleted.
+func RemoveIfUntil(downloadDir, account string, id email.ID, until time.Time) error {
+	return update(downloadDir, func(f *File) bool {
+		kept := f.Entries[:0]
+		for _, e := range f.Entries {
+			if e.same(account, id) && e.Until.Equal(until) {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		changed := len(kept) != len(f.Entries)
+		f.Entries = kept
+		return changed
+	})
+}
+
 // Relabel renames an account in the record, for `account rename`. It is
 // idempotent: a rerun after a crash finds nothing left to rename.
 func Relabel(downloadDir, from, to string) error {
@@ -176,7 +193,7 @@ func Relabel(downloadDir, from, to string) error {
 	return update(downloadDir, func(f *File) bool {
 		changed := false
 		for i := range f.Entries {
-			if f.Entries[i].Account == from {
+			if strings.EqualFold(f.Entries[i].Account, from) && f.Entries[i].Account != to {
 				f.Entries[i].Account = to
 				changed = true
 			}

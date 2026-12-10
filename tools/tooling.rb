@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'digest'
+require 'etc'
 require 'fileutils'
 require 'json'
 require 'open3'
@@ -12,6 +13,7 @@ module Tooling
   VERSION = /\A(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z/
   DEEP_TOOLS = %w[govulncheck gocritic shadow revive dupl].freeze
   HELP_FLAGS = %w[-h --help].freeze
+  PRINT_MU = Mutex.new
 
   module_function
 
@@ -98,19 +100,38 @@ module Tooling
     File.expand_path(path)
   end
 
-  def capture(*args)
-    Open3.capture3([args.first, args.first], *args.drop(1))
+  def capture(*args, env: {})
+    Open3.capture3(env, [args.first, args.first], *args.drop(1))
   rescue SystemCallError => e
     raise "cannot execute #{args.first}: #{e.message}"
   end
 
-  def run(*args)
-    out, err, status = capture(*args)
-    $stdout.write(out)
-    $stderr.write(err)
+  def run(*args, env: {})
+    out, err, status = capture(*args, env: env)
+    PRINT_MU.synchronize do
+      $stdout.write(out)
+      $stderr.write(err)
+    end
     raise "command failed (#{status.exitstatus || status.termsig}): #{args.inspect}" unless status.success?
 
     out
+  end
+
+  def analyzer_env
+    { 'GOMAXPROCS' => [Etc.nprocessors / 4, 2].max.to_s }
+  end
+
+  def run_parallel(tasks)
+    errors = tasks.map do |task|
+      Thread.new do
+        task.call
+        nil
+      rescue StandardError => e
+        e
+      end
+    end.map(&:value)
+    failure = errors.compact.first
+    raise failure if failure
   end
 
   def git(*args)
@@ -155,12 +176,12 @@ module Tooling
     { File.join('bin', File.basename(Dir.pwd)) => '.' }
   end
 
-  def build
+  def build(env: {})
     outputs = artifacts.transform_keys { |path| contained_path(path) }
-    run(executable('go'), 'build', *ToolSettings::BUILD_PACKAGES)
+    run(executable('go'), 'build', *ToolSettings::BUILD_PACKAGES, env: env)
     outputs.each do |path, package|
       FileUtils.mkdir_p(File.dirname(path))
-      run(executable('go'), 'build', '-o', path, package)
+      run(executable('go'), 'build', '-o', path, package, env: env)
     end
     puts 'Build passed'
   end
@@ -178,8 +199,8 @@ module Tooling
     puts "#{name}: #{current.values.sum} findings accepted by explicit baseline" unless current.empty?
   end
 
-  def staticcheck
-    out, err, status = capture(executable('staticcheck'), '-f', 'json', './...')
+  def staticcheck(env: {})
+    out, err, status = capture(executable('staticcheck'), '-f', 'json', './...', env: env)
     raise "staticcheck execution failed: #{out}#{err}" unless [0, 1].include?(status.exitstatus) && err.empty?
 
     records = out.lines.map { |line| JSON.parse(line) }
@@ -202,25 +223,37 @@ module Tooling
     baseline_check('go-audit', findings(issues))
   end
 
-  def lint
+  def lint(env: {})
     %w[go staticcheck go-audit].each { |name| executable(name) }
-    run(executable('go'), 'vet', './...')
-    staticcheck
-    audit
+    run_parallel([
+                   -> { run(executable('go'), 'vet', './...', env: env) },
+                   -> { staticcheck(env: env) },
+                   -> { audit }
+                 ])
     puts 'Lint passed'
   end
 
-  def deep_review
+  def deep_review(env: analyzer_env)
     check_analyzer_toolchains
-    run(executable('govulncheck'), './...')
-    out = run(executable('gocritic'), 'check', './...')
-    raise "gocritic findings:\n#{out}" unless out.strip.empty?
+    run_parallel([
+                   -> { run(executable('govulncheck'), './...', env: env) },
+                   -> { check_gocritic(env: env) },
+                   -> { run(executable('go'), 'vet', "-vettool=#{executable('shadow')}", './...', env: env) },
+                   -> { run(executable('revive'), '-set_exit_status', '-exclude', 'vendor/...', './...', env: env) },
+                   -> { check_dupl }
+                 ])
+  end
 
-    run(executable('go'), 'vet', "-vettool=#{executable('shadow')}", './...')
-    run(executable('revive'), '-set_exit_status', '-exclude', 'vendor/...', './...')
+  def check_gocritic(env: {})
+    out = run(executable('gocritic'), 'check', './...', env: env)
+    raise "gocritic findings:\n#{out}" unless out.strip.empty?
+  end
+
+  def check_dupl
     out = run(executable('dupl'), '-threshold', '50', *dupl_files)
-    raise 'dupl reported clone groups; review and adapt the explicit project check' unless out.strip.empty? ||
-                                                                                           out.strip == 'Found total 0 clone groups.'
+    return if out.strip.empty? || out.strip == 'Found total 0 clone groups.'
+
+    raise 'dupl reported clone groups; review and adapt the explicit project check'
   end
 
   # The Go files dupl compares: what git tracks or would add, never a walk of
@@ -232,28 +265,48 @@ module Tooling
       .lines(chomp: true).select { |path| File.file?(path) }
   end
 
+  def check_format
+    out = run(executable('gofmt'), '-s', '-l', '.')
+    raise "formatting required:\n#{out}" unless out.strip.empty?
+  end
+
+  def ordered_test_packages
+    out, _err, status = capture(executable('go'), 'list', './...')
+    return ['./...'] unless status.success?
+
+    pkgs = out.lines(chomp: true).reject(&:empty?)
+    slow, rest = pkgs.partition { |p| p.end_with?('/tui', '/cli') || p == pkgs.first }
+    slow + rest
+  end
+
+  def gate_tasks(full)
+    test_args = ['go', 'test', *(full ? ['-race'] : []), '-timeout', ToolSettings::TEST_TIMEOUT, *ordered_test_packages]
+    env = analyzer_env
+    tasks = [
+      -> { check_format },
+      -> { run(executable('go'), 'mod', 'tidy', '-diff', env: env) },
+      -> { lint(env: env) },
+      -> { run(executable(test_args.first), *test_args.drop(1)) },
+      -> { build(env: env) }
+    ]
+    ToolSettings::FAST_CHECKS.each { |args| tasks << -> { run(*args) } }
+    if full
+      tasks << -> { deep_review(env: env) }
+      ToolSettings::FULL_CHECKS.each { |args| tasks << -> { run(*args) } }
+    end
+    tasks
+  end
+
   def gate(full)
     %w[go gofmt staticcheck go-audit].each { |name| executable(name) }
     DEEP_TOOLS.each { |name| executable(name) } if full
-    checked = input_digest
+    checked = input_digest(include_env: false)
     # Tests and tools keep their scratch files under /tmp/<user>/feral, never in /tmp itself.
     scratch = File.join('/tmp', ENV.fetch('USER', 'user'), 'feral')
     FileUtils.mkdir_p(scratch)
     ENV['TMPDIR'] = scratch
-    out = run(executable('gofmt'), '-s', '-l', '.')
-    raise "formatting required:\n#{out}" unless out.strip.empty?
-
-    run(executable('go'), 'mod', 'tidy', '-diff')
-    script('lint')
-    ToolSettings::FAST_CHECKS.each { |args| run(*args) }
-    run(executable('go'), 'test', '-timeout', ToolSettings::TEST_TIMEOUT, './...')
-    if full
-      run(executable('go'), 'test', '-race', '-timeout', ToolSettings::TEST_TIMEOUT, './...')
-      deep_review
-      ToolSettings::FULL_CHECKS.each { |args| run(*args) }
-    end
-    script('build')
-    raise 'gate changed source or verification inputs; inspect changes and rerun' unless checked == input_digest
+    run_parallel(gate_tasks(full))
+    raise 'gate changed source or verification inputs; inspect changes and rerun' unless checked == input_digest(include_env: false)
 
     puts "#{full ? 'Full' : 'Fast'} gate passed"
   end
@@ -266,7 +319,7 @@ module Tooling
     git('rev-parse', 'HEAD').strip
   end
 
-  def input_digest(exclude_version: false)
+  def input_digest(exclude_version: false, include_env: true)
     files = git('ls-files', '-c', '-o', '--exclude-standard', '-z').split("\0")
     files.select! { |path| File.exist?(path) || File.symlink?(path) }
     files.concat(Dir.glob('tools/**/*', File::FNM_DOTMATCH).select { |path| File.file?(path) })
@@ -277,7 +330,7 @@ module Tooling
     files.uniq.sort.each do |path|
       digest << file_input(path)
     end
-    digest << run_environment
+    digest << run_environment if include_env
     digest.hexdigest
   end
 

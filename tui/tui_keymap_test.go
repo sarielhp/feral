@@ -24,13 +24,13 @@ var pinnedSharedKeys = map[string]string{
 	"E": "archive", "d": "delete", "S": "spam", "U": "unspam", "u": "unspam", "B": "block",
 	"N": "toggle_read", "x": "mark_all_read", "s": "save_to_folder", "w": "browser", "W": "browser",
 	"c": "compose", "v": "attachments", "a": "alias_sender", "L": "lock_folder", "m": "menu",
-	"|": "pipe", "ctrl+f": "server_search", "f5": "spam_menu", "f7": "saved_searches", "D": "deadlines",
+	"|": "pipe", "ctrl+f": "server_search", "f5": "spam_menu", "f7": "saved_searches", "D": "deadlines", "C": "meeting_ics", "V": "conversation",
 	"r": "reply", "g": "reply_all", "b": "forward", "f6": "aliases", "/": "search",
-	"z": "undo", "H": "snooze", "X": "unsubscribe", "M": "mute", "G": "reply_list",
+	"z": "undo", "H": "snooze", "Q": "followup", "i": "headers", "X": "unsubscribe", "M": "mute", "G": "reply_list", "ctrl+p": "help_search", "*": "flag", "K": "rule_from_message", "ctrl+t": "thread_summary",
 }
 
 var pinnedListKeys = map[string]string{
-	"j": "down", "k": "up", "e": "open", " ": "split_preview", "o": "sort", "O": "sort_reverse",
+	"j": "down", "k": "up", "e": "open", " ": "split_preview", "o": "sort", "O": "sort_reverse", "I": "triage", "A": "attachment_finder",
 	"~": "fuzzy_all", "!": "fuzzy_folder", "+": "load_more", "R": "refresh", "t": "tag",
 	"T": "tag_pattern", ";": "tag_prefix", "ctrl+a": "tag_all", "ctrl+u": "clear_tags",
 	"=": "filter_list",
@@ -140,16 +140,19 @@ func twoMessageList(t *testing.T) *tuiModel {
 // own group only; the spam banner names the key that undoes it.
 func TestKeymap_ReboundKeysAct(t *testing.T) {
 	m := twoMessageList(t)
-	m.keyMap = rebound(t, `{"format": 1, "list": {"archive": "A", "unspam": "Y"}}`)
+	// A is the attachment finder's key now, so the rebound archive takes
+	// Y's neighbour: a key nothing owns.
+	m.keyMap = rebound(t, `{"format": 1, "list": {"archive": "9", "unspam": "Y"}}`)
 	press(m, "E")
 	if len(m.emails) != 2 {
 		t.Fatalf("E still archived on the list: %d rows left", len(m.emails))
 	}
-	press(m, "A")
+	press(m, "9")
 	if len(m.emails) != 1 || !m.isPending("e0") {
 		t.Fatalf("A did not archive: %d rows, pending %v", len(m.emails), m.isPending("e0"))
 	}
 	press(m, "S")
+	press(m, "y")
 	if !strings.Contains(m.View(), "Undo spam marking by pressing 'Y'") {
 		t.Error("the spam banner does not name the rebound undo key")
 	}
@@ -234,7 +237,7 @@ func TestKeymap_EveryAcceptedKeyReachesItsAction(t *testing.T) {
 // panes -- follow their keys too, and leave their old ones.
 func TestKeymap_InlineActionsFollowTheirKeys(t *testing.T) {
 	m := twoMessageList(t)
-	m.keyMap = rebound(t, `{"list": {"open": "y", "up": "i", "down": "n", "split_preview": "Y", "sort": "I", "sort_reverse": "J"}}`)
+	m.keyMap = rebound(t, `{"list": {"open": "y", "up": "%", "down": "n", "split_preview": "Y", "sort": "Z", "sort_reverse": "J"}}`)
 	steps := []struct {
 		key   string
 		check func() bool
@@ -242,8 +245,8 @@ func TestKeymap_InlineActionsFollowTheirKeys(t *testing.T) {
 	}{
 		{"n", func() bool { return m.eIdx == 1 }, "down moves to the second row"},
 		{"j", func() bool { return m.eIdx == 1 }, "j no longer moves"},
-		{"i", func() bool { return m.eIdx == 0 }, "up moves back"},
-		{"I", func() bool { return m.sortMenuOpen && !m.sortMenuReverse }, "sort opens the menu"},
+		{"%", func() bool { return m.eIdx == 0 }, "up moves back"},
+		{"Z", func() bool { return m.sortMenuOpen && !m.sortMenuReverse }, "sort opens the menu"},
 		{"J", func() bool { return m.sortMenuOpen && m.sortMenuReverse }, "sort_reverse opens it reversed"},
 		{"Y", func() bool { return m.splitPreview }, "split_preview opens the preview"},
 		{"n", func() bool { return m.eIdx == 1 }, "down in the preview goes to the next message"},
@@ -263,13 +266,13 @@ func TestKeymap_InlineActionsFollowTheirKeys(t *testing.T) {
 func TestKeymap_MessageInlineActionsFollowTheirKeys(t *testing.T) {
 	m := twoMessageList(t)
 	m.mode = modeDetail
-	m.keyMap = rebound(t, `{"message": {"scroll_up": "i", "scroll_down": "n", "focus_pane": "y", "hide_pane": "Y"}}`)
+	m.keyMap = rebound(t, `{"message": {"scroll_up": "J", "scroll_down": "n", "focus_pane": "y", "hide_pane": "Y"}}`)
 	m.vp.Height = 5
 	m.vp.SetContent("1\n2\n3\n4\n5\n6\n7\n8\n9\n10")
 	for _, s := range []struct {
 		key  string
 		want int
-	}{{"n", 1}, {"j", 1}, {"i", 0}} {
+	}{{"n", 1}, {"j", 1}, {"J", 0}} {
 		m.Update(fsmKey(s.key))
 		if m.vp.YOffset != s.want {
 			t.Fatalf("%q: offset %d, want %d", s.key, m.vp.YOffset, s.want)

@@ -36,7 +36,7 @@ feral contacts pick [flags]
 
 - `feral contacts pick` — Pick contacts; print Name <addr> per line
 - `feral contacts pick --format=json` — Print the choice as JSON for a program
-- `feral contacts pick -p "a@x.org,b@y.org" --title "Invitees"` — Edit an existing list of invitees
+- `feral contacts pick -p "a@x.example,b@y.example" --title "Invitees"` — Edit an existing list of invitees
 - `feral contacts pick -1 -f addr` — Choose one address
 
 ---

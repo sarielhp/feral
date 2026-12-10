@@ -67,18 +67,19 @@ func RunScanOnAccounts(out io.Writer, opts scan.Options, config *cfg_g.Config, l
 // read-through accessor without being told which folder holds it -- the case
 // `search` produces, where a user has seen an ID listed and nothing local
 // knows about it yet.
-func showByMessageID(opts show.Options, out io.Writer, client mailclient.Reader, id email.ID) bool {
+func showByMessageID(opts show.Options, out io.Writer, client mailclient.Reader, id email.ID) (bool, error) {
 	raw, err := client.GetRawMessage(id)
 	if err != nil {
 		slog.Debug("argument is not a retrievable message ID",
 			slog.String("id", string(id)), slog.Any("error", err))
-		return false
+		return false, nil
 	}
+	// The message was retrieved, so it exists on this client: a render
+	// failure is a real failure to report, not this client not holding it.
 	if err := show.Render(opts, out, client.Config(), id, "", raw); err != nil {
-		slog.Warn("failed to render message", slog.String("id", string(id)), slog.Any("error", err))
-		return false
+		return false, fmt.Errorf("render message %s: %w", id, err)
 	}
-	return true
+	return true, nil
 }
 
 // errShortIDNotCached explains a short ID that no local cache can expand. A
@@ -129,7 +130,11 @@ func showRefFromClients(opts show.Options, out io.Writer, clients []mailclient.M
 	// Nothing local knows ref and it is not a short ID, so it can only be a
 	// full server ID.
 	for _, client := range clients {
-		if showByMessageID(opts, out, client, email.ID(ref)) {
+		shown, err := showByMessageID(opts, out, client, email.ID(ref))
+		if err != nil {
+			return err
+		}
+		if shown {
 			return nil
 		}
 	}
@@ -256,23 +261,32 @@ func ImportRulesFromFile(rep report.Reporter, config *cfg_g.Config, filePath str
 	}
 
 	existingMap := make(map[string]bool)
+	ruleKey := func(r cfg_acc.Rule) string {
+		list := r.List
+		if id := email.ParseListID(list); id != "" {
+			list = id
+		}
+		return strings.ToLower(strings.TrimSpace(r.Sender)) + "\x00" +
+			strings.ToLower(strings.TrimSpace(r.Subject)) + "\x00" +
+			strings.ToLower(strings.TrimSpace(list))
+	}
 	for _, r := range resolved.Account.Rules {
-		existingMap[strings.ToLower(strings.TrimSpace(r.Sender))] = true
+		existingMap[ruleKey(r)] = true
 	}
 
 	importedCount := 0
 	ignoredCount := 0
 
 	for _, r := range importedRules {
-		cleanSender := strings.ToLower(strings.TrimSpace(r.Sender))
-		if cleanSender == "" {
+		if strings.TrimSpace(r.Sender) == "" && strings.TrimSpace(r.Subject) == "" && strings.TrimSpace(r.List) == "" {
 			continue
 		}
-		if existingMap[cleanSender] {
+		key := ruleKey(r)
+		if existingMap[key] {
 			ignoredCount++
 		} else {
 			resolved.Account.Rules = append(resolved.Account.Rules, r)
-			existingMap[cleanSender] = true
+			existingMap[key] = true
 			importedCount++
 		}
 	}

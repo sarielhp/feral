@@ -71,6 +71,7 @@ func TestEditorCommand(t *testing.T) {
 		{"configured", &Config{Prefs: Prefs{Editor: "nano", EditorArgs: []string{"-w"}}}, "nano", []string{"-w", "f"}},
 		{"environment", &Config{}, "vi", []string{"f"}},
 		{"nil config", nil, "vi", []string{"f"}},
+		{"emacs is not special", &Config{Prefs: Prefs{Editor: "emacs"}}, "emacs", []string{"f"}},
 	}
 	for _, tt := range tests {
 		name, args := EditorCommand(tt.cfg, "f")
@@ -78,8 +79,13 @@ func TestEditorCommand(t *testing.T) {
 			t.Errorf("%s: %s %v, want %s %v", tt.name, name, args, tt.wantName, tt.wantArgs)
 		}
 	}
+	t.Setenv("EDITOR", "emacsclient -t")
+	if name, args := EditorCommand(nil, "f"); name != "emacsclient" || !reflect.DeepEqual(args, []string{"-t", "f"}) {
+		t.Errorf("$EDITOR with arguments: %s %v", name, args)
+	}
 	t.Setenv("EDITOR", "")
-	if name, args := EditorCommand(nil, "f"); name != "emacs" || !reflect.DeepEqual(args, []string{"-nw", "f"}) {
+	def := DefaultEditor()
+	if name, args := EditorCommand(nil, "f"); name != def[0] || !reflect.DeepEqual(args, append(def[1:], "f")) {
 		t.Errorf("default: %s %v", name, args)
 	}
 }

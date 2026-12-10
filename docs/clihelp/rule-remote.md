@@ -26,8 +26,8 @@ feral rule remote <subcommand>
 
 | Command | Description |
 |---------|-------------|
-| [list](rule-remote-list.md) | List server-side filters for this account. |
-| [rm](rule-remote-rm.md) | Delete a server filter and its local rule. |
+| [list (ls)](rule-remote-list.md) | List server-side filters for this account. |
+| [rm (del)](rule-remote-rm.md) | Delete a server filter and its local rule. |
 
 ## Flags
 

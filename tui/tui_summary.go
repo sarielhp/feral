@@ -5,13 +5,14 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/llm"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/mattn/go-runewidth"
 )
 
 func (m *tuiModel) setupSummaryViewport() {
@@ -110,6 +111,10 @@ func renderSummaryOverlay(m *tuiModel) string {
 	subjVal := m.summarySubject
 	if subjVal == "" {
 		subjVal = "(No Subject)"
+	} else {
+		// Sender text, as the body below is: one sanitized line, cut
+		// to the box in reading order, then reordered for display.
+		subjVal = email.BidiDisplay(terminal.Truncate(email.SanitizeLine(subjVal), max(8, boxW-13)))
 	}
 	dateVal := m.summaryDate
 	if dateVal == "" {
@@ -178,6 +183,10 @@ func renderMarkdownSummary(raw string, wrapWidth int, _ *render.Theme) string {
 	if wrapWidth <= 0 {
 		wrapWidth = 72
 	}
+	// The summary is an LLM reading of a sender's message -- sender text
+	// either way -- so sanitize it before this renderer adds its own
+	// styling escapes beside it.
+	raw = email.SanitizeText(raw)
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	var out []string
 
@@ -255,9 +264,9 @@ func renderSectionHeaderLine(secTitle, secRest string, wrapWidth int) []string {
 	if secRest == "" {
 		return []string{styledTitle}
 	}
-	wrappedRest := wrapPlainWords(secRest, max(10, wrapWidth-runewidth.StringWidth(cleanTitle)-1))
+	wrappedRest := wrapPlainWords(secRest, max(10, wrapWidth-terminal.Cells(cleanTitle)-1))
 	var out []string
-	indent := strings.Repeat(" ", runewidth.StringWidth(cleanTitle)+1)
+	indent := strings.Repeat(" ", terminal.Cells(cleanTitle)+1)
 	for i, w := range wrappedRest {
 		formatted := formatInlineMarkdown(w)
 		if i == 0 {
@@ -300,7 +309,25 @@ func wrapPlainWords(text string, maxLen int) []string {
 	if maxLen <= 0 {
 		return []string{text}
 	}
-	words := strings.Fields(text)
+	clean := func(w string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(w, "**", ""), "*", ""), "`", "")
+	}
+	// A word wider than the line is broken across lines, as email.WrapText
+	// breaks one: the viewport clips any wider line with no horizontal
+	// scroll, so unbroken its end was lost on screen. terminal.Cut breaks
+	// it between whole characters, each piece then wrapping as a word.
+	var words []string
+	for _, w := range strings.Fields(text) {
+		if terminal.Cells(clean(w)) <= maxLen {
+			words = append(words, w)
+			continue
+		}
+		for rest := w; rest != ""; {
+			var piece string
+			piece, rest = terminal.Cut(rest, maxLen)
+			words = append(words, piece)
+		}
+	}
 	if len(words) == 0 {
 		return []string{""}
 	}
@@ -309,8 +336,7 @@ func wrapPlainWords(text string, maxLen int) []string {
 	curLen := 0
 
 	for _, w := range words {
-		cleanWord := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(w, "**", ""), "*", ""), "`", "")
-		wLen := runewidth.StringWidth(cleanWord)
+		wLen := terminal.Cells(clean(w))
 
 		if len(line) > 0 && curLen+1+wLen > maxLen {
 			res = append(res, strings.Join(line, " "))

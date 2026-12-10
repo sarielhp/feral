@@ -11,6 +11,7 @@ import (
 
 	"github.com/sarielhp/feral/calendar"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	"github.com/charmbracelet/bubbles/viewport"
@@ -59,6 +60,26 @@ func renderICSAttachmentPreview(m *tuiModel, att email.Attachment, width int) st
 	secHdrStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffd700"))
 	borderStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#6272a4"))
 
+	// field is one labelled value wrapped to the pane width by words,
+	// its later lines under the value column: unwrapped, a long value
+	// ran past the pane and the viewport cut it mid-word.
+	field := func(label string, style lipgloss.Style, value string) string {
+		indent := strings.Repeat(" ", terminal.Cells(label))
+		wrap := wrapWords
+		if label == "Attendees:   " {
+			wrap = wrapHeaderValue
+		}
+		var out []string
+		for i, piece := range wrap(email.SanitizeLine(value), max(1, width-terminal.Cells(label))) {
+			lead := indent
+			if i == 0 {
+				lead = labelStyle.Render(label)
+			}
+			out = append(out, lead+style.Render(email.BidiDisplay(piece)))
+		}
+		return strings.Join(out, "\n") + "\n"
+	}
+
 	var sb strings.Builder
 	for idx, ev := range events {
 		if idx > 0 {
@@ -70,45 +91,48 @@ func renderICSAttachmentPreview(m *tuiModel, att email.Attachment, width int) st
 			summary = "(Untitled Event)"
 		}
 
-		sb.WriteString(secHdrStyle.Render(fmt.Sprintf("📅 EVENT: %s", email.BidiDisplay(summary))) + "\n\n")
-		sb.WriteString(labelStyle.Render("When:        ") + valStyle.Bold(true).Render(formatICSEventTime(ev)) + "\n")
+		const eventHead = "📅 EVENT: "
+		for i, piece := range wrapWords(email.SanitizeLine(summary), max(1, width-terminal.Cells(eventHead))) {
+			lead := strings.Repeat(" ", terminal.Cells(eventHead))
+			if i == 0 {
+				lead = eventHead
+			}
+			sb.WriteString(secHdrStyle.Render(lead+email.BidiDisplay(piece)) + "\n")
+		}
+		sb.WriteString("\n")
+		sb.WriteString(field("When:        ", valStyle.Bold(true), formatICSEventTime(ev)))
 
 		if ev.RRule != "" {
 			recurStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#79c0ff")).Bold(true)
-			sb.WriteString(labelStyle.Render("Repeats:     ") + recurStyle.Render(formatHumanRRule(ev.RRule)) + "\n")
+			sb.WriteString(field("Repeats:     ", recurStyle, formatHumanRRule(ev.RRule)))
 			if nextOccs := formatNextOccurrences(ev, 2); len(nextOccs) > 0 {
-				sb.WriteString(labelStyle.Render("Next Sched:  ") + valStyle.Render(strings.Join(nextOccs, " | ")) + "\n")
+				sb.WriteString(field("Next Sched:  ", valStyle, strings.Join(nextOccs, " | ")))
 			}
 		}
 
 		switch {
 		case ev.ConferenceURL != "":
 			joinStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#50fa7b")).Underline(true)
-			sb.WriteString(labelStyle.Render("Join:        ") + joinStyle.Render(ev.ConferenceURL) + "\n")
+			sb.WriteString(field("Join:        ", joinStyle, ev.ConferenceURL))
 		case strings.HasPrefix(ev.Location, "http://") || strings.HasPrefix(ev.Location, "https://"):
 			joinStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#50fa7b")).Underline(true)
-			sb.WriteString(labelStyle.Render("Join:        ") + joinStyle.Render(ev.Location) + "\n")
+			sb.WriteString(field("Join:        ", joinStyle, ev.Location))
 		case ev.Location != "":
-			sb.WriteString(labelStyle.Render("Location:    ") + valStyle.Render(email.BidiDisplay(ev.Location)) + "\n")
+			sb.WriteString(field("Location:    ", valStyle, ev.Location))
 		}
 
 		if ev.Organizer != "" {
-			sb.WriteString(labelStyle.Render("Organizer:   ") + valStyle.Render(email.BidiDisplay(ev.Organizer)) + "\n")
+			sb.WriteString(field("Organizer:   ", valStyle, ev.Organizer))
 		}
 
 		if len(ev.Attendees) > 0 {
 			attStr := strings.Join(ev.Attendees, ", ")
-			wrapped := email.WrapText(attStr, max(10, width-15))
-			sb.WriteString(labelStyle.Render("Attendees:   ") + valStyle.Render(email.BidiDisplay(wrapped)) + "\n")
+			sb.WriteString(field("Attendees:   ", valStyle, attStr))
 		}
 
 		if ev.Description != "" {
 			sb.WriteString("\n" + labelStyle.Render("Description:") + "\n")
-			descLines := strings.Split(ev.Description, "\n")
-			for _, dl := range descLines {
-				wrapped := email.WrapText(dl, max(10, width-2))
-				sb.WriteString(valStyle.Render(wrapped) + "\n")
-			}
+			sb.WriteString(valStyle.Render(icsDescriptionText(ev.Description, max(10, width-2))) + "\n")
 		}
 	}
 
@@ -132,16 +156,18 @@ func renderCodeAttachmentPreview(att email.Attachment, width int) string {
 	if batBin != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, batBin, "--color=always", "--paging=never", fmt.Sprintf("--file-name=%s", att.Filename), fmt.Sprintf("--terminal-width=%d", max(20, width)))
-		cmd.Stdin = bytes.NewReader(att.Data)
+		cmd := exec.CommandContext(ctx, batBin, "--color=always", "--paging=never", fmt.Sprintf("--file-name=%s", email.SanitizeFilename(att.Filename)), fmt.Sprintf("--terminal-width=%d", max(20, width)))
+		// The attachment is sender bytes: sanitize before bat sees it, so
+		// bat's own colouring is the only escape output there is. Its
+		// output is bat's styling, not the sender's, and is left alone.
+		cmd.Stdin = bytes.NewReader([]byte(email.SanitizeText(string(att.Data))))
 		out, err := cmd.Output()
 		if err == nil && len(out) > 0 {
 			return strings.TrimRight(string(out), "\r\n")
 		}
 	}
 
-	raw := string(att.Data)
-	return raw
+	return email.SanitizeText(string(att.Data))
 }
 
 func getPreviewIconAndType(att email.Attachment) (string, string) {
@@ -195,17 +221,16 @@ func renderRightGraphicPane(m *tuiModel, att email.Attachment, width int, height
 	graphicH := max(4, height-2)
 	graphicW := max(10, width-3)
 
-	var content string
-	switch {
-	case email.IsICSAttachment(att):
-		content = renderICSAttachmentPreview(m, att, graphicW)
-	case isTextAttachment(att):
-		content = renderCodeAttachmentPreview(att, graphicW)
-	default:
-		content = dimStyle.Render("(No preview available)")
-	}
-
 	if m.rightVp.Width != graphicW || m.rightVp.Height != graphicH || m.rightVpAttFilename != att.Filename {
+		var content string
+		switch {
+		case email.IsICSAttachment(att):
+			content = renderICSAttachmentPreview(m, att, graphicW)
+		case isTextAttachment(att):
+			content = renderCodeAttachmentPreview(att, graphicW)
+		default:
+			content = dimStyle.Render("(No preview available)")
+		}
 		m.rightVp = viewport.New(graphicW, graphicH)
 		m.rightVp.SetContent(content)
 		m.rightVpAttFilename = att.Filename

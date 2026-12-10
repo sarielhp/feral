@@ -69,12 +69,14 @@ func evaluateRawFieldDefaults(fc *FileConfig, raw map[string]interface{}, config
 		fc.AutoUnsubscribe = &val
 		dirty = true
 	}
+	// editor_args belongs to the editor: it is seeded only with the default
+	// editor, because an editor the user chose takes no -nw unless asked
+	// (editor_args is omitempty, so "no arguments" is a missing key).
 	if _, ok := raw["editor"]; !ok || fc.Editor == "" {
 		fc.Editor = config.Editor
-		dirty = true
-	}
-	if _, ok := raw["editor_args"]; !ok || fc.EditorArgs == nil {
-		fc.EditorArgs = config.EditorArgs
+		if fc.EditorArgs == nil {
+			fc.EditorArgs = config.EditorArgs
+		}
 		dirty = true
 	}
 	if _, ok := raw["accounts"]; !ok || fc.Accounts == nil {
@@ -281,12 +283,44 @@ func newDefaultConfig(homeDir string) *Config {
 			Rules:            []cfg_acc.Rule{},
 		},
 		Prefs: Prefs{
-			TuiWatch:   true,
-			Verbose:    false,
-			Editor:     "emacs",
-			EditorArgs: []string{"-nw"},
+			TuiWatch:     true,
+			TuiKeyHints:  true,
+			DetachUnread: true,
+			Verbose:      false,
+			Editor:       DefaultEditor()[0],
+			EditorArgs:   DefaultEditor()[1:],
 		},
 	}
+}
+
+// seedFileConfig is the config.json a first run writes, from config's
+// defaults.
+func seedFileConfig(config *Config) FileConfig {
+	return FileConfig{
+		IMAPHost:         config.IMAPHost,
+		DownloadDir:      config.CacheRoot,
+		Limit:            &config.Limit,
+		ScoreThreshold:   &config.ScoreThreshold,
+		SpamFolder:       config.SpamFolder,
+		ReceivedFolder:   config.ReceivedFolder,
+		SpamLearn:        config.SpamLearn,
+		UnspamLearn:      config.UnspamLearn,
+		AllowedLanguages: &config.AllowedLanguages,
+		BlockPolitical:   &config.BlockPolitical,
+		AutoUnsubscribe:  &config.AutoUnsubscribe,
+		Accounts:         &config.Accounts,
+	}
+}
+
+// SeedFileConfig is the config.json a first run on this machine writes. It
+// is built, not loaded, so a save writes it as it is.
+func SeedFileConfig() *FileConfig {
+	home, _ := os.UserHomeDir()
+	fc := seedFileConfig(newDefaultConfig(home))
+	if fc.Accounts == nil {
+		fc.Accounts = &[]cfg_acc.AccountConfig{}
+	}
+	return &fc
 }
 
 func loadOrInitFileConfig(configPath string, config *Config, noWrite bool) (*FileConfig, error) {
@@ -299,20 +333,7 @@ func loadOrInitFileConfig(configPath string, config *Config, noWrite bool) (*Fil
 	dirty := false
 
 	if !configExists {
-		fc = FileConfig{
-			IMAPHost:         config.IMAPHost,
-			DownloadDir:      config.CacheRoot,
-			Limit:            &config.Limit,
-			ScoreThreshold:   &config.ScoreThreshold,
-			SpamFolder:       config.SpamFolder,
-			ReceivedFolder:   config.ReceivedFolder,
-			SpamLearn:        config.SpamLearn,
-			UnspamLearn:      config.UnspamLearn,
-			AllowedLanguages: &config.AllowedLanguages,
-			BlockPolitical:   &config.BlockPolitical,
-			AutoUnsubscribe:  &config.AutoUnsubscribe,
-			Accounts:         &config.Accounts,
-		}
+		fc = seedFileConfig(config)
 		// Run the same auto-fix pass the verifier below will re-run on
 		// reload -- not just evaluateAccountDefaults -- so the bytes this
 		// writes already match what evaluateDirty expects to find. Seeding
@@ -382,11 +403,12 @@ func loadOrInitFileConfig(configPath string, config *Config, noWrite bool) (*Fil
 		return nil, fmt.Errorf("config update verification failed: configuration remains dirty after writing defaults")
 	}
 
+	// On stderr: a first run of `feral --json account list` printed this
+	// on stdout ahead of the JSON it was asked for.
 	if !configExists {
-		fmt.Printf("[*] Config file automatically created at: %s\n", configPath)
-		fmt.Printf("[*] Please configure your credentials inside this file before running again.\n")
+		fmt.Fprintf(os.Stderr, "[*] Created %s. Add an account with: feral account setup\n", configPath)
 	} else {
-		fmt.Printf("[*] Updated config file at %s with missing defaults\n", configPath)
+		fmt.Fprintf(os.Stderr, "[*] Updated config file at %s with missing defaults\n", configPath)
 	}
 	return verifyFc, nil
 }
@@ -449,34 +471,7 @@ func applyFileFilterAndToolConfig(config *Config, fc *FileConfig) {
 	if fc.Accounts != nil {
 		config.Accounts = *fc.Accounts
 	}
-	config.Browser = fc.Browser
-	if fc.Editor != "" {
-		config.Editor = fc.Editor
-	}
-	if fc.EditorArgs != nil {
-		config.EditorArgs = fc.EditorArgs
-	}
-	if fc.ReadOnly != nil {
-		config.ReadOnly = *fc.ReadOnly
-	}
-	if fc.LLM != nil {
-		config.LLM = *fc.LLM
-	}
-	if fc.AttachmentSaveDir != "" {
-		config.AttachmentSaveDir = fc.AttachmentSaveDir
-	}
-	if fc.SaveLocations != nil {
-		config.SaveLocations = fc.SaveLocations
-	}
-	if fc.SaveSentCopy != nil {
-		config.SaveSentCopy = *fc.SaveSentCopy
-	}
-	if fc.TuiWatch != nil {
-		config.TuiWatch = *fc.TuiWatch
-	}
-	if fc.GitHubURL != "" {
-		config.GitHubURL = fc.GitHubURL
-	}
+	applyFileToolPrefs(config, fc)
 	if fc.Links != nil {
 		config.Links = *fc.Links
 	}
@@ -495,6 +490,42 @@ func applyFileFilterAndToolConfig(config *Config, fc *FileConfig) {
 				CalendarManager: true,
 			},
 		}
+	}
+}
+
+func applyFileToolPrefs(config *Config, fc *FileConfig) {
+	config.Browser = fc.Browser
+	if fc.Editor != "" {
+		config.Editor = fc.Editor
+		config.EditorArgs = fc.EditorArgs // none is none, not the default's -nw
+	}
+	if fc.ReadOnly != nil {
+		config.ReadOnly = *fc.ReadOnly
+	}
+	if fc.LLM != nil {
+		config.LLM = *fc.LLM
+	}
+	if fc.AttachmentSaveDir != "" {
+		config.AttachmentSaveDir = fc.AttachmentSaveDir
+	}
+	config.SyncDir = fc.SyncDir
+	if fc.SaveLocations != nil {
+		config.SaveLocations = fc.SaveLocations
+	}
+	if fc.SaveSentCopy != nil {
+		config.SaveSentCopy = *fc.SaveSentCopy
+	}
+	if fc.TuiWatch != nil {
+		config.TuiWatch = *fc.TuiWatch
+	}
+	if fc.TuiKeyHints != nil {
+		config.TuiKeyHints = *fc.TuiKeyHints
+	}
+	if fc.DetachUnread != nil {
+		config.DetachUnread = *fc.DetachUnread
+	}
+	if fc.GitHubURL != "" {
+		config.GitHubURL = fc.GitHubURL
 	}
 }
 
@@ -586,7 +617,9 @@ func loadConfigFrom(noWrite, duringRename bool) (*Config, error) {
 		}
 	}
 	configPath := filepath.Join(configDir, "config.json")
-	_ = os.MkdirAll(configDir, 0700)
+	if !noWrite {
+		_ = os.MkdirAll(configDir, 0700)
+	}
 	if !duringRename {
 		if err := checkNoPendingRename(configDir); err != nil {
 			return nil, err

@@ -132,7 +132,7 @@ func getAttachmentIcon(att email.Attachment) string {
 
 func generateAttachmentPreviewText(att email.Attachment, contentW int) string {
 	if isTextAttachment(att) {
-		return wrapTruncatedLines(string(att.Data), contentW, 1000)
+		return wrapTruncatedLines(email.SanitizeText(string(att.Data)), contentW, 1000)
 	}
 
 	return renderBinaryAttachmentPreview(att)
@@ -230,10 +230,12 @@ func (m *tuiModel) kAttachmentModal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		att := m.attPreviewAtt
 		tmpFile, err := writeTempAttachment(att)
 		if err == nil {
-			m.openAttachmentFile(att, tmpFile)
-			m.attPreviewStatus = "Opened in external program: " + att.Filename
-		} else {
+			err = m.openAttachmentFile(att, tmpFile)
+		}
+		if err != nil {
 			m.attPreviewStatus = "Error opening: " + err.Error()
+		} else {
+			m.attPreviewStatus = "Opened in external program: " + att.Filename
 		}
 		m.attPreviewStatusTime = time.Now()
 		return m, nil
@@ -372,18 +374,18 @@ func renderSelectedAttachmentPreview(m *tuiModel, width int) string {
 		lines = append(lines, titleStyle.Render("⏰ Calendar Event: ")+valStyle.Bold(true).Render(att.Filename))
 		if events, err := calendar.ParseAllICSEventsData(att.Data); err == nil && len(events) > 0 {
 			ev := events[0]
-			lines = append(lines, titleStyle.Render("Title: ")+valStyle.Render(ev.Summary))
+			lines = append(lines, titleStyle.Render("Title: ")+valStyle.Render(icsLineText(ev.Summary)))
 			lines = append(lines, titleStyle.Render("When:  ")+valStyle.Render(formatICSEventTime(ev)))
 			if ev.ConferenceURL != "" {
-				lines = append(lines, titleStyle.Render("Join:  ")+valStyle.Render(ev.ConferenceURL))
+				lines = append(lines, titleStyle.Render("Join:  ")+valStyle.Render(icsLineText(ev.ConferenceURL)))
 			} else if ev.Location != "" {
-				lines = append(lines, titleStyle.Render("Loc:   ")+valStyle.Render(ev.Location))
+				lines = append(lines, titleStyle.Render("Loc:   ")+valStyle.Render(icsLineText(ev.Location)))
 			}
 		}
 	case isTextAttachment(att):
 		lines = append(lines, titleStyle.Render("📄 Text Preview: ")+valStyle.Bold(true).Render(att.Filename))
 		lines = append(lines, "")
-		rawLines := strings.Split(string(att.Data), "\n")
+		rawLines := strings.Split(email.SanitizeText(string(att.Data)), "\n")
 		for i, rl := range rawLines {
 			if i >= 6 {
 				break

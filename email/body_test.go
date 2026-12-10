@@ -334,3 +334,21 @@ func TestHTMLForDisplay(t *testing.T) {
 		t.Errorf("expected <pre> tag, got %q", gotPlain)
 	}
 }
+
+func TestExtractHTMLBodyTextEscapesPlain(t *testing.T) {
+	plain := "Content-Type: text/plain\r\n\r\n</pre><script>alert(1)</script>"
+	parsed, err := mail.ReadMessage(strings.NewReader(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ExtractHTMLBodyText(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "<script>") {
+		t.Fatalf("ExtractHTMLBodyText did not escape plain text: %q", got)
+	}
+	if !strings.Contains(got, "&lt;/pre&gt;&lt;script&gt;") {
+		t.Fatalf("expected escaped tags, got %q", got)
+	}
+}

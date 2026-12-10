@@ -79,10 +79,19 @@ func (s *Service) getWritableCalendarService(config *cfg_g.Config) (*calendar.Se
 
 // calendarWriteAllowed refuses a write under --read-only and --dry-run. The
 // commands that scan mail before writing call it first, so a refused run does
-// not read the inbox for nothing.
+// not read the inbox for nothing. The calendar manager account's own
+// read_only counts exactly as the global flags do: calendar writes never
+// pass through the mail client, so no decorator refuses them. An account
+// that cannot be found is left to getCalendarService to refuse, as before.
 func calendarWriteAllowed(config *cfg_g.Config) error {
-	if config != nil && (config.ReadOnly || config.DryRun) {
+	if config == nil {
+		return nil
+	}
+	if config.ReadOnly || config.DryRun {
 		return ErrCalendarWriteBlocked
+	}
+	if acc, err := findCalendarManagerAccount(config); err == nil && acc != nil && acc.ReadOnly {
+		return fmt.Errorf("account %q is read-only: %w", acc.Name, ErrCalendarWriteBlocked)
 	}
 	return nil
 }

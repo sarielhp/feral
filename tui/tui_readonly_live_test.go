@@ -229,9 +229,9 @@ func testExtensiveTuiReadOnlySimulation(t *testing.T) {
 	// 2. Load folder list
 	model, _ = model.Update(foldersLoadedMsg{folders: mockClient.LabelItems})
 	mMod := model.(*tuiModel)
-	// Five server folders and, with two accounts configured, the unified inbox.
-	if len(mMod.globalFolders) != 6 || !slices.ContainsFunc(mMod.globalFolders, func(f label.Item) bool { return f.FullName == UnifiedInboxFolder }) {
-		t.Errorf("expected the 5 server folders and %q, got: %+v", UnifiedInboxFolder, mMod.globalFolders)
+	// Five server folders, the unified inbox and the Flagged view beside it.
+	if len(mMod.globalFolders) != 7 || !slices.ContainsFunc(mMod.globalFolders, func(f label.Item) bool { return f.FullName == UnifiedInboxFolder }) || !slices.ContainsFunc(mMod.globalFolders, func(f label.Item) bool { return f.FullName == flaggedTreeFolder }) {
+		t.Errorf("expected the 5 server folders, %q and %q, got: %+v", UnifiedInboxFolder, flaggedTreeFolder, mMod.globalFolders)
 	}
 
 	// 3. Verify Folder Tree in Read-Only Mode
@@ -278,27 +278,24 @@ func testExtensiveTuiReadOnlySimulation(t *testing.T) {
 	actions := []struct {
 		key  rune
 		name string
+		want string
 	}{
-		{'E', "Archive"},
-		{'S', "Spam"},
-		{'d', "Delete"},
-		{'U', "Unspam"},
+		{'E', "Archive", "Simulated: would archive 1 message — nothing changed"},
+		{'S', "Spam", "Simulated: would mark as spam 1 message — nothing changed"},
+		{'d', "Delete", "Simulated: would delete 1 message — nothing changed"},
+		{'U', "Unspam", "Simulated: would unspam 1 message — nothing changed"},
 	}
 
 	for _, act := range actions {
-		// Clear previous error
+		// Clear the previous outcome.
 		mMod.showError = false
 		mMod.err = nil
+		mMod.notice = ""
 
 		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{act.key}})
 		mMod = model.(*tuiModel)
 
-		if !mMod.showError || mMod.err == nil {
-			t.Errorf("expected showError for %s action in read-only mode", act.name)
-		}
-		if !strings.Contains(mMod.err.Error(), "Read-Only Mode: Action simulated") {
-			t.Errorf("unexpected error text for %s: %v", act.name, mMod.err)
-		}
+		assertReadOnlyNotice(t, mMod, act.want)
 		if len(mMod.emails) != 3 {
 			t.Errorf("email list modified during %s in read-only mode, len=%d", act.name, len(mMod.emails))
 		}

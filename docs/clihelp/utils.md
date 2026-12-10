@@ -19,7 +19,7 @@ feral utils <subcommand>
 |---------|-------------|
 | [cache](utils-cache.md) | Manage the local email download cache. |
 | [color](utils-color.md) | Test the terminal's true-color support. |
-| [doctor](utils-doctor.md) | Diagnose credentials, connectivity, mail flow. |
+| [doctor](utils-doctor.md) | Check credentials, connectivity, mail flow. |
 | [keys](utils-keys.md) | Print the default TUI keys as keys.json. |
 | [completion](utils-completion.md) | Generate or install shell tab-completion scripts |
 | [manpage](utils-manpage.md) | Print the manual page, or install it for man(1) |

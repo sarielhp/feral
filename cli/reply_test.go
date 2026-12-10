@@ -98,7 +98,7 @@ func TestRunReply_PassesOptionsToSend(t *testing.T) {
 
 	flagReplyGroup = true
 	flagReplySubject = "Re: Custom Subject"
-	flagReplyCc = "cc1@example.com, cc2@example.com"
+	flagReplyCc = `cc1@example.com, "Žužić, Đurđica" <cc2@example.com>`
 	flagReplyBcc = "bcc@example.com"
 	flagReplyAttach = "patch.diff"
 	flagReplyBody = "Acknowledged"
@@ -140,8 +140,9 @@ func TestRunReply_PassesOptionsToSend(t *testing.T) {
 	if capturedOpts.Subject != "Re: Custom Subject" {
 		t.Errorf("Subject = %q, want 'Re: Custom Subject'", capturedOpts.Subject)
 	}
-	if !reflect.DeepEqual(capturedOpts.Cc, []string{"cc1@example.com", "cc2@example.com"}) {
-		t.Errorf("Cc = %v, want [cc1@example.com cc2@example.com]", capturedOpts.Cc)
+	// A comma inside a quoted name is part of the name, not a separator.
+	if !reflect.DeepEqual(capturedOpts.Cc, []string{"cc1@example.com", `"Žužić, Đurđica" <cc2@example.com>`}) {
+		t.Errorf("Cc = %q, want cc1 and the quoted Žužić, Đurđica whole", capturedOpts.Cc)
 	}
 	if !reflect.DeepEqual(capturedOpts.Bcc, []string{"bcc@example.com"}) {
 		t.Errorf("Bcc = %v, want [bcc@example.com]", capturedOpts.Bcc)

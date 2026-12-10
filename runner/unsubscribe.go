@@ -111,7 +111,7 @@ func openInBrowser(config *cfg_g.Config, url string) error {
 func accountFromHeader(acc cfg_acc.AccountConfig) string {
 	sendAddr := acc.GetSendAddress()
 	if name := acc.GetSenderName(); name != "" && sendAddr != "" {
-		return fmt.Sprintf("%s <%s>", name, sendAddr)
+		return email.FormatAddress(name, sendAddr)
 	}
 	return sendAddr
 }

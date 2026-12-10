@@ -108,9 +108,25 @@ func ShowCmd(session *Session) clihelp.Command {
 	}
 }
 
+// selectedAccountRefusesChanges reports whether the account session.Config
+// selects refuses server changes on its own setting (see
+// cfg_acc.AccountConfig.RefusesChanges). For a path with no client to ask
+// (the LLM subject), this is the config-side twin of mailclient.Refuses.
+func selectedAccountRefusesChanges(config *cfg_g.Config) bool {
+	if config == nil {
+		return false
+	}
+	acc, err := cfg_g.Lookup(config.Accounts, string(config.SelectedAccount))
+	return err == nil && acc != nil && acc.RefusesChanges()
+}
+
 // testCmd builds the diagnostic under the name it is mounted at.
 func testCmd(session *Session, name string) clihelp.Command {
 	runTest := func(_ *clihelp.Context) error {
+		// The one refusal lives in gmail's doctorRefusal, where the
+		// diagnostic builds its own service: --read-only/--dry-run and an
+		// account that refuses changes are refused there, before any
+		// service is built.
 		return session.mail().RunBackendTests(session.Config)
 	}
 
@@ -220,7 +236,7 @@ func SpamUnmarkCmd(session *Session) clihelp.Command {
 // read like a test suite, which is what it is not.
 func DoctorCmd(session *Session) clihelp.Command {
 	cmd := testCmd(session, "doctor")
-	cmd.Description = "Diagnose credentials, connectivity, mail flow."
+	cmd.Description = "Check credentials, connectivity, mail flow."
 	cmd.LongDescription = "Diagnose the setup: verify credentials, connectivity and mail flow. It proves the account is writable by creating a label and a message and then deleting both, so it is refused under --read-only and --dry-run."
 	return cmd
 }

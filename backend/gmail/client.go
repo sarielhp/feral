@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/sarielhp/feral/cache/msgstore"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -22,12 +24,29 @@ type client struct {
 	config  *Config
 	account AccountConfig
 	rep     report.Reporter
+
+	srvMu sync.Mutex
+	srv   *gmailapi.Service
 }
 
 // NewClient builds a client that reports progress through rep. A nil rep
 // discards, which suits a caller that has nowhere to show it.
 func NewClient(acc AccountConfig, config *Config, rep report.Reporter) mailclient.MailClient {
 	return &client{config: config, account: acc, rep: report.Or(rep)}
+}
+
+func (c *client) service(ctx context.Context) (*gmailapi.Service, error) {
+	c.srvMu.Lock()
+	defer c.srvMu.Unlock()
+	if c.srv != nil {
+		return c.srv, nil
+	}
+	srv, err := GetGmailServiceContext(ctx, c.rep, c.config)
+	if err != nil {
+		return nil, err
+	}
+	c.srv = srv
+	return srv, nil
 }
 
 func (c *client) Validate() error {
@@ -60,7 +79,7 @@ func (c *client) FetchLatestAccountEmails(limit int) ([]cfg_acc.MessageFolderRef
 }
 
 func (c *client) LatestInboxIDs(ctx context.Context, limit int) ([]email.ID, error) {
-	srv, err := GetGmailServiceContext(ctx, c.rep, c.config)
+	srv, err := c.service(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +151,10 @@ func (c *client) MarkAsUnread(messageIDs []email.ID) error {
 	return setReadGmailREST(c.rep, c.config, messageIDs, false)
 }
 
+func (c *client) SetFlagged(messageIDs []email.ID, flagged bool) error {
+	return setFlaggedGmailREST(c.rep, c.config, messageIDs, flagged)
+}
+
 func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) error {
 	oldName := oldFolder.String()
 	newName := newFolder.String()
@@ -172,6 +195,34 @@ func (c *client) inboxName() string {
 }
 
 func (c *client) BackendType() string { return "gmail" }
+
+// Capabilities declares Gmail's system labels, which the API names without
+// a listing: Archive is no label at all (archiving removes INBOX, and a
+// label named Archive is honoured when one exists), SPAM is where
+// ReportSpam files, and SENT/DRAFTS are the names a move resolves. The
+// authored spellings are every name the backend resolves for Sent and
+// Drafts -- the API's SENT and DRAFT/DRAFTS beside the IMAP spellings a
+// cached index or a typed reference can carry.
+func (c *client) Capabilities() mailclient.Capabilities {
+	return mailclient.Capabilities{
+		WellKnownFolders: mailclient.WellKnownFolders{
+			Archive: "Archive",
+			Drafts:  "DRAFTS",
+			Sent:    "SENT",
+			Spam:    "SPAM",
+		},
+		AuthoredFolderNames: slices.Clone(gmailAuthoredFolderNames),
+	}
+}
+
+// gmailAuthoredFolderNames is every spelling the backend resolves for
+// Sent and Drafts, built once; Capabilities clones it so a caller cannot
+// mutate the shared slice through the returned struct.
+var gmailAuthoredFolderNames = []string{
+	"Sent", "Sent Mail", "Draft", "Drafts",
+	"[Gmail]/Sent", "[Gmail]/Sent Mail", "[Gmail]/Draft", "[Gmail]/Drafts",
+	"[Google Mail]/Sent", "[Google Mail]/Sent Mail", "[Google Mail]/Draft", "[Google Mail]/Drafts",
+}
 
 // GetMatchingLabels fetches Gmail labels matching a prefix.
 func GetMatchingLabels(rep report.Reporter, config *Config, prefix string) ([]string, error) {

@@ -14,7 +14,6 @@ import (
 	"github.com/sarielhp/feral/email"
 
 	"github.com/sarielhp/feral/backend/gmail"
-	"github.com/sarielhp/feral/backend/jmap"
 	"github.com/sarielhp/feral/backend/mbox"
 	"github.com/sarielhp/feral/backend/outlook"
 	"github.com/sarielhp/feral/cache"
@@ -78,7 +77,11 @@ func BuildAccountLocalConfig(acc cfg_acc.AccountConfig, config *cfg_g.Config) cf
 	// account directory, so code holding the session's config read the root
 	// where it meant the account.
 	localCfg.AccountCache = config.AccountCacheFor(acc)
-	if acc.ReadOnly {
+	// Every reason NewMailClient wraps a client in the read-only decorator
+	// is mirrored here, so the client's config always says what its
+	// decorator does: the account's own read_only, and an imap account,
+	// which is read-only by construction.
+	if acc.RefusesChanges() {
 		localCfg.ReadOnly = true
 	}
 	return localCfg
@@ -87,22 +90,11 @@ func BuildAccountLocalConfig(acc cfg_acc.AccountConfig, config *cfg_g.Config) cf
 // InstantiateBackendClient instantiates the underlying MailClient for the given
 // account type. rep is where that backend reports progress; a nil rep discards.
 func InstantiateBackendClient(acc cfg_acc.AccountConfig, localCfg *cfg_g.Config, rep report.Reporter) (mailclient.MailClient, error) {
-	switch strings.ToLower(acc.Type) {
-	case "gmail":
-		return gmail.NewClient(acc, localCfg, rep), nil
-	case "jmap":
-		return jmap.NewClient(acc, localCfg, rep), nil
-	case "outlook":
-		return outlook.NewClient(acc, localCfg, rep), nil
-	case "mbox":
-		path, err := acc.MboxPath()
-		if err != nil {
-			return nil, err
-		}
-		return mbox.NewClient(acc, localCfg, path), nil
-	default:
+	spec, ok := lookupBackend(acc.Type)
+	if !ok {
 		return nil, fmt.Errorf("unsupported account type: %q", acc.Type)
 	}
+	return spec.newClient(acc, localCfg, rep)
 }
 
 // IsAccountSelected checks if the account matches the currently active account.
@@ -185,7 +177,12 @@ func NewMailClient(acc cfg_acc.AccountConfig, config *cfg_g.Config, rep report.R
 		return nil, err
 	}
 
-	if localCfg.ReadOnly || acc.ReadOnly {
+	// An imap account is always read-only, whatever its read_only
+	// setting says: the IMAP backend is reading-only by construction in
+	// version 1 (its mutators refuse outright), and wrapping it here is
+	// the one place that decides that -- a config asking for a writable
+	// imap account cannot make it one.
+	if localCfg.ReadOnly || acc.RefusesChanges() {
 		client = mailclient.NewReadOnlyMailClient(client, acc.Name)
 	}
 
@@ -206,17 +203,11 @@ func NewMailClient(acc cfg_acc.AccountConfig, config *cfg_g.Config, rep report.R
 // TokenPath is where an account's OAuth token lives, or "" for a backend that
 // has none.
 func TokenPath(configDir string, acc cfg_acc.AccountConfig) (string, error) {
-	switch strings.ToLower(acc.Type) {
-	case "gmail":
-		return gmail.GetTokenPath(&cfg_g.Config{
-			SelectedAccount: cfg_g.NameOf(acc),
-			Paths:           cfg_g.Paths{ConfigDir: configDir},
-		}), nil
-	case "outlook":
-		return outlook.GetTokenPath(&cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: configDir}}, acc.Name)
-	default:
+	spec, ok := lookupBackend(acc.Type)
+	if !ok || spec.tokenPath == nil {
 		return "", nil
 	}
+	return spec.tokenPath(configDir, acc)
 }
 
 // TokenFiles are the paths in configDir an account's OAuth token may be under,
@@ -224,15 +215,12 @@ func TokenPath(configDir string, acc cfg_acc.AccountConfig) (string, error) {
 // are named after the account, so renaming it moves each one. Nothing is
 // written to compute them, unlike TokenPath, which migrates a legacy name.
 func TokenFiles(configDir string, acc cfg_acc.AccountConfig) []string {
-	var names []string
-	switch strings.ToLower(acc.Type) {
-	case "gmail":
-		names = gmail.TokenFileNames(acc.Name)
-	case "outlook":
-		names = outlook.TokenFileNames(acc.Name)
+	paths := []string{}
+	spec, ok := lookupBackend(acc.Type)
+	if !ok || spec.tokenNames == nil {
+		return paths
 	}
-	paths := make([]string, 0, 2*len(names))
-	for _, n := range names {
+	for _, n := range spec.tokenNames(acc.Name) {
 		p := filepath.Join(configDir, n)
 		paths = append(paths, p, p+".prev")
 	}

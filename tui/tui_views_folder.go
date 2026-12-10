@@ -92,12 +92,12 @@ func renderFolderTopBar(m *tuiModel) string {
 	bg := render.ColorFolderTopBg
 	text := func(s string, fg render.ColorID) render.ColoredString { return render.Plain(s).WithFg(fg).WithBg(bg) }
 
-	left := joinCol(text(m.folderViewTitle(), render.ColorHighlightFg), text(m.topBarAccountName()+" - "+m.currentF, render.ColorFg))
+	left := joinCol(text(m.folderViewTitle(), render.ColorHighlightFg), text(m.topBarAccountName()+" - "+folderDisplayName(m.currentF), render.ColorFg))
 	hintText := "/: search  F8: recent  h/?: help"
 	if m.inFolderSearch {
 		hintText = "Esc: end search"
 		if m.folderSearch != "" {
-			left = joinCol(left, text(fmt.Sprintf(" | %d match(es)", m.folderSearchMatches()), render.ColorDate))
+			left = joinCol(left, text(fmt.Sprintf(" | %d match(es)", m.folderSearchMatches()), render.ColorHighlightFg))
 		}
 	}
 	right := text(hintText+" ", render.ColorHighlightFg)
@@ -123,14 +123,15 @@ func renderDownloadingDialog(width, height int) string {
 // The loads that change the server from the index views. Esc cannot recall
 // them, so it must not hide them: the work would go on unseen.
 const (
-	loadUnspamming = "Unspamming..."
-	loadMovingSpam = "Moving [SPAM] messages..."
+	loadUnspamming     = "Unspamming..."
+	loadMovingSpam     = "Moving [SPAM] messages..."
+	loadCopyingAccount = "Copying to another account..."
 )
 
 // loadIsMutation reports whether the loading indicator is for a server change
 // that Esc must not dismiss.
 func (m *tuiModel) loadIsMutation() bool {
-	return m.showLoad == loadUnspamming || m.showLoad == loadMovingSpam || m.showLoad == loadMovingAccounts
+	return m.showLoad == loadUnspamming || m.showLoad == loadMovingSpam || m.showLoad == loadMovingAccounts || m.showLoad == loadCopyingAccount
 }
 
 // endFetchLoad takes down a fetch's busy notice when its rows arrive. A
@@ -144,11 +145,31 @@ func (m *tuiModel) endFetchLoad() {
 
 // dismissLoad handles Esc or q over the loading indicator. A read is simply
 // hidden, which is the way out of a stalled fetch; a server change keeps its
-// dialog and says it cannot be canceled.
+// dialog and says it cannot be canceled. A conversation build and a
+// thread summary are loads with a context behind them: Esc cancels the
+// work itself, so hiding the notice cannot leave it running unseen to
+// open a view later.
 func (m *tuiModel) dismissLoad() {
 	if m.loadIsMutation() {
 		m.loadEscNoted = true
 		return
+	}
+	if m.convCancel != nil {
+		m.cancelConversation()
+		m.showLoad = ""
+		return
+	}
+	if m.attFinderBusy() {
+		m.cancelAttFinderScan()
+		return
+	}
+	if m.threadCancel != nil {
+		m.cancelThreadSummary()
+		m.showLoad = ""
+		return
+	}
+	if m.showLoad == loadReadingMeeting {
+		m.meetingWaitID = ""
 	}
 	m.showLoad = ""
 }

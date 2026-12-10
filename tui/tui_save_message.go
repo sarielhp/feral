@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"mime"
-	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,7 +23,7 @@ const noticeTTL = 4 * time.Second
 // messageReadyToSaveMsg carries a message F2 fetched, to be saved where the
 // user chooses.
 type messageReadyToSaveMsg struct {
-	stem string
+	name string
 	raw  []byte
 	err  error
 }
@@ -70,11 +68,7 @@ func (m *tuiModel) handleMessageReadyToSave(msg messageReadyToSaveMsg) (tea.Mode
 	if err != nil {
 		dir, _ = os.UserHomeDir()
 	}
-	// The name shown is the one this directory would get; the save
-	// recomputes it for whichever directory is finally chosen.
-	name := messageFileName(dir, msg.stem)
-	m.openSaveDialog(dir, email.Attachment{Filename: name, Data: msg.raw})
-	m.pendingSaveStem = msg.stem
+	m.openSaveDialog(dir, email.Attachment{Filename: msg.name, Data: msg.raw})
 	m.savingMessageToDisk = true
 	return m, nil
 }
@@ -138,30 +132,18 @@ func (m *tuiModel) openSaveDialog(dir string, att email.Attachment) {
 	m.fileBrowser.SetLocations(m.saveLocations())
 	m.fileBrowserOpen = true
 	m.pendingSaveAtt = att
-	m.pendingSaveStem = ""
 	m.saveStatus = ""
 }
 
-// messageFileName names a saved message for dir: its subject stem, cut to
-// email.FileStemLimit when that is unique among the names already there.
-func messageFileName(dir, stem string) string {
-	var taken []string
-	if entries, err := os.ReadDir(dir); err == nil {
-		for _, e := range entries {
-			taken = append(taken, e.Name())
-		}
+// messageFileName names a saved message by its date and short ID
+// (email.MessageFileStem), never its subject; writeNewFile adds _2, _3 when
+// the name is taken.
+func messageFileName(id email.ID, raw []byte) string {
+	var date time.Time
+	if em := email.ParseReader(bytes.NewReader(raw), id, ""); em != nil {
+		date = em.EmailDate
 	}
-	return email.ShortStem(stem, email.FileStemLimit, taken) + ".eml"
-}
-
-// messageFileStem names the file after the message's subject.
-func messageFileStem(raw []byte) string {
-	msg, err := mail.ReadMessage(bytes.NewReader(raw))
-	if err != nil {
-		return email.SubjectFileStem("")
-	}
-	subj := email.DecDecode(new(mime.WordDecoder), msg.Header.Get("Subject"))
-	return email.SubjectFileStem(subj)
+	return email.MessageFileStem(id, date) + ".eml"
 }
 
 // writeNewFile creates name in dir, or name_2, name_3 and so on before the

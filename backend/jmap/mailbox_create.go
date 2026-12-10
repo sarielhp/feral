@@ -47,7 +47,11 @@ func (c *client) createMailboxLevel(ctx context.Context, currentPath, localName 
 			return "", err
 		}
 
-		if id, ok := c.recheckMailboxExists(currentPath); ok {
+		id, ok, recheckErr := c.recheckMailboxExists(currentPath)
+		if recheckErr != nil {
+			return "", recheckErr
+		}
+		if ok {
 			return id, nil
 		}
 
@@ -69,12 +73,15 @@ func (c *client) createMailboxLevel(ctx context.Context, currentPath, localName 
 // recheckMailboxExists refreshes the mailbox list from the server and
 // reports whether currentPath now resolves -- the check createMailboxLevel
 // makes before every retry, so an ambiguous failure whose Create actually
-// landed is discovered instead of duplicated.
-func (c *client) recheckMailboxExists(currentPath string) (jmap.ID, bool) {
+// landed is discovered instead of duplicated. A failed reload leaves
+// existence unknown, which is an error, not a "not there" the caller may
+// retry the create on.
+func (c *client) recheckMailboxExists(currentPath string) (jmap.ID, bool, error) {
 	if err := c.loadMailboxes(); err != nil {
-		return "", false
+		return "", false, err
 	}
-	return c.findMailboxID(currentPath)
+	id, ok := c.findMailboxID(currentPath)
+	return id, ok, nil
 }
 
 func (c *client) attemptCreateMailbox(ctx context.Context, currentPath, localName string, parentID jmap.ID) (jmap.ID, error) {
@@ -100,6 +107,9 @@ func (c *client) attemptCreateMailbox(ctx context.Context, currentPath, localNam
 func extractCreatedMailboxID(respCreate *jmap.Response, currentPath string) (jmap.ID, error) {
 	var createdID jmap.ID
 	for _, inv := range respCreate.Responses {
+		if merr, ok := inv.Args.(*jmap.MethodError); ok {
+			return "", fmt.Errorf("JMAP Mailbox/set failed: %s", merr.Error())
+		}
 		if r, ok := inv.Args.(*mailbox.SetResponse); ok {
 			if errSet, failed := r.NotCreated["new-mb"]; failed {
 				return "", fmt.Errorf("failed to create mailbox %s: %s", currentPath, safeStr(errSet.Description))

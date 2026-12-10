@@ -58,8 +58,9 @@ func (c *client) CheckAndApplyRules(messageIDs []myme.ID, source label.Folder, _
 		fromHeader := localEmail.Header.Get("From")
 		sender := myme.ParseEmailAddress(fromHeader)
 		subject := myme.DecodeHeader(dec, localEmail.Header.Get("Subject"))
+		listID := myme.ParseListID(localEmail.Header.Get("List-Id"))
 
-		if matchedRule := cfg_acc.MatchRules(c.config.Rules, sender, subject); matchedRule != nil {
+		if matchedRule := cfg_acc.MatchRules(c.config.Rules, cfg_acc.RuleInput{Sender: sender, Subject: subject, ListID: listID}); matchedRule != nil {
 			if c.config.Verbose {
 				c.rep.Infof("Outlook Rule match: moving %s to %q\n", id, matchedRule.Label)
 			}
@@ -156,8 +157,13 @@ func (c *client) ExportRules() error {
 		return err
 	}
 
+	reportedListRule := false
 	for i, rule := range c.config.Rules {
-		if rule.Exported && !c.config.ForceLearn {
+		if strings.TrimSpace(rule.List) != "" {
+			if !reportedListRule {
+				c.rep.Warnf("Note: list rules are applied by feral, not exported to the server\n")
+				reportedListRule = true
+			}
 			continue
 		}
 		if err := c.exportSingleRule(rule, i); err != nil {
@@ -194,13 +200,21 @@ func (c *client) deleteExistingMailCliRules(rules []graphRule) error {
 }
 
 func (c *client) exportSingleRule(rule cfg_acc.Rule, index int) error {
+	if strings.TrimSpace(rule.List) != "" {
+		return nil // a list rule is applied by feral, never posted to Graph
+	}
 	destFolderID, err := c.getFolderID(rule.Label)
 	if err != nil {
-		_ = c.EnsureLabelExists(label.FromServer(rule.Label))
-		destFolderID, _ = c.getFolderID(rule.Label)
+		if ensureErr := c.EnsureLabelExists(label.FromServer(rule.Label)); ensureErr != nil {
+			return fmt.Errorf("ensure destination folder %q for rule %d: %w", rule.Label, index+1, ensureErr)
+		}
+		destFolderID, err = c.getFolderID(rule.Label)
+		if err != nil {
+			return fmt.Errorf("resolve destination folder %q for rule %d: %w", rule.Label, index+1, err)
+		}
 	}
 	if destFolderID == "" {
-		return nil
+		return fmt.Errorf("destination folder %q for rule %d not found", rule.Label, index+1)
 	}
 
 	payload := map[string]interface{}{
@@ -215,7 +229,8 @@ func (c *client) exportSingleRule(rule cfg_acc.Rule, index int) error {
 	conditions := make(map[string]interface{})
 	if rule.Sender != "" {
 		conditions["senderContains"] = []string{rule.Sender}
-	} else if rule.Subject != "" {
+	}
+	if rule.Subject != "" {
 		conditions["subjectContains"] = []string{rule.Subject}
 	}
 	payload["conditions"] = conditions
@@ -229,13 +244,9 @@ func (c *client) exportSingleRule(rule cfg_acc.Rule, index int) error {
 	if cErr != nil {
 		return fmt.Errorf("failed to export rule %d: %w", index+1, cErr)
 	}
-	if cResp.StatusCode != http.StatusCreated && cResp.StatusCode != http.StatusOK {
-		b := readErrorBody(cResp.Body)
-		_ = cResp.Body.Close()
-		return fmt.Errorf("failed to export rule %d: status %d: %s", index+1, cResp.StatusCode, b)
-	}
+	err = graphActionAnswer(cResp, fmt.Sprintf("failed to export rule %d", index+1))
 	_ = cResp.Body.Close()
-	return nil
+	return err
 }
 
 func (c *client) DeleteFilter(id string) error {
@@ -254,9 +265,5 @@ func (c *client) DeleteFilter(id string) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		b := readErrorBody(resp.Body)
-		return fmt.Errorf("failed to delete Outlook rule %s: status %d: %s", id, resp.StatusCode, b)
-	}
-	return nil
+	return graphActionAnswer(resp, fmt.Sprintf("failed to delete Outlook rule %s", id))
 }

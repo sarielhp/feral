@@ -7,6 +7,7 @@ import (
 
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/terminal"
 
 	"github.com/fatih/color"
 )
@@ -54,9 +55,12 @@ func FormatLabelTree(w io.Writer, headerTitle string, items []label.Item, hideZe
 			nameStyled := depthColor.Sprint(node.Name)
 
 			if node.IsLabel {
-				if node.MessagesUnread > 0 {
+				switch {
+				case node.CountsUnknown:
+					fmt.Fprintf(w, "%s%s%s (…)\n", prefix, connector, nameStyled)
+				case node.MessagesUnread > 0:
 					fmt.Fprintf(w, "%s%s%s (%d/%d)\n", prefix, connector, nameStyled, node.MessagesUnread, node.MessagesTotal)
-				} else {
+				default:
 					fmt.Fprintf(w, "%s%s%s (%d)\n", prefix, connector, nameStyled, node.MessagesTotal)
 				}
 			} else {
@@ -104,8 +108,8 @@ func FormatLabelListing(w io.Writer, backend string, items []label.Item, hideZer
 			if hideZero && it.MessagesTotal == 0 {
 				continue
 			}
-			fmt.Fprintf(w, "  \u2022 %-25s  [Total: %-4d  Unread: %-4d]\n",
-				it.Name, it.MessagesTotal, it.MessagesUnread)
+			fmt.Fprintf(w, "  \u2022 %s  [Total: %-4d  Unread: %-4d]\n",
+				terminal.Fit(it.Name, 25), it.MessagesTotal, it.MessagesUnread)
 		}
 	}
 
@@ -115,9 +119,10 @@ func FormatLabelListing(w io.Writer, backend string, items []label.Item, hideZer
 // centreTitle pads a title into the 70-column rule the listings use.
 func centreTitle(title string) string {
 	const width = 70
-	if len(title) >= width {
+	cells := terminal.Cells(title)
+	if cells >= width {
 		return title
 	}
-	left := (width - len(title)) / 2
-	return strings.Repeat(" ", left) + title + strings.Repeat(" ", width-len(title)-left)
+	left := (width - cells) / 2
+	return strings.Repeat(" ", left) + title + strings.Repeat(" ", width-cells-left)
 }

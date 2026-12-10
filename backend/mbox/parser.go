@@ -31,6 +31,13 @@ type mboxMeta struct {
 	Count             int       `json:"count"`
 	TailHash          string    `json:"tail_hash,omitempty"`
 	LastCompactedSize int64     `json:"last_compacted_size,omitempty"`
+	// LastStart is the offset of the last counted message's From_ line:
+	// the append path resumes there, so the blank separator line a later
+	// append brings for that message lands in its cached bytes, exactly
+	// as a full re-parse would put it, instead of being read as preamble.
+	// Zero in a meta written before the field existed (or when the last
+	// message is the file's first) is re-derived by scanning.
+	LastStart int64 `json:"last_start,omitempty"`
 }
 
 type mboxIndexRecord struct {
@@ -229,6 +236,12 @@ func loadSeenIDs(cacheDir string) (map[string]int, error) {
 }
 
 func saveMboxMeta(cacheDir cachedir.Account, mboxPath string, fi os.FileInfo, ids []email.ID, _ string, tailHash string) error {
+	return saveMboxMetaFull(cacheDir, mboxPath, fi, ids, tailHash, 0)
+}
+
+// saveMboxMetaFull is saveMboxMeta recording lastStart, the offset the
+// append path resumes at (see mboxMeta.LastStart).
+func saveMboxMetaFull(cacheDir cachedir.Account, mboxPath string, fi os.FileInfo, ids []email.ID, tailHash string, lastStart int64) error {
 	if err := folderindex.ReplaceAll(cacheDir, "INBOX", ids); err != nil {
 		return err
 	}
@@ -237,11 +250,12 @@ func saveMboxMeta(cacheDir cachedir.Account, mboxPath string, fi os.FileInfo, id
 		{Name: "INBOX", FullName: "INBOX"},
 	})
 	meta := mboxMeta{
-		Path:     mboxPath,
-		Size:     fi.Size(),
-		ModTime:  fi.ModTime(),
-		Count:    len(ids),
-		TailHash: tailHash,
+		Path:      mboxPath,
+		Size:      fi.Size(),
+		ModTime:   fi.ModTime(),
+		Count:     len(ids),
+		TailHash:  tailHash,
+		LastStart: lastStart,
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -250,14 +264,19 @@ func saveMboxMeta(cacheDir cachedir.Account, mboxPath string, fi os.FileInfo, id
 	return dirlock.AtomicWrite(metaPath(cacheDir.Path()), data, 0600)
 }
 
-func saveMboxMetaScalar(cacheDir, mboxPath string, fi os.FileInfo, count int, _ string, tailHash string, lastCompactedSize int64) error {
+// saveMboxMetaScalar records the append path's scalars: recordedSize is
+// the size the count and tail hash describe (the end of the last complete
+// message when a trailing partial message was left uncounted, else the
+// file's size), and lastStart is where the next append resumes.
+func saveMboxMetaScalar(cacheDir, mboxPath string, fi os.FileInfo, count int, _ string, tailHash string, lastCompactedSize, recordedSize, lastStart int64) error {
 	meta := mboxMeta{
 		Path:              mboxPath,
-		Size:              fi.Size(),
+		Size:              recordedSize,
 		ModTime:           fi.ModTime(),
 		Count:             count,
 		TailHash:          tailHash,
 		LastCompactedSize: lastCompactedSize,
+		LastStart:         lastStart,
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -266,6 +285,16 @@ func saveMboxMetaScalar(cacheDir, mboxPath string, fi os.FileInfo, count int, _ 
 	return dirlock.AtomicWrite(metaPath(cacheDir), data, 0600)
 }
 
+// tryAppendMbox handles a file that only grew since the last ingest. It
+// resumes at the last counted message's From_ line rather than at the
+// recorded size: the blank separator line an append brings for that
+// message belongs to its span, so re-reading it from its start puts the
+// line in its cached bytes, exactly as a full re-parse would, instead of
+// reading the append's first bytes as preamble and stranding the cached
+// copy at a hash no rewrite can match. A trailing message the append
+// leaves unterminated (no blank line) is not counted and the recorded
+// size does not advance over it, so the ingest that sees it finished
+// resumes at the last complete boundary and reads it whole.
 func tryAppendMbox(f *os.File, fi os.FileInfo, meta *mboxMeta, cacheDir cachedir.Account, mboxPath string, displayName string) ([]email.ID, bool, error) {
 	if meta == nil || meta.Path != mboxPath || fi.Size() <= meta.Size || meta.TailHash == "" {
 		return nil, false, nil
@@ -285,17 +314,23 @@ func tryAppendMbox(f *os.File, fi os.FileInfo, meta *mboxMeta, cacheDir cachedir
 	if err != nil || tail != meta.TailHash {
 		return nil, false, nil
 	}
-	if _, seekErr := f.Seek(meta.Size, io.SeekStart); seekErr != nil {
-		return nil, false, seekErr
+	resumeID := ""
+	if len(cachedIDs) > 0 {
+		resumeID = string(cachedIDs[len(cachedIDs)-1])
+	}
+	resumeOffset, err := resumeOffsetForAppend(f, meta)
+	if err != nil {
+		return nil, false, err
 	}
 	seenIDs, latestByBase, err := loadIndexRecords(cacheDir.Path())
 	if err != nil {
 		return nil, false, err
 	}
-	addedIDs, newRecords, err := parseMboxStreamWithSeen(f, cacheDir, fi.ModTime(), seenIDs, true)
+	parsed, err := parseAppendedTail(f, cacheDir, fi.ModTime(), resumeOffset, resumeID, cachedIDs, seenIDs, fi.Size())
 	if err != nil {
 		return nil, false, err
 	}
+	addedIDs, newRecords := parsed.ids, parsed.records
 	if len(newRecords) > 0 {
 		if appendErr := appendIndexRecords(recordsPath(cacheDir.Path()), newRecords); appendErr != nil {
 			return nil, false, appendErr
@@ -308,12 +343,12 @@ func tryAppendMbox(f *os.File, fi os.FileInfo, meta *mboxMeta, cacheDir cachedir
 	if appendErr := folderindex.AppendBatch(cacheDir, "INBOX", addedIDs); appendErr != nil {
 		return nil, false, appendErr
 	}
-	newTail, err := computeTailHash(f, fi.Size())
+	newTail, err := computeTailHash(f, parsed.recordedSize)
 	if err != nil {
 		return nil, false, err
 	}
 	newCount := meta.Count + len(addedIDs)
-	if err := saveMboxMetaScalar(cacheDir.Path(), mboxPath, fi, newCount, displayName, newTail, lastCompacted); err != nil {
+	if err := saveMboxMetaScalar(cacheDir.Path(), mboxPath, fi, newCount, displayName, newTail, lastCompacted, parsed.recordedSize, parsed.lastStart); err != nil {
 		return nil, false, err
 	}
 	// Fresh slice rather than appending into cachedIDs, so the slice handed
@@ -322,6 +357,179 @@ func tryAppendMbox(f *os.File, fi os.FileInfo, meta *mboxMeta, cacheDir cachedir
 	allIDs = append(allIDs, cachedIDs...)
 	allIDs = append(allIDs, addedIDs...)
 	return allIDs, true, nil
+}
+
+// resumeOffsetForAppend is where the append path resumes parsing: the
+// last counted message's start, from the meta when it recorded one, else
+// re-derived by scanning the counted portion (a meta written before
+// LastStart existed, or one a rewrite left without it).
+func resumeOffsetForAppend(f *os.File, meta *mboxMeta) (int64, error) {
+	if meta.Count == 0 {
+		return 0, nil
+	}
+	if meta.LastStart > 0 && meta.LastStart < meta.Size {
+		return meta.LastStart, nil
+	}
+	return lastMboxSpanStart(f, meta.Size)
+}
+
+func lastMboxSpanStart(f *os.File, size int64) (int64, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	last := int64(0)
+	err := scanMbox(io.LimitReader(f, size), func(sp mboxSpan) error {
+		if !sp.preamble {
+			last = sp.start
+		}
+		return nil
+	})
+	return last, err
+}
+
+// mboxAppendResult is what one append-tail parse produced: the new IDs
+// and their index records, the size to record (the file's size, or the
+// start of a trailing partial message left uncounted), and the start of
+// the last counted message.
+type mboxAppendResult struct {
+	ids          []email.ID
+	records      []mboxIndexRecord
+	recordedSize int64
+	lastStart    int64
+}
+
+type pendingMboxSpan struct {
+	start    int64
+	content  []byte
+	preamble bool
+}
+
+// mboxAppendIngester processes the spans of an append-tail parse: the
+// first message span restores the last counted message under its
+// existing ID, the rest mint new IDs.
+type mboxAppendIngester struct {
+	batch     *msg.StoreBatch
+	cacheDir  cachedir.Account
+	fallback  time.Time
+	alloc     *mboxIDAllocator
+	resumeID  string
+	resumed   bool
+	ids       []email.ID
+	records   []mboxIndexRecord
+	lastStart int64
+}
+
+// addSpan handles one span. A trailing span is partial when it is a new
+// message with no blank line terminating it: it reports partial and is
+// left uncounted, its bytes unread by the recorded size. The resumed
+// span is restored either way: it is already counted, and storing its
+// latest bytes is what lets the cache converge as its writer finishes.
+func (a *mboxAppendIngester) addSpan(content []byte, start int64, preamble, trailing bool) (bool, error) {
+	if preamble {
+		return false, nil
+	}
+	if a.resumeID != "" && !a.resumed {
+		a.resumed = true
+		if err := a.restore(content); err != nil {
+			return false, err
+		}
+		a.lastStart = start
+		return false, nil
+	}
+	if trailing && !mboxSpanBlankTerminated(content) {
+		return true, nil
+	}
+	before := len(a.ids)
+	if err := appendProcessedMessage(&a.ids, &a.records, a.batch, a.cacheDir, content, a.fallback, a.alloc, true); err != nil {
+		return false, err
+	}
+	if len(a.ids) > before {
+		a.lastStart = start
+	}
+	return false, nil
+}
+
+// restore re-stores the resumed message under its existing ID now that
+// its span may have gained the separator line (or the tail of its body)
+// an append brought. The seen count for its base ID is left as the
+// loaded records have it -- the resumed message is the last of its base
+// in the counted portion -- except that a sole occurrence, which has no
+// record, is counted here.
+func (a *mboxAppendIngester) restore(content []byte) error {
+	if len(bytes.TrimSpace(content)) == 0 {
+		return nil
+	}
+	baseMid, date := mboxMessageIdentity(content, a.fallback)
+	if a.alloc.seen[baseMid] == 0 {
+		a.alloc.seen[baseMid] = 1
+	}
+	return a.batch.Store(email.ID(a.resumeID), content, date)
+}
+
+// mboxSpanBlankTerminated reports whether a message span ends with the
+// blank separator line every completed mbox message carries before the
+// next From_ line (or the end of a finished append).
+func mboxSpanBlankTerminated(content []byte) bool {
+	return bytes.HasSuffix(content, []byte("\n\n")) || bytes.HasSuffix(content, []byte("\n\r\n"))
+}
+
+// parseAppendedTail parses the file from resumeOffset to its end. Spans
+// are held one back: a span is complete once the next From_ line ends
+// it, and only the trailing span needs the blank-line judgement, so a
+// partial trailing message is never stored before it is judged.
+func parseAppendedTail(f *os.File, cacheDir cachedir.Account, fallback time.Time, resumeOffset int64, resumeID string, cachedIDs []email.ID, seenIDs map[string]int, fileSize int64) (mboxAppendResult, error) {
+	alloc := newMboxIDAllocator(seenIDs)
+	for _, id := range cachedIDs {
+		alloc.used[string(id)] = true
+	}
+	batch, err := msg.NewStoreBatch(cacheDir)
+	if err != nil {
+		return mboxAppendResult{}, err
+	}
+	defer batch.Close()
+
+	ing := &mboxAppendIngester{
+		batch: batch, cacheDir: cacheDir, fallback: fallback,
+		alloc: alloc, resumeID: resumeID, lastStart: -1,
+	}
+	if _, err := f.Seek(resumeOffset, io.SeekStart); err != nil {
+		return mboxAppendResult{}, err
+	}
+	var pending *pendingMboxSpan
+	scanErr := scanMbox(f, func(sp mboxSpan) error {
+		if pending != nil {
+			if _, err := ing.addSpan(pending.content, pending.start, pending.preamble, false); err != nil {
+				return err
+			}
+		}
+		pending = &pendingMboxSpan{
+			start:    resumeOffset + sp.start,
+			content:  append([]byte(nil), sp.content...),
+			preamble: sp.preamble,
+		}
+		return nil
+	})
+	recordedSize := fileSize
+	if scanErr == nil && pending != nil {
+		partial, err := ing.addSpan(pending.content, pending.start, pending.preamble, true)
+		if err != nil {
+			scanErr = err
+		}
+		if partial && scanErr == nil {
+			recordedSize = pending.start
+		}
+	}
+	if scanErr != nil {
+		return mboxAppendResult{}, scanErr
+	}
+	if err := batch.Close(); err != nil {
+		return mboxAppendResult{}, err
+	}
+	lastStart := ing.lastStart
+	if lastStart < 0 {
+		lastStart = 0
+	}
+	return mboxAppendResult{ids: ing.ids, records: ing.records, recordedSize: recordedSize, lastStart: lastStart}, nil
 }
 
 func sanitizeMessageID(mid string) string {
@@ -359,14 +567,13 @@ func resetMboxLine(line []byte) []byte {
 	return line[:0]
 }
 
-func processMboxMessage(batch *msg.StoreBatch, cacheDir cachedir.Account, raw []byte, fallbackDate time.Time, seenIDs map[string]int, isAppend bool) (string, mboxIndexRecord, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return "", mboxIndexRecord{}, nil
-	}
-	parsed, err := mail.ReadMessage(bytes.NewReader(raw))
+// mboxMessageIdentity is a message's base ID and date as the cache
+// records them: its sanitised Message-ID, or a hash of its bytes when it
+// has none, and its Date header when that parses.
+func mboxMessageIdentity(raw []byte, fallbackDate time.Time) (string, time.Time) {
 	mid := ""
 	date := fallbackDate
-	if err == nil && parsed != nil {
+	if parsed, err := mail.ReadMessage(bytes.NewReader(raw)); err == nil && parsed != nil {
 		mid = sanitizeMessageID(parsed.Header.Get("Message-ID"))
 		if dStr := parsed.Header.Get("Date"); dStr != "" {
 			if parsedDate, parseErr := mail.ParseDate(dStr); parseErr == nil && !parsedDate.IsZero() {
@@ -377,17 +584,55 @@ func processMboxMessage(batch *msg.StoreBatch, cacheDir cachedir.Account, raw []
 	if mid == "" {
 		mid = fmt.Sprintf("mbox-%x", sha256.Sum256(raw))[:24]
 	}
-	baseMid := mid
-	count := seenIDs[baseMid]
+	return mid, date
+}
+
+// mboxIDAllocator mints the IDs of one parse: seen counts how many
+// messages carried each base ID, used holds every ID already minted (or,
+// on the append path, already in the folder index), so a generated "-N"
+// suffix never collides with a different message whose real Message-ID
+// is literally "<base>-N" -- nor the other way round.
+type mboxIDAllocator struct {
+	seen map[string]int
+	used map[string]bool
+}
+
+func newMboxIDAllocator(seen map[string]int) *mboxIDAllocator {
+	if seen == nil {
+		seen = make(map[string]int)
+	}
+	return &mboxIDAllocator{seen: seen, used: make(map[string]bool)}
+}
+
+// assign mints the next ID for baseMid, probing suffixes until the
+// candidate is unused, and reports the suffix index it settled on (0 for
+// the base itself) so the caller can record a suffixed ID.
+func (a *mboxIDAllocator) assign(baseMid string, cacheDir cachedir.Account, isAppend bool) (string, int) {
+	count := a.seen[baseMid]
 	if isAppend && count == 0 && !cacheDir.IsZero() {
 		if ex, _ := msg.Exists(cacheDir, email.ID(baseMid)); ex {
 			count = 1
 		}
 	}
+	mid := baseMid
 	if count > 0 {
 		mid = fmt.Sprintf("%s-%d", baseMid, count)
 	}
-	seenIDs[baseMid] = count + 1
+	for a.used[mid] {
+		count++
+		mid = fmt.Sprintf("%s-%d", baseMid, count)
+	}
+	a.seen[baseMid] = count + 1
+	a.used[mid] = true
+	return mid, count
+}
+
+func processMboxMessage(batch *msg.StoreBatch, cacheDir cachedir.Account, raw []byte, fallbackDate time.Time, alloc *mboxIDAllocator, isAppend bool) (string, mboxIndexRecord, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", mboxIndexRecord{}, nil
+	}
+	baseMid, date := mboxMessageIdentity(raw, fallbackDate)
+	mid, count := alloc.assign(baseMid, cacheDir, isAppend)
 
 	if err := batch.Store(email.ID(mid), raw, date); err != nil {
 		return "", mboxIndexRecord{}, err
@@ -397,52 +642,66 @@ func processMboxMessage(batch *msg.StoreBatch, cacheDir cachedir.Account, raw []
 		rec = mboxIndexRecord{
 			ID:        mid,
 			BaseID:    baseMid,
-			SeenCount: seenIDs[baseMid],
+			SeenCount: alloc.seen[baseMid],
 		}
 	}
 	return mid, rec, nil
 }
 
-func appendProcessedMessage(ids *[]email.ID, records *[]mboxIndexRecord, batch *msg.StoreBatch, cacheDir cachedir.Account, raw []byte, fallbackDate time.Time, seenIDs map[string]int, isAppend bool) {
-	id, rec, err := processMboxMessage(batch, cacheDir, raw, fallbackDate, seenIDs, isAppend)
-	if err == nil && id != "" {
+func appendProcessedMessage(ids *[]email.ID, records *[]mboxIndexRecord, batch *msg.StoreBatch, cacheDir cachedir.Account, raw []byte, fallbackDate time.Time, alloc *mboxIDAllocator, isAppend bool) error {
+	id, rec, err := processMboxMessage(batch, cacheDir, raw, fallbackDate, alloc, isAppend)
+	if err != nil {
+		return err
+	}
+	if id != "" {
 		*ids = append(*ids, email.ID(id))
 		if rec.BaseID != "" {
 			*records = append(*records, rec)
 		}
 	}
+	return nil
 }
 
 func parseMboxStream(r io.Reader, cacheDir cachedir.Account, fallbackDate time.Time) ([]string, error) {
-	ids, _, err := parseMboxStreamWithSeen(r, cacheDir, fallbackDate, make(map[string]int), false)
+	ids, _, _, err := parseMboxStreamWithSeen(r, cacheDir, fallbackDate, make(map[string]int), false)
 	return email.IDStrings(ids), err
 }
 
-func parseMboxStreamWithSeen(r io.Reader, cacheDir cachedir.Account, fallbackDate time.Time, seenIDs map[string]int, isAppend bool) ([]email.ID, []mboxIndexRecord, error) {
-	if seenIDs == nil {
-		seenIDs = make(map[string]int)
-	}
+// parseMboxStreamWithSeen parses a whole stream, returning the minted IDs,
+// the index records for suffixed IDs, and the offset (relative to the
+// stream's start) of the last message span that produced an ID, or -1
+// when the stream held no message.
+func parseMboxStreamWithSeen(r io.Reader, cacheDir cachedir.Account, fallbackDate time.Time, seenIDs map[string]int, isAppend bool) ([]email.ID, []mboxIndexRecord, int64, error) {
+	alloc := newMboxIDAllocator(seenIDs)
 	batch, err := msg.NewStoreBatch(cacheDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, -1, err
 	}
 	defer batch.Close()
 
 	var ids []email.ID
 	var records []mboxIndexRecord
+	lastStart := int64(-1)
 	err = scanMbox(r, func(sp mboxSpan) error {
-		if !sp.preamble {
-			appendProcessedMessage(&ids, &records, batch, cacheDir, sp.content, fallbackDate, seenIDs, isAppend)
+		if sp.preamble {
+			return nil
+		}
+		before := len(ids)
+		if procErr := appendProcessedMessage(&ids, &records, batch, cacheDir, sp.content, fallbackDate, alloc, isAppend); procErr != nil {
+			return procErr
+		}
+		if len(ids) > before {
+			lastStart = sp.start
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, -1, err
 	}
 	if err := batch.Close(); err != nil {
-		return nil, nil, err
+		return nil, nil, -1, err
 	}
-	return ids, records, nil
+	return ids, records, lastStart, nil
 }
 
 // mboxSpan is one stretch of an mbox file: a message, from its From_ line up
@@ -555,7 +814,7 @@ func IngestMbox(mboxPath string, cacheDir cachedir.Account, displayName string) 
 		return nil, fmt.Errorf("seek mbox %q: %w", mboxPath, seekErr)
 	}
 	seenIDs := make(map[string]int)
-	ids, records, err := parseMboxStreamWithSeen(f, cacheDir, fi.ModTime(), seenIDs, false)
+	ids, records, lastStart, err := parseMboxStreamWithSeen(f, cacheDir, fi.ModTime(), seenIDs, false)
 	if err != nil {
 		return nil, fmt.Errorf("parse mbox %q: %w", mboxPath, err)
 	}
@@ -569,7 +828,10 @@ func IngestMbox(mboxPath string, cacheDir cachedir.Account, displayName string) 
 	if err := pruneStale(cacheDir, ids); err != nil {
 		return nil, err
 	}
-	if err := saveMboxMeta(cacheDir, mboxPath, fi, ids, displayName, tail); err != nil {
+	if lastStart < 0 {
+		lastStart = 0
+	}
+	if err := saveMboxMetaFull(cacheDir, mboxPath, fi, ids, tail, lastStart); err != nil {
 		return nil, fmt.Errorf("save mbox metadata: %w", err)
 	}
 	return ids, nil
@@ -621,7 +883,7 @@ func ingestEml(f *os.File, fi os.FileInfo, cacheDir cachedir.Account, emlPath st
 		return nil, err
 	}
 	defer batch.Close()
-	id, _, err := processMboxMessage(batch, cacheDir, raw, fi.ModTime(), make(map[string]int), false)
+	id, _, err := processMboxMessage(batch, cacheDir, raw, fi.ModTime(), newMboxIDAllocator(nil), false)
 	if err != nil {
 		return nil, fmt.Errorf("store %q: %w", emlPath, err)
 	}

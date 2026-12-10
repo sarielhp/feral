@@ -2,10 +2,13 @@ package outlook
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"maps"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/sarielhp/feral/cfg_acc"
@@ -21,73 +24,126 @@ type graphFolder struct {
 }
 
 func (c *client) fetchFoldersRecursive(parentID string, parentPath string) ([]cfg_acc.Item, map[string]string, error) {
-	var urlStr string
-	if parentID == "" {
-		urlStr = "https://graph.microsoft.com/v1.0/me/mailFolders?$top=250"
-	} else {
-		urlStr = fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/childFolders?$top=250", parentID)
-	}
+	items, nameToID, _, err := c.fetchFolderTree(parentID, parentPath)
+	return items, nameToID, err
+}
 
-	resp, err := c.client.Get(urlStr)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		b := readErrorBody(resp.Body)
-		return nil, nil, fmt.Errorf("fetching folders failed: status %d: %s", resp.StatusCode, b)
-	}
-
-	var res struct {
-		Value []graphFolder `json:"value"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return nil, nil, err
+func (c *client) fetchFolderTree(parentID string, parentPath string) ([]cfg_acc.Item, map[string]string, map[string]string, error) {
+	urlStr := "https://graph.microsoft.com/v1.0/me/mailFolders?$top=250"
+	if parentID != "" {
+		urlStr = fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/childFolders?$top=250", url.PathEscape(parentID))
 	}
 
 	items := []cfg_acc.Item{}
 	idMap := make(map[string]string)
+	idToName := make(map[string]string)
 
-	for _, f := range res.Value {
-		fullName := f.DisplayName
-		if parentPath != "" {
-			fullName = parentPath + "/" + f.DisplayName
-		}
-		items = append(items, cfg_acc.Item{
-			Name:           f.DisplayName,
-			FullName:       fullName,
-			MessagesTotal:  f.TotalItemCount,
-			MessagesUnread: f.UnreadItemCount,
-			IsLabel:        true,
-		})
-		idMap[strings.ToLower(fullName)] = f.ID
-		idMap[strings.ToLower(f.DisplayName)] = f.ID
-
-		if f.ChildFolderCount == 0 {
-			continue
-		}
-		// A subtree that cannot be listed fails the listing. It used to be
-		// skipped, and the partial tree was cached as the whole one, so a
-		// throttled request made folders vanish until the next refresh.
-		childItems, childMap, err := c.fetchFoldersRecursive(f.ID, fullName)
+	for urlStr != "" {
+		folders, nextLink, err := c.fetchFolderPage(urlStr)
 		if err != nil {
-			return nil, nil, fmt.Errorf("listing the folders in %q: %w", fullName, err)
+			return nil, nil, nil, err
 		}
-		items = append(items, childItems...)
-		maps.Copy(idMap, childMap)
+		for _, f := range folders {
+			fullName := f.DisplayName
+			if parentPath != "" {
+				fullName = parentPath + "/" + f.DisplayName
+			}
+			items = append(items, cfg_acc.Item{
+				Name:           f.DisplayName,
+				FullName:       fullName,
+				MessagesTotal:  f.TotalItemCount,
+				MessagesUnread: f.UnreadItemCount,
+				IsLabel:        true,
+			})
+			idMap[strings.ToLower(fullName)] = f.ID
+			shortKey := strings.ToLower(f.DisplayName)
+			if _, exists := idMap[shortKey]; !exists {
+				idMap[shortKey] = f.ID
+			}
+			idToName[f.ID] = fullName
+
+			if f.ChildFolderCount == 0 {
+				continue
+			}
+			childItems, childMap, childIDToName, err := c.fetchFolderTree(f.ID, fullName)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("listing the folders in %q: %w", fullName, err)
+			}
+			items = append(items, childItems...)
+			for k, v := range childMap {
+				if strings.Contains(k, "/") || idMap[k] == "" {
+					idMap[k] = v
+				}
+			}
+			for id, name := range childIDToName {
+				idToName[id] = name
+			}
+		}
+		urlStr = nextLink
+	}
+	return items, idMap, idToName, nil
+}
+
+func fetchGraphPage[T any](httpClient *http.Client, urlStr, what string) ([]T, string, error) {
+	return fetchGraphPageContext[T](context.Background(), httpClient, urlStr, what)
+}
+
+func fetchGraphPageContext[T any](ctx context.Context, httpClient *http.Client, urlStr, what string) ([]T, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if vals, ok := ctx.Value(preferImmutableKey{}).(bool); ok && vals {
+		req.Header.Set("Prefer", preferImmutableIDs)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		b := readErrorBody(resp.Body)
+		return nil, "", fmt.Errorf("fetching %s failed: status %d: %s", what, resp.StatusCode, b)
 	}
 
-	return items, idMap, nil
+	var res struct {
+		Value    []T    `json:"value"`
+		NextLink string `json:"@odata.nextLink"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return nil, "", err
+	}
+	return res.Value, res.NextLink, nil
+}
+
+func (c *client) fetchFolderPage(urlStr string) ([]graphFolder, string, error) {
+	return fetchGraphPage[graphFolder](c.client, urlStr, "folders")
 }
 
 func (c *client) getFolderID(folderName string) (string, error) {
+	key := strings.ToLower(folderName)
+	c.folderMu.Lock()
+	if c.cachedFolders != nil {
+		if id, ok := c.cachedFolders[key]; ok {
+			c.folderMu.Unlock()
+			return id, nil
+		}
+	}
+	c.folderMu.Unlock()
+
 	_, idMap, err := c.fetchFoldersRecursive("", "")
 	if err != nil {
 		return "", err
 	}
-	id, exists := idMap[strings.ToLower(folderName)]
+	c.folderMu.Lock()
+	c.cachedFolders = idMap
+	c.folderMu.Unlock()
+
+	id, exists := idMap[key]
 	if !exists {
 		return "", fmt.Errorf("folder %q not found", folderName)
 	}
@@ -168,7 +224,7 @@ func (c *client) EnsureLabelExists(folder label.Folder) error {
 		parentID = createdID
 		idMap[strings.ToLower(currentPath)] = createdID
 	}
-
+	c.invalidateFolderCache()
 	return nil
 }
 
@@ -187,7 +243,7 @@ func (c *client) createFolderLevel(parentID, part string) (string, error) {
 	if parentID == "" {
 		urlStr = "https://graph.microsoft.com/v1.0/me/mailFolders"
 	} else {
-		urlStr = fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/childFolders", parentID)
+		urlStr = fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/childFolders", url.PathEscape(parentID))
 	}
 
 	bodyBytes, _ := json.Marshal(map[string]string{
@@ -235,7 +291,7 @@ func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) err
 		"displayName": displayPart,
 	})
 
-	req, err := http.NewRequest(http.MethodPatch, fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s", id), bytes.NewBuffer(bodyBytes))
+	req, err := http.NewRequest(http.MethodPatch, fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s", url.PathEscape(id)), bytes.NewBuffer(bodyBytes))
 	if err != nil {
 		return err
 	}
@@ -245,13 +301,15 @@ func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) err
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
-	if resp.StatusCode != http.StatusOK {
-		b := readErrorBody(resp.Body)
-		return fmt.Errorf("rename failed: status %d: %s", resp.StatusCode, b)
+	if err := graphActionAnswer(resp, "rename failed"); err != nil {
+		return err
 	}
-
+	c.invalidateFolderCache()
 	return nil
 }
 
@@ -266,7 +324,7 @@ func (c *client) DeleteLabel(folder label.Folder) error {
 		return err
 	}
 
-	req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s", id), nil)
+	req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s", url.PathEscape(id)), nil)
 	if err != nil {
 		return err
 	}
@@ -275,21 +333,26 @@ func (c *client) DeleteLabel(folder label.Folder) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		b := readErrorBody(resp.Body)
-		return fmt.Errorf("delete failed: status %d: %s", resp.StatusCode, b)
+	if err := graphActionAnswer(resp, "delete failed"); err != nil {
+		return err
 	}
-
+	c.invalidateFolderCache()
 	return nil
 }
 
 func (c *client) FixLabels() error {
 	// Ensure standard folders exist
 	standardFolders := []string{"Inbox", "Archive", "Junk Email", "Sent Items", "Deleted Items"}
+	var errs []error
 	for _, folder := range standardFolders {
-		_ = c.EnsureLabelExists(label.FromServer(folder))
+		if err := c.EnsureLabelExists(label.FromServer(folder)); err != nil {
+			errs = append(errs, fmt.Errorf("ensure %s: %w", folder, err))
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

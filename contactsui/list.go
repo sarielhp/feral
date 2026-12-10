@@ -6,6 +6,7 @@ import (
 
 	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -219,14 +220,10 @@ func Line(sc contacts.ScoredContact) string {
 	if sc.Frequency > 0 {
 		extra = fmt.Sprintf("  (%d×)", sc.Frequency)
 	}
-	return fmt.Sprintf("%-28s %s%s", Truncate(name, 28), addr, extra)
+	return fmt.Sprintf("%s %s%s", terminal.Fit(name, 28), addr, extra)
 }
 
 // Truncate shortens s to width runes, ending it with an ellipsis.
 func Truncate(s string, width int) string {
-	r := []rune(s)
-	if width <= 1 || len(r) <= width {
-		return s
-	}
-	return string(r[:width-1]) + "…"
+	return terminal.Truncate(s, width)
 }

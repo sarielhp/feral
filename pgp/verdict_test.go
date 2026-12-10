@@ -152,3 +152,49 @@ func TestProcessReportsAnUncertifiedKeyAsUnverified(t *testing.T) {
 		t.Fatal("an uncertified key was shown as VERIFIED")
 	}
 }
+
+func TestKeyUIDsRejectsUnverifiedAndExpiredUIDsOnTrustedKey(t *testing.T) {
+	fakeGPG(t, `printf '%s\n' \
+'tru::1:1700000000:0:3:1:5' \
+'pub:u:255:22:0123456789ABCDEF:1700000000:::u:::scESC:' \
+'fpr:::::::::AAAA0123456789ABCDEF0123456789ABCDEF:' \
+'uid:u::::1700000000::1111::Alice <alice@example.com>:' \
+'uid:q::::1700000000::2222::Victim <victim@company.example>:' \
+'uid:e::::1700000000::3333::Old <old@example.com>:' \
+'uid:r::::1700000000::4444::Revoked <rev@example.com>:'`)
+	allUIDs, validUIDs, loaded := keyUIDs(context.Background(), "AAAA0123456789ABCDEF0123456789ABCDEF")
+	if !loaded {
+		t.Fatal("expected loaded = true")
+	}
+	if len(validUIDs) != 1 || validUIDs[0] != "Alice <alice@example.com>" {
+		t.Fatalf("validUIDs = %v, want only Alice", validUIDs)
+	}
+	if len(allUIDs) != 2 {
+		t.Fatalf("allUIDs = %v, want expired/revoked excluded", allUIDs)
+	}
+	sig := Signature{
+		Outcome:    OutcomeGood,
+		UserID:     "Alice <alice@example.com>",
+		UIDs:       allUIDs,
+		ValidUIDs:  validUIDs,
+		UIDsLoaded: true,
+	}
+	if !signedBy([]Signature{sig}, "alice@example.com", true) {
+		t.Error("expected alice@example.com to be accepted as valid UID")
+	}
+	if signedBy([]Signature{sig}, "victim@company.example", true) {
+		t.Error("unverified UID victim@company.example must not pass VerdictValid sender check")
+	}
+	if signedBy([]Signature{sig}, "old@example.com", false) {
+		t.Error("expired UID old@example.com must be rejected")
+	}
+}
+
+func TestLooksLikeMessageRequiresMIMEHeader(t *testing.T) {
+	if looksLikeMessage([]byte("Meeting: 3pm\n\nSee you there")) {
+		t.Error("plain text with colon should not be classified as MIME message")
+	}
+	if !looksLikeMessage([]byte("Content-Type: text/plain\r\n\r\nHello")) {
+		t.Error("MIME entity with Content-Type should be classified as MIME message")
+	}
+}

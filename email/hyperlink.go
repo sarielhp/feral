@@ -35,8 +35,12 @@ var (
 	// controlCharsRegex matches remaining C0 control bytes and DEL --
 	// backspace, BEL, and the like sent on their own, outside any escape
 	// sequence -- excluding tab, newline and carriage return, which are
-	// legitimate in displayed text.
-	controlCharsRegex = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]`)
+	// legitimate in displayed text -- and the C1 controls U+0080..U+009F,
+	// which xterm and others take in UTF-8 as CSI (U+009B), OSC (U+009D),
+	// DCS and ST: the 7-bit forms above were stripped while these reached
+	// the screen from any subject, name or Latin-1 body (0x9B decodes to
+	// U+009B).
+	controlCharsRegex = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x{80}-\x{9f}]`)
 )
 
 // SupportsOSC8Hyperlinks checks whether the current terminal emulator supports OSC 8 hyperlinks.
@@ -69,11 +73,36 @@ func FormatOSC8Link(targetURL, displayText string) string {
 
 // StripEscapeSequences removes OSC 8 and ANSI escape sequences from a string.
 func StripEscapeSequences(s string) string {
+	if !hasControlByte(s) {
+		return s
+	}
+	// Invalid UTF-8 first becomes U+FFFD: removing a control between two
+	// stray bytes would otherwise join them -- "\xc2\x03\x8d" became the
+	// C1 control U+008D once the \x03 was gone (found by fuzzing).
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	s = oscAnyRegex.ReplaceAllString(s, "")
 	s = cscRegex.ReplaceAllString(s, "")
 	s = otherEscRegex.ReplaceAllString(s, "")
 	s = controlCharsRegex.ReplaceAllString(s, "")
 	return s
+}
+
+// hasControlByte reports whether s holds a byte StripEscapeSequences would
+// act on: every escape sequence starts with ESC, itself a C0 control, so a
+// string with no C0 control other than tab, newline and carriage return, no
+// DEL and no C1 control (UTF-8 0xC2 0x80..0x9F) has nothing to strip. It keeps the common case free of regexes for
+// callers that format a sender per row or per sort comparison.
+func hasControlByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 0x7f || (c < 0x20 && c != '\t' && c != '\n' && c != '\r') {
+			return true
+		}
+		if c == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
+			return true
+		}
+	}
+	return false
 }
 
 // VisibleStringWidth calculates visual display width ignoring OSC 8 and ANSI escape sequences.

@@ -19,22 +19,16 @@ import (
 )
 
 type graphAccountMessage struct {
-	ID               string    `json:"id"`
-	ParentFolderID   string    `json:"parentFolderId"`
-	IsRead           bool      `json:"isRead"`
-	ReceivedDateTime time.Time `json:"receivedDateTime"`
+	ID               string     `json:"id"`
+	ParentFolderID   string     `json:"parentFolderId"`
+	IsRead           bool       `json:"isRead"`
+	ReceivedDateTime time.Time  `json:"receivedDateTime"`
+	Flag             *graphFlag `json:"flag"`
 }
 
 func (c *client) buildOutlookFolderMap() (map[string]string, error) {
-	items, _, err := c.fetchFoldersRecursive("", "")
-	if err != nil {
-		return nil, err
-	}
-	folderMap := make(map[string]string, len(items))
-	for _, it := range items {
-		folderMap[it.Name] = it.FullName
-	}
-	return folderMap, nil
+	_, _, idToName, err := c.fetchFolderTree("", "")
+	return idToName, err
 }
 
 // LatestInboxIDs is one Graph request: the inbox, newest first, IDs only.
@@ -102,6 +96,12 @@ func (c *client) graphGetJSON(ctx context.Context, urlStr, what string, out any)
 	if err != nil {
 		return err
 	}
+	// The oauth transport sets this for an immutable cache; setting it
+	// here too keeps the preference on requests a hand-built client (no
+	// transport) sends, and is a no-op duplicate in production.
+	if c.immutableIDs {
+		req.Header.Set("Prefer", preferImmutableIDs)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return err
@@ -121,7 +121,7 @@ func (c *client) fetchAccountMessages(limit int) ([]graphAccountMessage, error) 
 	// `last` and the account-wide query fail on every Outlook account.
 	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages"+
 		"?$top=%d&$orderby=receivedDateTime%%20desc"+
-		"&$select=id,parentFolderId,isRead,receivedDateTime", limit)
+		"&$select=id,parentFolderId,isRead,receivedDateTime,flag", limit)
 	resp, err := c.client.Get(urlStr)
 	if err != nil {
 		return nil, err
@@ -184,6 +184,11 @@ func (c *client) FetchLatestAccountEmails(limit int) ([]cfg_acc.MessageFolderRef
 	if err := c.newMessageStore().Prefetch(ids); err != nil {
 		slog.Warn("some recent messages could not be downloaded", slog.Any("error", err))
 	}
+	flagged := make(map[email.ID]bool, len(messages))
+	for _, m := range messages {
+		flagged[email.ID(m.ID)] = m.Flag != nil && m.Flag.FlagStatus == "flagged"
+	}
+	syncOutlookFlaggedState(cacheDir, flagged)
 
 	refs := make([]cfg_acc.MessageFolderRef, len(messages))
 	for i, m := range messages {

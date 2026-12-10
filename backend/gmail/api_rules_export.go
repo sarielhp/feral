@@ -3,6 +3,7 @@ package gmail
 import (
 	"fmt"
 	"github.com/sarielhp/feral/app"
+	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/report"
 	"strings"
 
@@ -40,7 +41,13 @@ func syncRuleLabelCasing(rep report.Reporter, config *Config, gmailLabels map[st
 		}
 		newLabel := strings.Join(newParts, "/")
 		if newLabel != rule.Label {
-			rep.Infof("Casing mismatch detected for rule '%s': Rewriting local config label %q to %q to match existing Gmail folders.\n", rule.Sender, rule.Label, newLabel)
+			desc := rule.Sender
+			if rule.Subject != "" {
+				desc = "subject " + rule.Subject
+			} else if rule.List != "" {
+				desc = "list " + rule.List
+			}
+			rep.Infof("Casing mismatch detected for rule '%s': Rewriting local config label %q to %q to match existing Gmail folders.\n", desc, rule.Label, newLabel)
 			config.Rules[i].Label = newLabel
 			configRulesUpdated = true
 		}
@@ -57,6 +64,9 @@ func syncRuleLabelCasing(rep report.Reporter, config *Config, gmailLabels map[st
 }
 
 func findExistingRuleFilter(filters []*gmailapi.Filter, r rule) *gmailapi.Filter {
+	if strings.TrimSpace(r.List) != "" {
+		return nil // a list rule is feral's to apply, never a server filter
+	}
 	cleanSubject := strings.ToLower(strings.TrimSpace(r.Subject))
 	cleanSender := strings.ToLower(strings.TrimSpace(r.Sender))
 	if cleanSubject == "" && cleanSender == "" {
@@ -128,6 +138,10 @@ func forceOverwriteRemoteFilter(rep report.Reporter, srv *gmailapi.Service, conf
 }
 
 func exportSingleRule(rep report.Reporter, srv *gmailapi.Service, config *Config, rule *rule, labelNameToID, labelIDToName map[string]string, filters []*gmailapi.Filter) (bool, bool, error) {
+	if strings.TrimSpace(rule.List) != "" {
+		rule.Exported = false
+		return false, true, nil
+	}
 	ruleDesc := rule.Sender
 	if rule.Subject != "" {
 		ruleDesc = fmt.Sprintf("subject:%s", rule.Subject)
@@ -233,9 +247,14 @@ func exportRulesToGmailREST(rep report.Reporter, config *Config) error {
 	createdCount := 0
 	skippedCount := 0
 	configRulesStatusChanged := false
+	reportedListRule := false
 
 	for i := range config.Rules {
 		rule := &config.Rules[i]
+		if strings.TrimSpace(rule.List) != "" {
+			reportedListRule = skipListRule(rep, rule, reportedListRule, &configRulesStatusChanged)
+			continue
+		}
 		if rule.Internal || (rule.Sender == "" && rule.Subject == "") || rule.Label == "" {
 			continue
 		}
@@ -266,6 +285,20 @@ func exportRulesToGmailREST(rep report.Reporter, config *Config) error {
 
 	rep.Printf("\n%s Export finished. Created %d new filters, skipped %d rules.\n", app.PrefixSuccess, createdCount, skippedCount)
 	return nil
+}
+
+// skipListRule leaves a list rule out of the export: Gmail is not told
+// about it, its Exported mark is cleared, and the note that list rules
+// stay local is given once per run. It returns whether the note was given.
+func skipListRule(rep report.Reporter, rule *cfg_acc.Rule, reported bool, changed *bool) bool {
+	if !reported {
+		rep.Warnf("Note: list rules are applied by feral, not exported to the server\n")
+	}
+	if rule.Exported {
+		rule.Exported = false
+		*changed = true
+	}
+	return true
 }
 
 func describeFilterAction(action *gmailapi.FilterAction, labelIDToName map[string]string) string {

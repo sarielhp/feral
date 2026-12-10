@@ -102,6 +102,10 @@ func savePending(downloadDir string, pending map[email.ID]PendingRead) error {
 // under the account's lock, dropping expired ledger entries first, and saves
 // both.
 func updateReadAndPending(account cachedir.Account, apply func(state map[email.ID]bool, pending map[email.ID]PendingRead)) error {
+	return updateReadAndPendingMode(account, apply, true)
+}
+
+func updateReadAndPendingMode(account cachedir.Account, apply func(state map[email.ID]bool, pending map[email.ID]PendingRead), writeState bool) error {
 	downloadDir := account.Path()
 	if downloadDir == "" {
 		return nil
@@ -109,9 +113,13 @@ func updateReadAndPending(account cachedir.Account, apply func(state map[email.I
 	release := guard(downloadDir)
 	defer release()
 
-	state, err := loadStateStrict(downloadDir, readStateFile)
-	if err != nil {
-		return fmt.Errorf("preserve unreadable %s: %w", readStateFile.preserve, err)
+	var state map[email.ID]bool
+	if writeState {
+		var err error
+		state, err = loadStateStrict(downloadDir, readStateFile)
+		if err != nil {
+			return fmt.Errorf("preserve unreadable %s: %w", readStateFile.preserve, err)
+		}
 	}
 	pending, err := loadPending(downloadDir)
 	if err != nil {
@@ -124,8 +132,10 @@ func updateReadAndPending(account cachedir.Account, apply func(state map[email.I
 		}
 	}
 	apply(state, pending)
-	if err := saveState(downloadDir, readStateFile, state); err != nil {
-		return err
+	if writeState {
+		if err := saveState(downloadDir, readStateFile, state); err != nil {
+			return err
+		}
 	}
 	return savePending(downloadDir, pending)
 }
@@ -197,7 +207,7 @@ func NoteReadRetryFailed(account cachedir.Account, ids []email.ID) error {
 }
 
 func updatePending(account cachedir.Account, ids []email.ID, change func(PendingRead) (PendingRead, bool)) error {
-	return updateReadAndPending(account, func(_ map[email.ID]bool, pending map[email.ID]PendingRead) {
+	return updateReadAndPendingMode(account, func(_ map[email.ID]bool, pending map[email.ID]PendingRead) {
 		for _, id := range ids {
 			p, ok := pending[id]
 			if !ok {
@@ -209,5 +219,5 @@ func updatePending(account cachedir.Account, ids []email.ID, change func(Pending
 			}
 			delete(pending, id)
 		}
-	})
+	}, false)
 }

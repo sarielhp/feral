@@ -125,6 +125,21 @@ func NewMover(src, dst mailclient.MailClient, source label.Folder, opts Options)
 	return m, nil
 }
 
+// RefuseReadOnlySource refuses a move (not a copy) whose source refuses
+// server changes: uploading to the destination and then only simulating
+// the removal from the source would leave a duplicate behind and report a
+// move that never completed. Callers check it before uploading anything.
+func RefuseReadOnlySource(src mailclient.MailClient) error {
+	if src == nil || !mailclient.Refuses(src) {
+		return nil
+	}
+	account := ""
+	if cfg := src.Config(); cfg != nil {
+		account = string(cfg.SelectedAccount)
+	}
+	return fmt.Errorf("the source account %s is read-only; nothing was moved", account)
+}
+
 // recordable reports whether the source account may have its journal written.
 func recordable(src mailclient.MailClient) bool {
 	cfg := src.Config()
@@ -139,10 +154,20 @@ func (m *Mover) Close() error {
 	return m.journal.Close()
 }
 
+// sourceMatchID returns itID only when source and destination are the same
+// account, so IDs from another account's namespace never match destination IDs.
+func (m *Mover) sourceMatchID(itID email.ID) email.ID {
+	if SameAccount(m.src, m.dst) {
+		return itID
+	}
+	return ""
+}
+
 // Copy puts it in its destination folder, unless a message the same as it is
 // already there, and leaves the source alone.
 func (m *Mover) Copy(it Item) Result {
-	if InDest(m.dst, it.Dest, it.ID, it.Parsed, m.dests) {
+	srcID := m.sourceMatchID(it.ID)
+	if InDest(m.dst, it.Dest, srcID, it.Parsed, m.dests) {
 		return Result{Existed: true}
 	}
 	if err := m.ensureDest(it.Dest); err != nil {
@@ -152,7 +177,7 @@ func (m *Mover) Copy(it Item) Result {
 	if err != nil {
 		return failed(StageUpload, err)
 	}
-	m.dests.For(it.Dest).Add(it.ID, destID, it.Parsed)
+	m.dests.For(it.Dest).Add(srcID, destID, it.Parsed)
 	return Result{DestID: destID}
 }
 
@@ -165,20 +190,20 @@ func (m *Mover) Move(it Item) Result {
 	if err := m.ensureDest(it.Dest); err != nil {
 		return failed(StageEnsure, err)
 	}
-	exists := InDest(m.dst, it.Dest, it.ID, it.Parsed, m.dests)
+	srcID := m.sourceMatchID(it.ID)
+	exists := InDest(m.dst, it.Dest, srcID, it.Parsed, m.dests)
 	var destID email.ID
 	if !exists {
 		var err error
 		if destID, err = m.copyOrUpload(it); err != nil {
 			return failed(StageUpload, err)
 		}
-	}
-	m.dests.For(it.Dest).Add(it.ID, destID, it.Parsed)
-
-	if destID == "" && !exists {
-		if confirmed, err := Confirm(m.dst, it.Dest, it.ID, it.Parsed); !confirmed || err != nil {
-			return failed(StageConfirm, err)
+		if destID == "" {
+			if confirmed, err := Confirm(m.dst, it.Dest, srcID, it.Parsed); !confirmed || err != nil {
+				return failed(StageConfirm, err)
+			}
 		}
+		m.dests.For(it.Dest).Add(srcID, destID, it.Parsed)
 	}
 
 	removal := Removal{ID: it.ID, Hash: ContentHash(it.Raw)}
@@ -188,11 +213,15 @@ func (m *Mover) Move(it Item) Result {
 		return Result{Existed: exists, DestID: destID}
 	}
 	kept, err := m.opts.Remove(m.source, []Removal{removal})
-	if err != nil {
+	// A source message the server no longer has is removed already, as
+	// Recover treats it: the goal of the removal is met, and keeping the
+	// journal entry would retry a gone message on every run.
+	gone := errors.Is(err, mailclient.ErrMessageGone)
+	if err != nil && !gone {
 		return Result{Existed: exists, DestID: destID, Failed: StageRemove, Err: err}
 	}
 	m.forget(m.source.String(), string(it.ID))
-	if len(kept) > 0 {
+	if len(kept) > 0 && !gone {
 		return Result{Existed: exists, DestID: destID, Failed: StageRemove, Err: ErrLeftInPlace}
 	}
 	return Result{Existed: exists, DestID: destID}
@@ -216,12 +245,14 @@ func (m *Mover) Flush() (removed, kept []email.ID, err error) {
 	for _, id := range kept {
 		left[id] = true
 	}
-	for _, r := range pending {
-		m.forget(m.source.String(), string(r.ID))
+	pendingIDs := make([]string, len(pending))
+	for i, r := range pending {
+		pendingIDs[i] = string(r.ID)
 		if !left[r.ID] {
 			removed = append(removed, r.ID)
 		}
 	}
+	m.forgetBatch(m.source.String(), pendingIDs)
 	return removed, kept, nil
 }
 
@@ -249,6 +280,12 @@ func (m *Mover) forget(folder, id string) {
 	}
 }
 
+func (m *Mover) forgetBatch(folder string, ids []string) {
+	if m.journal != nil {
+		_ = m.journal.RecordDeletedBatch(folder, ids)
+	}
+}
+
 // ensureDest creates dest on the destination side once per Mover.
 func (m *Mover) ensureDest(dest label.Folder) error {
 	if m.ensured[dest] {
@@ -265,7 +302,15 @@ func (m *Mover) ensureDest(dest label.Folder) error {
 // message's ID on the destination side.
 func (m *Mover) copyOrUpload(it Item) (email.ID, error) {
 	if SameAccount(m.src, m.dst) {
-		return it.ID, m.src.CopyEmail([]email.ID{it.ID}, m.source, it.Dest)
+		err := m.src.CopyEmail([]email.ID{it.ID}, m.source, it.Dest)
+		if mailclient.IndexesCopies(m.src) {
+			// The copy is a new message with an ID of its own, which this
+			// client does not report: returning the source ID would record
+			// an ID the destination folder does not hold. Return "" so Move
+			// confirms by listing the destination instead.
+			return "", err
+		}
+		return it.ID, err
 	}
 	return m.dst.UploadRawEmail(it.Raw, it.Dest)
 }
@@ -294,12 +339,17 @@ func Recover(j *Journal, remove Remover, rep report.Reporter) {
 			rep.Infof("Recovering: source %s was confirmed at dest %s in %s; deleting from %s...", e.SourceID, e.DestID, e.DestFolder, folder)
 			msgs[i] = Removal{ID: email.ID(e.SourceID), Hash: e.Hash}
 		}
-		if _, err := remove(label.FromServer(folder), msgs); err != nil {
+		// A source the server no longer has is removed already: the run
+		// that recorded it may have got as far as that, and the trash
+		// been emptied since. Kept, it would fail every run from now on.
+		if _, err := remove(label.FromServer(folder), msgs); err != nil && !errors.Is(err, mailclient.ErrMessageGone) {
 			rep.Warnf("Failed to delete %d message(s) from %s during journal recovery: %v", len(msgs), folder, err)
 			continue
 		}
-		for _, e := range entries {
-			_ = j.RecordDeleted(e.SourceFolder, e.SourceID)
+		ids := make([]string, len(entries))
+		for i, e := range entries {
+			ids[i] = e.SourceID
 		}
+		_ = j.RecordDeletedBatch(folder, ids)
 	}
 }

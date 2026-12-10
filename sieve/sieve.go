@@ -23,6 +23,12 @@ func ExportScript(rep report.Reporter, config *cfg_g.Config, outputPath string) 
 	if len(rules) == 0 {
 		return fmt.Errorf("no rules defined for account %s", resolved.Account.Name)
 	}
+	for _, rule := range rules {
+		if strings.TrimSpace(rule.List) != "" {
+			rep.Warnf("Note: list rules are applied by feral, not exported to the server\n")
+			break
+		}
+	}
 
 	sieveScript := generateSieveScript(rules)
 
@@ -55,6 +61,9 @@ func generateSieveScript(rules []cfg_acc.Rule) string {
 	sb.WriteString("require [\"fileinto\"];\n\n")
 
 	for i, rule := range rules {
+		if strings.TrimSpace(rule.List) != "" {
+			continue // applied by feral; a list rule makes no Sieve script entry
+		}
 		if rule.Sender == "" && rule.Subject == "" {
 			continue
 		}
@@ -62,7 +71,7 @@ func generateSieveScript(rules []cfg_acc.Rule) string {
 		label := sanitizeForSieve(rule.Label)
 
 		if rule.Subject != "" {
-			subjPattern := sanitizeForSieve(rule.Subject) + "*"
+			subjPattern := escapeSieveGlob(rule.Subject) + "*"
 			sb.WriteString(fmt.Sprintf("# Rule %d: subject:%s -> %s\n", i+1, sanitizeForSieveComment(rule.Subject), sanitizeForSieveComment(rule.Label)))
 			sb.WriteString(fmt.Sprintf("if header :matches \"Subject\" \"%s\"\n", subjPattern))
 		} else {
@@ -97,6 +106,17 @@ func sanitizeForSieve(s string) string {
 	s = stripControl(s)
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
+// escapeSieveGlob makes s a literal :matches pattern: sanitizeForSieve
+// first (backslash and quote, in that order), then the glob wildcards
+// themselves, so a subject carrying * or ? matches only itself plus
+// the one trailing wildcard the prefix rule adds -- not any mail.
+func escapeSieveGlob(s string) string {
+	s = sanitizeForSieve(s)
+	s = strings.ReplaceAll(s, "*", `\*`)
+	s = strings.ReplaceAll(s, "?", `\?`)
 	return s
 }
 

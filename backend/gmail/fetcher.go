@@ -14,11 +14,20 @@ import (
 // what this backend has to provide for msgstore to handle cache lookups,
 // deduplication, bounded concurrency and storage.
 type rawFetcher struct {
-	srv *gmailapi.Service
+	client *client
+	srv    *gmailapi.Service
 }
 
 func (f rawFetcher) FetchRaw(ctx context.Context, msgID email.ID) ([]byte, error) {
-	res, err := f.srv.Users.Messages.Get("me", string(msgID)).Format("raw").Context(ctx).Do()
+	srv := f.srv
+	if srv == nil && f.client != nil {
+		var err error
+		srv, err = f.client.service(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	res, err := srv.Users.Messages.Get("me", string(msgID)).Format("raw").Context(ctx).Do()
 	if err != nil {
 		return nil, fmt.Errorf("download message %s: %w", msgID, err)
 	}
@@ -35,26 +44,12 @@ func newMessageStore(config *Config, srv *gmailapi.Service) *msgstore.Store {
 	return msgstore.New(config.AccountCache, rawFetcher{srv: srv})
 }
 
-func (c *client) messageStoreContext(ctx context.Context) (*msgstore.Store, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	srv, err := GetGmailServiceContext(ctx, c.rep, c.config)
-	if err != nil {
-		return nil, err
-	}
-	return newMessageStore(c.config, srv), nil
+func (c *client) messageStore() *msgstore.Store {
+	return msgstore.New(c.config.CacheDir(), rawFetcher{client: c})
 }
 
 func (c *client) GetRawMessageContext(ctx context.Context, msgID email.ID) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	store, err := c.messageStoreContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return store.RawContext(ctx, msgID)
+	return c.messageStore().RawContext(ctx, msgID)
 }
 
 func (c *client) GetRawMessage(msgID email.ID) ([]byte, error) {
@@ -64,14 +59,7 @@ func (c *client) GetRawMessage(msgID email.ID) ([]byte, error) {
 }
 
 func (c *client) GetRawMessagesBatchContext(ctx context.Context, msgIDs []email.ID) ([][]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	store, err := c.messageStoreContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return store.RawBatchContext(ctx, msgIDs)
+	return c.messageStore().RawBatchContext(ctx, msgIDs)
 }
 
 func (c *client) GetRawMessagesBatch(msgIDs []email.ID) ([][]byte, error) {
@@ -81,14 +69,7 @@ func (c *client) GetRawMessagesBatch(msgIDs []email.ID) ([][]byte, error) {
 }
 
 func (c *client) GetMessageSummaryContext(ctx context.Context, msgID email.ID) (*email.Email, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	store, err := c.messageStoreContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return store.SummaryContext(ctx, msgID)
+	return c.messageStore().SummaryContext(ctx, msgID)
 }
 
 func (c *client) GetMessageSummary(msgID email.ID) (*email.Email, error) {
@@ -98,14 +79,7 @@ func (c *client) GetMessageSummary(msgID email.ID) (*email.Email, error) {
 }
 
 func (c *client) GetMessageSummariesBatchContext(ctx context.Context, msgIDs []email.ID) ([]*email.Email, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	store, err := c.messageStoreContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return store.SummariesContext(ctx, msgIDs)
+	return c.messageStore().SummariesContext(ctx, msgIDs)
 }
 
 func (c *client) GetMessageSummariesBatch(msgIDs []email.ID) ([]*email.Email, error) {
@@ -118,11 +92,7 @@ func (c *client) PrefetchMessagesContext(ctx context.Context, msgIDs []email.ID)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	store, err := c.messageStoreContext(ctx)
-	if err != nil {
-		return err
-	}
-	return store.PrefetchContext(ctx, msgIDs)
+	return c.messageStore().PrefetchContext(ctx, msgIDs)
 }
 
 func (c *client) PrefetchMessages(msgIDs []email.ID) error {

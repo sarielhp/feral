@@ -2,11 +2,12 @@ package gmail
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"github.com/sarielhp/feral/app"
+	"github.com/sarielhp/feral/backend/paging"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/report"
-	"net/url"
 	"strings"
 
 	gmailapi "google.golang.org/api/gmail/v1"
@@ -33,12 +34,7 @@ func reportSpamToGmailREST(rep report.Reporter, messageIDs []email.ID, config *C
 		removeLabels = append(removeLabels, sourceLabelID)
 	}
 
-	err = srv.Users.Messages.BatchModify("me", &gmailapi.BatchModifyMessagesRequest{
-		Ids:            email.IDStrings(messageIDs),
-		AddLabelIds:    []string{"SPAM"},
-		RemoveLabelIds: removeLabels,
-	}).Do()
-	if err != nil {
+	if err := batchModifyChunked(srv, email.IDStrings(messageIDs), []string{"SPAM"}, removeLabels); err != nil {
 		return fmt.Errorf("failed to batch report spam: %w", err)
 	}
 
@@ -92,12 +88,7 @@ func moveToInboxGmailREST(rep report.Reporter, messageIDs []email.ID, config *Co
 		}
 	}
 
-	err = srv.Users.Messages.BatchModify("me", &gmailapi.BatchModifyMessagesRequest{
-		Ids:            email.IDStrings(messageIDs),
-		AddLabelIds:    addLabels,
-		RemoveLabelIds: removeLabels,
-	}).Do()
-	if err != nil {
+	if err := batchModifyChunked(srv, email.IDStrings(messageIDs), addLabels, removeLabels); err != nil {
 		return fmt.Errorf("failed to batch move to inbox: %w", err)
 	}
 
@@ -113,35 +104,27 @@ func deleteAllSpamInGmailREST(rep report.Reporter, config *Config) error {
 
 	rep.Infof("Fetching all spam email IDs to delete permanently...\n")
 
-	totalDeleted := 0
-	batchSize := 1000
-	for {
-		call := srv.Users.Messages.List("me").Q("label:SPAM").IncludeSpamTrash(true).MaxResults(int64(batchSize))
-		res, err := call.Do()
-		if err != nil {
-			return fmt.Errorf("failed to list spam for deletion: %w", err)
-		}
-		if len(res.Messages) == 0 {
-			break
-		}
-
-		var ids []email.ID
-		for _, m := range res.Messages {
-			ids = append(ids, email.ID(m.Id))
-		}
-		for i := 0; i < len(ids); i += batchSize {
-			end := i + batchSize
-			if end > len(ids) {
-				end = len(ids)
+	totalDeleted, err := paging.Converge(
+		func() ([]string, error) {
+			res, listErr := srv.Users.Messages.List("me").Q("label:SPAM").IncludeSpamTrash(true).MaxResults(500).Do()
+			if listErr != nil {
+				return nil, fmt.Errorf("failed to list spam for deletion: %w", listErr)
 			}
-			err = srv.Users.Messages.BatchDelete("me", &gmailapi.BatchDeleteMessagesRequest{
-				Ids: email.IDStrings(ids[i:end]),
-			}).Do()
-			if err != nil {
-				return fmt.Errorf("failed to batch delete spam: %w", err)
+			ids := make([]string, 0, len(res.Messages))
+			for _, m := range res.Messages {
+				ids = append(ids, m.Id)
 			}
-		}
-		totalDeleted += len(ids)
+			return ids, nil
+		},
+		func(ids []string) (int, error) {
+			if delErr := batchDeleteChunked(srv, ids); delErr != nil {
+				return 0, fmt.Errorf("failed to batch delete spam: %w", delErr)
+			}
+			return len(ids), nil
+		},
+	)
+	if err != nil {
+		return err
 	}
 
 	if totalDeleted == 0 {
@@ -157,22 +140,16 @@ func deleteAllSpamInGmailREST(rep report.Reporter, config *Config) error {
 
 // executeMailtoUnsubscribeREST sends the mailto unsubscribe email using the Gmail REST API (Send).
 func executeMailtoUnsubscribeREST(srv *gmailapi.Service, _ *Config, mailtoLink string) error {
-	u, err := url.Parse(mailtoLink)
+	draft, err := email.ParseMailto(mailtoLink)
 	if err != nil {
 		return err
 	}
-
-	toEmail := u.Path
-	if toEmail == "" {
-		toEmail = u.Opaque
-	}
-
-	queryParams := u.Query()
-	subject := queryParams.Get("subject")
+	toEmail := email.SanitizeHeaderValue(draft.To)
+	subject := email.SanitizeHeaderValue(draft.Subject)
 	if subject == "" {
 		subject = "Unsubscribe"
 	}
-	body := queryParams.Get("body")
+	body := draft.Body
 	if body == "" {
 		body = "Unsubscribe me from this mailing list."
 	}
@@ -214,10 +191,12 @@ func moveLabelChange(resolve func(string) (string, error), source, dest string) 
 }
 
 // resolveMoveSide resolves one side of a move, taking a missing "Archive"
-// label as no label at all.
+// label as no label at all. Only a label the list did not name is missing:
+// a failed list used to count too, so a network fault turned an archive into
+// "remove INBOX" and a move back into "add INBOX", each reported done.
 func resolveMoveSide(resolve func(string) (string, error), name string) (string, error) {
 	id, err := resolve(name)
-	if err != nil && strings.EqualFold(name, "archive") {
+	if errors.Is(err, errLabelNotFound) && strings.EqualFold(name, "archive") {
 		return "", nil
 	}
 	return id, err
@@ -249,14 +228,8 @@ func moveEmailGmailREST(rep report.Reporter, messageIDs []email.ID, config *Conf
 	if len(add) == 0 && len(remove) == 0 {
 		return nil
 	}
-	req := &gmailapi.BatchModifyMessagesRequest{
-		Ids:            email.IDStrings(messageIDs),
-		AddLabelIds:    add,
-		RemoveLabelIds: remove,
-	}
 
-	err = srv.Users.Messages.BatchModify("me", req).Do()
-	if err != nil {
+	if err := modifyMessages(srv, email.IDStrings(messageIDs), add, remove); err != nil {
 		return fmt.Errorf("failed to batch move emails: %w", err)
 	}
 
@@ -278,12 +251,7 @@ func copyEmailGmailREST(rep report.Reporter, config *Config, messageIDs []email.
 	if destLabelID == "" {
 		return nil
 	}
-	req := &gmailapi.BatchModifyMessagesRequest{
-		Ids:         email.IDStrings(messageIDs),
-		AddLabelIds: []string{destLabelID},
-	}
-	err = srv.Users.Messages.BatchModify("me", req).Do()
-	if err != nil {
+	if err := batchModifyChunked(srv, email.IDStrings(messageIDs), []string{destLabelID}, nil); err != nil {
 		return fmt.Errorf("failed to copy messages from %s to %s: %w", sourceLabelName, destLabelName, err)
 	}
 	return nil
@@ -359,25 +327,27 @@ func moveAllSpamInGmailREST(rep report.Reporter, config *Config, destLabel strin
 
 	rep.Infof("Fetching and moving spam emails to %q...\n", destLabel)
 
-	totalMoved := 0
-	for {
-		call := srv.Users.Messages.List("me").Q("label:SPAM").IncludeSpamTrash(true).MaxResults(500)
-		res, err := call.Do()
-		if err != nil {
-			return fmt.Errorf("failed to list spam for moving: %w", err)
-		}
-		if len(res.Messages) == 0 {
-			break
-		}
-
-		var ids []email.ID
-		for _, m := range res.Messages {
-			ids = append(ids, email.ID(m.Id))
-		}
-		if err := batchMoveSpamMessages(srv, ids, destLabelID, destLabel); err != nil {
-			return err
-		}
-		totalMoved += len(ids)
+	totalMoved, err := paging.Converge(
+		func() ([]email.ID, error) {
+			res, listErr := srv.Users.Messages.List("me").Q("label:SPAM").IncludeSpamTrash(true).MaxResults(500).Do()
+			if listErr != nil {
+				return nil, fmt.Errorf("failed to list spam for moving: %w", listErr)
+			}
+			ids := make([]email.ID, 0, len(res.Messages))
+			for _, m := range res.Messages {
+				ids = append(ids, email.ID(m.Id))
+			}
+			return ids, nil
+		},
+		func(ids []email.ID) (int, error) {
+			if moveErr := batchMoveSpamMessages(srv, ids, destLabelID, destLabel); moveErr != nil {
+				return 0, moveErr
+			}
+			return len(ids), nil
+		},
+	)
+	if err != nil {
+		return err
 	}
 
 	if totalMoved == 0 {

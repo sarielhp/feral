@@ -111,8 +111,10 @@ func (m *tuiModel) selectFolderEntry() (tea.Model, tea.Cmd) {
 	if n.Node == nil {
 		return m, nil
 	}
-	// The unified inbox is a view, not a folder: nothing can be filed into it.
-	if (m.bulkMovingToFolder || m.savingMessageToFolder) && isUnifiedInbox(n.Node.FullName) {
+	// The unified inbox and the Flagged view are views, not folders:
+	// nothing can be filed into either.
+	if (m.bulkMovingToFolder || m.savingMessageToFolder) &&
+		(isUnifiedInbox(n.Node.FullName) || isFlaggedTreeFolder(n.Node.FullName)) {
 		return m, nil
 	}
 	if m.bulkMovingToFolder {

@@ -136,13 +136,15 @@ func (m *tuiModel) handleRemoteSearchDone(msg remoteSearchDoneMsg) (tea.Model, t
 
 	// The result set belongs to the account searched, which is not the
 	// active one if the user switched while the search ran.
-	if cfg := searched.Config(); cfg != nil && !cfg.AccountCache.IsZero() {
-		vm := &virtual.Mailbox{
-			Name:        virtual.NameForQuery(msg.query),
-			Description: fmt.Sprintf("Results for %q", msg.query),
-			MessageIDs:  ids,
+	if !m.isDryRun() {
+		if cfg := searched.Config(); cfg != nil && !cfg.AccountCache.IsZero() {
+			vm := &virtual.Mailbox{
+				Name:        virtual.NameForQuery(msg.query),
+				Description: fmt.Sprintf("Results for %q", msg.query),
+				MessageIDs:  ids,
+			}
+			_ = virtual.Save(cfg.AccountCache, vm)
 		}
-		_ = virtual.Save(cfg.AccountCache, vm)
 	}
 	if msg.client != nil && !sameAccount(msg.client, m.client) {
 		m.saveStatus = fmt.Sprintf("Search %q finished on %s (%d result(s)); switch back to view it", msg.query, accountLabel(searched), len(rawList))

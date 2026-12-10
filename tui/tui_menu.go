@@ -160,10 +160,12 @@ func (m *tuiModel) kAttachmentDrawer(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		tmpFile, err := writeTempAttachment(att)
 		if err == nil {
-			m.openAttachmentFile(att, tmpFile)
-			m.saveStatus = "Opened: " + att.Filename
-		} else {
+			err = m.openAttachmentFile(att, tmpFile)
+		}
+		if err != nil {
 			m.saveStatus = "Error: " + err.Error()
+		} else {
+			m.saveStatus = "Opened: " + att.Filename
 		}
 		m.saveStatusTime = time.Now()
 		return m, nil
@@ -195,7 +197,6 @@ func (m *tuiModel) afterFileBrowser(newFb filebrowser.Model, cmd tea.Cmd) (tea.M
 
 	if m.fileBrowser.Canceled {
 		m.fileBrowserOpen = false
-		m.pendingSaveStem = ""
 		m.pendingMbox = nil
 		m.savingMessageToDisk = false
 		m.savingMessageID = ""
@@ -254,12 +255,7 @@ func (m *tuiModel) attachBrowserFile(cmd tea.Cmd) tea.Cmd {
 // never overwrites: an existing name gets a -2, -3 suffix. The result shows
 // in the attachment drawer when that is open, and as a notice otherwise.
 func (m *tuiModel) savePendingAttachment() tea.Cmd {
-	name := m.pendingSaveAtt.Filename
-	if m.pendingSaveStem != "" {
-		name = messageFileName(m.fileBrowser.SelectedDir, m.pendingSaveStem)
-	}
-	m.pendingSaveStem = ""
-	destPath, err := writeNewFile(m.fileBrowser.SelectedDir, name, m.pendingSaveAtt.Data)
+	destPath, err := writeNewFile(m.fileBrowser.SelectedDir, m.pendingSaveAtt.Filename, m.pendingSaveAtt.Data)
 	m.saveStatusTime = time.Now()
 	if err != nil {
 		m.saveStatus = "Error saving: " + err.Error()
@@ -372,71 +368,4 @@ func launchSystemOpener(path string) {
 
 func buildWindowsOpenFileCmd(path string) *exec.Cmd {
 	return exec.Command("rundll32", "url.dll,FileProtocolHandler", path)
-}
-
-func (m *tuiModel) kMenu(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	s := k.String()
-	switch s {
-	case "up", "k":
-		m.menuCursor--
-		if m.menuCursor < 0 {
-			m.menuCursor = len(m.menuItems) - 1
-		}
-	case "down", "j":
-		m.menuCursor++
-		if m.menuCursor >= len(m.menuItems) {
-			m.menuCursor = 0
-		}
-	case "enter":
-		m.menuOpen = false
-		return m.handleMenuSelection()
-	case "esc", "q", "m", "alt", "alt+m":
-		m.menuOpen = false
-	default:
-		if k.Alt {
-			m.menuOpen = false
-		}
-	}
-	return m, nil
-}
-
-func (m *tuiModel) handleMenuSelection() (tea.Model, tea.Cmd) {
-	if m.menuCursor >= len(m.menuItems) {
-		return m, nil
-	}
-	switch m.menuItems[m.menuCursor] {
-	case "Move to Spam":
-		// As the S key does: under --read-only the move is refused here, not
-		// left to the server layer, because marking also trains the filter
-		// and records an override -- local records of a move that never was.
-		if m.refuseReadOnly() {
-			m.menuOpen = false
-			return m, nil
-		}
-		targetID := m.resolveMenuTargetID()
-		if targetID != "" {
-			plan := m.planAction([]email.ID{targetID}, m.currentF)
-			m.removeEmailByID(targetID)
-			m.addPending(targetID, pendingSpam)
-			m.showList()
-			return m, m.cmdSpam(targetID, plan)
-		}
-	case "Switch Account":
-		m.openAccountOverlay()
-		return m, nil
-	case "Exit":
-		m.done = true
-		return m, tea.Quit
-	}
-	return m, nil
-}
-
-func (m *tuiModel) resolveMenuTargetID() email.ID {
-	if m.mode == modeIndex && m.eIdx >= 0 && m.eIdx < len(m.emails) {
-		return m.emails[m.eIdx].ID
-	}
-	if m.mode == modeDetail {
-		return m.selectedID
-	}
-	return ""
 }

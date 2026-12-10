@@ -10,6 +10,7 @@ import (
 
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/contacts"
+	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/when"
 
 	"github.com/sarielhp/clihelp"
@@ -115,8 +116,8 @@ func runSend(session *Session, recipients []string) error {
 
 	opts := SendOptions{
 		To:          recipients,
-		Cc:          splitCommaList(flagSendCc),
-		Bcc:         splitCommaList(flagSendBcc),
+		Cc:          email.SplitAddressList(flagSendCc),
+		Bcc:         email.SplitAddressList(flagSendBcc),
 		Attachments: attachments,
 		Subject:     flagSendSubject,
 		Body:        body,

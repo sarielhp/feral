@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/contactsui"
 	"github.com/sarielhp/feral/email"
@@ -72,6 +73,14 @@ func (m *tuiModel) handleComposeKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.compose == nil {
 		m.showList()
 		return m, nil
+	}
+
+	if m.inSendLaterPrompt {
+		return m.kSendLaterPrompt(k)
+	}
+
+	if model, cmd, handled := m.composeReplyDraftKey(k); handled {
+		return model, cmd
 	}
 
 	// While a send is in flight nothing may send again or save the message
@@ -159,6 +168,11 @@ func (m *tuiModel) handleComposeKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.compose.suggestingSubject {
 			return m, nil
 		}
+		if refusal := m.subjectSuggestionRefusal(); refusal != "" {
+			m.saveStatus = refusal
+			m.saveStatusTime = time.Now()
+			return m, nil
+		}
 		if !m.canSuggestSubject() {
 			m.saveStatus = "Cannot generate subject: message has no body or attachments"
 			m.saveStatusTime = time.Now()
@@ -185,6 +199,12 @@ func (m *tuiModel) handleComposeKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Only y sends: Enter is too easy to press by accident.
 	case "y":
 		return m.sendComposeEmailCmd()
+
+	case "ctrl+y":
+		return m.beginSendLater()
+
+	case "ctrl+r":
+		return m.beginReplyDraft()
 
 	case "q", "esc":
 		return m.saveDraftAndExit()
@@ -259,7 +279,13 @@ func (m *tuiModel) toggleComposeEncrypt() (tea.Model, tea.Cmd) {
 	}
 
 	sender := m.composeSenderAddress()
-	if !pgp.HasPublicKey(context.Background(), sender) {
+	hasKey, err := pgp.HasPublicKey(context.Background(), sender)
+	if err != nil {
+		m.saveStatus = "Cannot check for a PGP key for " + sender + ": " + err.Error()
+		m.saveStatusTime = time.Now()
+		return m, nil
+	}
+	if !hasKey {
 		m.saveStatus = "No PGP key for " + sender + "; cannot encrypt"
 		m.saveStatusTime = time.Now()
 		return m, nil
@@ -324,6 +350,7 @@ func (m *tuiModel) commitComposeField() {
 	}
 	m.compose.FieldEditing = fieldNone
 	m.compose.FieldInput = ""
+	m.compose.FieldCursor.Back = 0
 }
 
 func (m *tuiModel) kComposeFieldEdit(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -346,28 +373,20 @@ func (m *tuiModel) kComposeFieldEdit(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.resetComposeSuggestions()
 		m.compose.FieldEditing = fieldNone
 		m.compose.FieldInput = ""
+		m.compose.FieldCursor.Back = 0
 		return m, nil
 
 	case k.Type == tea.KeyEnter:
 		m.commitComposeField()
 		return m, m.saveAndSyncDraftCmd()
 
-	case k.Type == tea.KeyBackspace || s == "backspace" || s == "ctrl+h":
-		m.resetComposeSuggestions()
-		if len(m.compose.FieldInput) > 0 {
-			m.compose.FieldInput = m.compose.FieldInput[:len(m.compose.FieldInput)-1]
-		}
-		return m, nil
-
-	case k.Type == tea.KeySpace:
-		m.resetComposeSuggestions()
-		m.compose.FieldInput += " "
-		return m, nil
-
 	default:
-		m.resetComposeSuggestions()
-		if len(k.Runes) > 0 {
-			m.compose.FieldInput += string(k.Runes)
+		// The rest is line editing: the cursor, readline's keys and paste,
+		// at the cursor. Backspace used to cut the last byte, splitting a
+		// Hebrew letter, and nothing could move to fix a typo mid-line.
+		if text, ok := m.compose.FieldCursor.edit(m.compose.FieldInput, k); ok {
+			m.resetComposeSuggestions()
+			m.compose.FieldInput = text
 		}
 		return m, nil
 	}
@@ -403,29 +422,7 @@ func (m *tuiModel) autocompleteRecipient() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	bookPath := contacts.DefaultPath(m.cfg)
-	book, _ := contacts.LoadBook(bookPath)
-
-	histPath := contacts.DefaultHistoryPath(m.cfg)
-	history, _ := contacts.LoadHistory(histPath)
-
-	var blacklist []string
-	if m.cfg != nil {
-		blacklist = m.cfg.Policy.Blacklist
-	}
-
-	suggestions := contacts.Suggest(book, history, blacklist, prefix, 10)
-	if len(suggestions) == 0 {
-		return m, nil
-	}
-
-	candidates := make([]string, 0, len(suggestions))
-	for _, sc := range suggestions {
-		c := formatCompletionString(sc)
-		if c != "" {
-			candidates = append(candidates, c)
-		}
-	}
+	candidates := recipientCompleter(m.cfg).Candidates(prefix)
 	if len(candidates) == 0 {
 		return m, nil
 	}
@@ -439,11 +436,23 @@ func (m *tuiModel) autocompleteRecipient() (tea.Model, tea.Cmd) {
 
 func (m *tuiModel) applyCompletedRecipient(lastComma int, completed string) {
 	input := m.compose.FieldInput
+	m.compose.FieldCursor.Back = 0 // a completion ends the field: type on after it
 	if lastComma >= 0 {
 		m.compose.FieldInput = strings.TrimSpace(input[:lastComma+1]) + " " + completed
 		return
 	}
 	m.compose.FieldInput = completed
+}
+
+// recipientCompleter is what a recipient field completes from under cfg.
+func recipientCompleter(cfg *cfg_g.Config) contactsui.Completer {
+	book, _ := contacts.LoadBook(contacts.DefaultPath(cfg))
+	history, _ := contacts.LoadHistory(contacts.DefaultHistoryPath(cfg))
+	c := contactsui.Completer{Book: book, History: history}
+	if cfg != nil {
+		c.Blacklist = cfg.Policy.Blacklist
+	}
+	return c
 }
 
 // formatCompletionString is a contact as it lands in a recipient field: a
@@ -520,6 +529,25 @@ func (m *tuiModel) sendComposeEmailCmd() (tea.Model, tea.Cmd) {
 	return m.executeSendComposeEmail()
 }
 
+// composeSendAddressRefusal is why this session may not send: its account
+// has no email address to send from. The TUI reaches a client without
+// mailops.GetClientForSending, so the refusal CLI sends get there is
+// repeated here, before anything is built or dispatched. An account the
+// model cannot name is not refused on a guess, and an mbox account keeps
+// its own blocked SendEmail.
+func (m *tuiModel) composeSendAddressRefusal() error {
+	name := m.sendLaterAccountName()
+	for _, acc := range m.getAccounts() {
+		if strings.EqualFold(acc.Name, name) {
+			if acc.IsMbox() {
+				return nil
+			}
+			return acc.CheckSendAddress()
+		}
+	}
+	return nil
+}
+
 func (m *tuiModel) executeSendComposeEmail() (tea.Model, tea.Cmd) {
 	if m.compose == nil {
 		return m, nil
@@ -527,6 +555,11 @@ func (m *tuiModel) executeSendComposeEmail() (tea.Model, tea.Cmd) {
 
 	if m.isAccountReadOnly() {
 		m.err = fmt.Errorf("sending is disabled in read-only mode")
+		m.showError = true
+		return m, nil
+	}
+	if err := m.composeSendAddressRefusal(); err != nil {
+		m.err = err
 		m.showError = true
 		return m, nil
 	}
@@ -598,6 +631,9 @@ func (m *tuiModel) saveDraftAndLeave(quit bool) (tea.Model, tea.Cmd) {
 	case errors.Is(err, errDraftEmpty):
 		m.saveStatus = "Empty message; no draft saved."
 		req.client = nil // nothing to upload either
+	case errors.Is(err, errDraftDryRun):
+		m.saveStatus = "Dry-run: draft not saved."
+		req.client = nil
 	default:
 		m.saveStatus = fmt.Sprintf("Draft NOT saved locally: %v", err)
 		if !quit {

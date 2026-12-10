@@ -1,12 +1,15 @@
 package tui
 
 import (
+	"context"
+
 	"github.com/sarielhp/feral/calendar"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/related"
 )
 
 // Test stubs for the TUI's dependency interfaces. An unset func field behaves
@@ -131,8 +134,20 @@ func (s stubVerifyingCalendar) CheckICSDetailed(c *cfg_g.Config, data []byte) (C
 	return s.CheckICSDetailedFn(c, data)
 }
 
+type stubConversation struct {
+	Fn func(ctx context.Context, cfg *cfg_g.Config, seed *email.Email) (related.Result, error)
+}
+
+func (s stubConversation) Conversation(ctx context.Context, cfg *cfg_g.Config, seed *email.Email) (related.Result, error) {
+	if s.Fn == nil {
+		return related.Result{}, ErrNotConfigured
+	}
+	return s.Fn(ctx, cfg, seed)
+}
+
 type stubTransfer struct {
-	MoveAcrossFn func(src, dst mailclient.MailClient, source label.Folder, ids []email.ID, dest label.Folder) ([]email.ID, error)
+	MoveAcrossFn func(mailclient.MailClient, mailclient.MailClient, label.Folder, []email.ID, label.Folder) ([]email.ID, error)
+	CopyAcrossFn func(mailclient.MailClient, mailclient.MailClient, []email.ID, label.Folder) ([]email.ID, int, error)
 }
 
 func (s stubTransfer) MoveAcross(src, dst mailclient.MailClient, source label.Folder, ids []email.ID, dest label.Folder) ([]email.ID, error) {
@@ -140,4 +155,11 @@ func (s stubTransfer) MoveAcross(src, dst mailclient.MailClient, source label.Fo
 		return nil, ErrNotConfigured
 	}
 	return s.MoveAcrossFn(src, dst, source, ids, dest)
+}
+
+func (s stubTransfer) CopyAcross(src, dst mailclient.MailClient, ids []email.ID, dest label.Folder) ([]email.ID, int, error) {
+	if s.CopyAcrossFn == nil {
+		return nil, 0, ErrNotConfigured
+	}
+	return s.CopyAcrossFn(src, dst, ids, dest)
 }

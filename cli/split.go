@@ -93,6 +93,10 @@ func displaySplitDryRun(w io.Writer, downloadDir cachedir.Account, matchedMsgs [
 func executeSplitMove(session *Session, srcClient mailclient.MailClient, targetClient mailclient.MailClient, matchedMsgs []email.ID, sourceUnique label.Folder, targetUnique label.Folder, downloadDir cachedir.Account, srcDisplay string, targetDisplay string) error {
 	fmt.Fprintf(session.errOut(), "%s Moving/removing %d message(s) from %s to %s on server...\n", app.PrefixInfo, len(matchedMsgs), srcDisplay, targetDisplay)
 	if transfer.SameAccount(srcClient, targetClient) {
+		if mailclient.Refuses(srcClient) {
+			fmt.Fprintf(session.errOut(), "%s Would move/remove %d message(s) from %s to %s.\n", app.PrefixInfo, len(matchedMsgs), srcDisplay, targetDisplay)
+			return nil
+		}
 		// No manual folderindex.MoveBatch/msg.ClearClassification here:
 		// srcClient, resolved through the normal client factory, is always
 		// a *mailclient.CheckingMailClient, whose own MoveEmail already
@@ -107,6 +111,9 @@ func executeSplitMove(session *Session, srcClient mailclient.MailClient, targetC
 		return nil
 	}
 
+	if err := transfer.RefuseReadOnlySource(srcClient); err != nil {
+		return err
+	}
 	trashTarget := label.FromServer("Trash")
 	if t, err := session.organize().ResolveTrashTarget(srcClient); err == nil && !t.IsZero() {
 		trashTarget = t

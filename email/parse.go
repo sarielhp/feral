@@ -38,7 +38,7 @@ func ParseReader(r io.Reader, id ID, path string) *Email {
 	if from == "" {
 		from = "(Unknown Sender)"
 	}
-	fromRaw := DecodeHeader(dec, rawFrom)
+	fromRaw := DisplayAddressList(rawFrom)
 	if fromRaw == "" {
 		fromRaw = "(Unknown Sender)"
 	}
@@ -46,11 +46,11 @@ func ParseReader(r io.Reader, id ID, path string) *Email {
 	// most mail is not the user's, and a listing shows the sender for those.
 	rawTo := headerValues(msg.Header, "To")
 	to := StripEscapeSequences(ParseEmailAddress(rawTo))
-	toRaw := DecodeHeader(dec, rawTo)
+	toRaw := DisplayAddressList(rawTo)
 
 	rawCc := headerValues(msg.Header, "Cc")
 	cc := StripEscapeSequences(ParseEmailAddress(rawCc))
-	ccRaw := DecodeHeader(dec, rawCc)
+	ccRaw := DisplayAddressList(rawCc)
 	dateStr := msg.Header.Get("Date")
 	var t time.Time
 	if dateStr != "" {

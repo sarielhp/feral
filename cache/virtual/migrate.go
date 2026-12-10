@@ -2,12 +2,14 @@ package virtual
 
 import (
 	"encoding/json"
-	"github.com/sarielhp/feral/cache/cachedir"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/fileformat"
 )
 
 // MigrateSanitizedNames re-saves each virtual mailbox whose on-disk file
@@ -23,6 +25,14 @@ import (
 // It reports how many mailboxes it moved.
 func MigrateSanitizedNames(account cachedir.Account) (int, error) {
 	downloadDir := account.Path()
+	if downloadDir == "" {
+		return 0, nil
+	}
+	release, err := dirlock.Guard(downloadDir)
+	defer release()
+	if err != nil {
+		return 0, err
+	}
 	dir := virtualDir(downloadDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -56,13 +66,17 @@ func MigrateSanitizedNames(account cachedir.Account) (int, error) {
 // index, not a second source of truth, so there is nothing to migrate there
 // beyond letting Save recompute it.
 func migrateOneFile(downloadDir, dir, fileName string) (bool, error) {
-	data, err := os.ReadFile(filepath.Join(dir, fileName))
+	p := filepath.Join(dir, fileName)
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return false, nil
 	}
 	var vm Mailbox
 	if err := json.Unmarshal(data, &vm); err != nil || vm.Name == "" {
 		return false, nil
+	}
+	if err := fileformat.Check(p, vm.Format); err != nil {
+		return false, err
 	}
 
 	wantFile := cfg_g.SanitizeLabelForCache(vm.Name) + ".json"

@@ -3,11 +3,13 @@ package tui
 import (
 	"errors"
 	"fmt"
-	"github.com/sarielhp/feral/label"
 	"log/slog"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/terminal"
 
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -39,14 +41,15 @@ type blockDoneMsg struct {
 }
 
 func (m *tuiModel) promptBlockSender() (tea.Model, tea.Cmd) {
+	if m.screener != nil && m.screener.open {
+		return m.promptBlockScreenerSender()
+	}
 	targetID := m.currentEmailID()
 	if targetID == "" {
 		return m, nil
 	}
-	if m.isReadOnly() {
-		m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-		m.showError = true
-		return m, nil
+	if m.messageRefusesChanges(targetID) {
+		return m, m.showReadOnlyWould("block the sender of", 1, "")
 	}
 
 	name, emailAddr := m.resolveCurrentSender(targetID)
@@ -115,9 +118,7 @@ func renderBlockDialog(m *tuiModel) string {
 	if m.blockSenderName != "" && m.blockSenderName != m.blockSenderEmail {
 		senderDesc = fmt.Sprintf("%s <%s>", m.blockSenderName, m.blockSenderEmail)
 	}
-	if len(senderDesc) > 46 {
-		senderDesc = senderDesc[:43] + "..."
-	}
+	senderDesc = terminal.Truncate(senderDesc, 46)
 
 	content.WriteString(fmt.Sprintf("  Block %s?\n", senderDesc))
 	content.WriteString("  Choose destination for this and future mail:\n\n")
@@ -160,6 +161,9 @@ func (m *tuiModel) executeBlock(dest BlockDestination) (tea.Model, tea.Cmd) {
 	if targetID == "" || senderEmail == "" {
 		return m, nil
 	}
+	if m.messageRefusesChanges(targetID) {
+		return m, m.showReadOnlyWould("block the sender of", 1, "")
+	}
 	// Blocking files the message into Spam or Trash, so it names a source
 	// folder like any other move, and a saved set is what names it.
 	src := m.sourceFolderOf(targetID)
@@ -169,6 +173,9 @@ func (m *tuiModel) executeBlock(dest BlockDestination) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// The plan is taken before the row goes, as every other action's is:
+	// afterwards nothing says which account a unified-inbox message is in.
+	plan := m.planAction([]email.ID{targetID}, m.currentF)
 	m.expandWholeThreadForEmail(targetID)
 	m.removeEmailByID(targetID)
 	if dest == blockDestSpam {
@@ -181,33 +188,51 @@ func (m *tuiModel) executeBlock(dest BlockDestination) (tea.Model, tea.Cmd) {
 	m.saveStatusTime = time.Now()
 	m.showList()
 
-	return m, m.cmdBlockSender(targetID, senderEmail, dest, src)
+	return m, m.cmdBlockSender(targetID, senderEmail, dest, plan, src)
 }
 
-func (m *tuiModel) cmdBlockSender(id email.ID, senderEmail string, dest BlockDestination, srcFolder string) tea.Cmd {
+// cmdBlockSender blocks through the account that holds the message, as
+// every other unified-inbox action resolves it: the active account's
+// client does not hold another account's message, and its config would
+// gain a rule for a server it never reached.
+func (m *tuiModel) cmdBlockSender(id email.ID, senderEmail string, dest BlockDestination, plan actionPlan, srcFolder string) tea.Cmd {
 	return func() tea.Msg {
-		cfg := m.client.Config()
+		client, planFolder, err := m.target(plan, id)
+		if err != nil {
+			return blockDoneMsg{id: id, senderEmail: senderEmail, dest: dest, err: err}
+		}
+		// The folder captured at the key names the source in every view
+		// but the unified inbox, whose rows all answer "All Inboxes":
+		// there the message's own account inbox is the source.
+		if plan.unified() {
+			srcFolder = planFolder
+		}
+		cfg := client.Config()
 		if cfg == nil {
 			return blockDoneMsg{id: id, senderEmail: senderEmail, dest: dest, err: errors.New("missing config")}
 		}
+		if mailclient.Refuses(client) {
+			return blockDoneMsg{id: id, senderEmail: senderEmail, dest: dest,
+				err: fmt.Errorf("account %q is read-only; refusing to block sender", string(cfg.SelectedAccount))}
+		}
 
-		trashFolder := resolveBlockTrashFolder(m.client)
+		trashFolder := resolveBlockTrashFolder(client)
 		if err := applyBlockToConfig(cfg, senderEmail, dest, trashFolder.String()); err != nil {
 			slog.Warn("cmdBlockSender: failed to update config", slog.String("email", senderEmail), slog.Any("error", err))
 		}
 
-		if err := m.client.ExportRules(); err != nil {
+		if err := client.ExportRules(); err != nil {
 			slog.Warn("cmdBlockSender: ExportRules failed", slog.Any("error", err))
 		}
 
 		if dest == blockDestSpam {
 			if ok, err := msg.Exists(cfg.AccountCache, id); err == nil && ok {
-				if err := spam.MarkByID(report.Or(m.rep), m.client, cfg, string(id)); err != nil {
+				if err := spam.MarkByID(report.Or(m.rep), client, cfg, string(id)); err != nil {
 					slog.Warn("cmdBlockSender: MarkByID failed", slog.String("id", string(id)), slog.Any("error", err))
 				}
 			}
 		} else {
-			if err := m.client.MoveEmail([]email.ID{id}, label.FromServer(srcFolder), trashFolder); err != nil {
+			if err := client.MoveEmail([]email.ID{id}, label.FromServer(srcFolder), trashFolder); err != nil {
 				slog.Warn("cmdBlockSender: MoveEmail to trash failed", slog.String("id", string(id)), slog.Any("error", err))
 			}
 		}
@@ -273,7 +298,7 @@ func applyBlockSpam(acc *cfg_acc.AccountConfig, emailLower string) {
 	}
 
 	for i, r := range acc.Rules {
-		if strings.EqualFold(r.Sender, emailLower) {
+		if r.Sender != "" && strings.EqualFold(r.Sender, emailLower) {
 			acc.Rules[i].Label = spamTarget
 			acc.Rules[i].Exported = false
 			return
@@ -300,7 +325,7 @@ func applyBlockTrash(acc *cfg_acc.AccountConfig, emailLower string, trashTarget 
 	}
 
 	for i, r := range acc.Rules {
-		if strings.EqualFold(r.Sender, emailLower) {
+		if r.Sender != "" && strings.EqualFold(r.Sender, emailLower) {
 			acc.Rules[i].Label = trashTarget
 			acc.Rules[i].Exported = false
 			return

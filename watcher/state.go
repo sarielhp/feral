@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache/dirlock"
@@ -207,10 +208,24 @@ func SeenIDs(downloadDir, name string) ([]email.ID, error) {
 	return ids, nil
 }
 
+func findAccountKey(accounts map[string]Account, name string) (string, Account, bool) {
+	if acc, ok := accounts[name]; ok {
+		return name, acc, true
+	}
+	for k, acc := range accounts {
+		if strings.EqualFold(k, name) {
+			return k, acc, true
+		}
+	}
+	return "", Account{}, false
+}
+
 // RenameAccount moves the account's watermark from the name from to the name
 // to, under the cache lock, so a renamed account is not polled as one never
 // seen -- which records its inbox silently, but forgets what was announced.
-// It is idempotent: a state with no entry under from is left alone.
+// It is idempotent: a state with no entry under from is left alone. When
+// both from and to already have entries it refuses and leaves the state
+// untouched, rather than silently dropping the source watermark.
 func RenameAccount(downloadDir, from, to string) error {
 	release, err := dirlock.Guard(downloadDir)
 	if release != nil {
@@ -223,13 +238,17 @@ func RenameAccount(downloadDir, from, to string) error {
 	if err != nil {
 		return err
 	}
-	account, ok := state.Accounts[from]
-	if !ok || from == to {
+	if from == to {
 		return nil
 	}
-	delete(state.Accounts, from)
-	if _, exists := state.Accounts[to]; !exists {
-		state.Accounts[to] = account
+	matchedKey, account, ok := findAccountKey(state.Accounts, from)
+	if !ok {
+		return nil
 	}
+	if destKey, _, exists := findAccountKey(state.Accounts, to); exists && destKey != matchedKey {
+		return fmt.Errorf("cannot rename watcher account %q to %q: both %q and %q already have watermarks; move one aside first", from, to, matchedKey, destKey)
+	}
+	delete(state.Accounts, matchedKey)
+	state.Accounts[to] = account
 	return state.Save(downloadDir)
 }

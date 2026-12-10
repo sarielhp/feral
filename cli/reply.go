@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sarielhp/feral/app"
+	"github.com/sarielhp/feral/email"
 
 	"github.com/sarielhp/clihelp"
 )
@@ -80,8 +81,8 @@ func runReply(session *Session, args []string) error {
 		Group:       flagReplyGroup,
 		List:        flagReplyList,
 		Subject:     flagReplySubject,
-		Cc:          splitCommaList(flagReplyCc),
-		Bcc:         splitCommaList(flagReplyBcc),
+		Cc:          email.SplitAddressList(flagReplyCc),
+		Bcc:         email.SplitAddressList(flagReplyBcc),
 		Attachments: splitCommaList(flagReplyAttach),
 		Body:        body,
 		IncludeFile: flagReplyInclude,

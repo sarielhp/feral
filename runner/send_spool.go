@@ -1,10 +1,13 @@
 package runner
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"syscall"
 
+	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/outbox"
 )
 
@@ -59,4 +62,27 @@ func (s SendService) spoolOffline(dir string, entry outbox.Entry, raw []byte, se
 	}
 	s.rep().Warnf("Server unreachable; spooled to outbox as %s for later flush", spooled.ID)
 	return true
+}
+
+// sendOutcomeUnknown reports whether a send that failed may have happened all
+// the same, so sending it again could deliver it twice: the backend said so
+// (mailclient.ErrSendOutcomeUnknown: a 5xx other than 503, or an unreadable
+// answer, at the step that sends), or the connection broke or timed out after
+// it was made. A failure before the server was reached, a refusal it answered
+// with -- an expired token, a 4xx, a 429 or 503 -- and a read-only refusal
+// are not: the message was certainly not sent, and a later flush may send it.
+func sendOutcomeUnknown(err error) bool {
+	if err == nil || isOfflineSendError(err) || errors.Is(err, mailclient.ErrReadOnlyOperationBlocked) || errors.Is(err, mailclient.ErrInteractiveAuthRequired) {
+		return false
+	}
+	for _, ambiguous := range []error{
+		mailclient.ErrSendOutcomeUnknown, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.EPIPE,
+		io.ErrUnexpectedEOF, io.EOF, context.DeadlineExceeded,
+	} {
+		if errors.Is(err, ambiguous) {
+			return true
+		}
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }

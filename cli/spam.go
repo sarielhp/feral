@@ -9,6 +9,7 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/mailclient"
 
 	"github.com/sarielhp/clihelp"
 )
@@ -91,7 +92,7 @@ func newSpamByeCmd(session *Session) clihelp.Command {
 			if destLabel == "" {
 				destLabel = "LearnSpam"
 			}
-			if session.Config.ReadOnly {
+			if session.Config.ReadOnly || mailclient.Refuses(client) {
 				fmt.Fprintf(session.out(), "[DRY-RUN] Would mark spam and move to %s\n", destLabel)
 				return nil
 			}

@@ -39,12 +39,13 @@ func TestHelpQuery_MatchesEveryWordAnywhere(t *testing.T) {
 	}
 }
 
-// A page search keeps the matching keys and drops the rest; the letters that
-// otherwise close help (h, q) are text while typing, and Esc clears the
-// search without closing help.
+// A search keeps the matching keys and drops the rest; the letters that
+// otherwise close help (h, q) are text while typing, Esc clears the search
+// without closing help and a second Esc closes it. Enter on a hit asks
+// first; y runs it.
 func TestHelp_PageSearchShrinksThePage(t *testing.T) {
 	m := helpModel(t)
-	press(m, "?") // the Messages page
+	press(m, "?") // the Messages screen
 	press(m, "/")
 	if m.keyScreen() != scrHelpSearch {
 		t.Fatalf("'/' did not start a search: screen %s", m.keyScreen())
@@ -54,25 +55,41 @@ func TestHelp_PageSearchShrinksThePage(t *testing.T) {
 		t.Fatalf("typed letters did not reach the search: open %v, query %q", m.showHelp, m.helpFind.text)
 	}
 	m.helpFind.text = "spam"
+	m.resetHelpCursor()
 	view := m.View()
 	if !strings.Contains(view, "Mark as spam") || strings.Contains(view, "Compose new email") {
-		t.Fatalf("the page was not narrowed to the search:\n%s", view)
-	}
-	press(m, "enter")
-	if m.helpFind.typing || m.keyScreen() != scrHelp || !strings.Contains(m.View(), "Mark as spam") {
-		t.Fatal("Enter did not keep the filter and return the keys to the page")
+		t.Fatalf("the help was not narrowed to the search:\n%s", view)
 	}
 	press(m, "esc")
 	if !m.showHelp || m.helpFind.active() || !strings.Contains(m.View(), "Compose new email") {
-		t.Fatal("Esc did not clear the search and show the whole page")
+		t.Fatal("Esc did not clear the search and show the whole screen")
 	}
 	press(m, "esc")
 	if m.showHelp {
-		t.Fatal("a second Esc did not close the direct page")
+		t.Fatal("a second Esc did not close the help")
+	}
+
+	// Enter on the top hit asks first (the help confirm): nothing
+	// runs until y, and y runs it through its own confirmation, as
+	// S does.
+	m = twoMessageList(t)
+	press(m, "?")
+	press(m, "/")
+	typeText(m, "spam")
+	press(m, "enter")
+	if !m.showHelp || m.removeConfirm != nil {
+		t.Fatalf("Enter ran the hit at once: help %v, removeConfirm %v", m.showHelp, m.removeConfirm != nil)
+	}
+	press(m, "y")
+	if m.showHelp {
+		t.Fatal("y on a runnable hit did not close the help")
+	}
+	if m.removeConfirm == nil {
+		t.Fatal("y on the spam hit did not open its confirmation")
 	}
 }
 
-// From the menu, a search covers every page, under each page's name.
+// A search covers every screen, each hit showing the screen it belongs to.
 func TestHelp_MenuSearchCoversEveryPage(t *testing.T) {
 	m := helpModel(t)
 	press(m, "?")
@@ -80,21 +97,20 @@ func TestHelp_MenuSearchCoversEveryPage(t *testing.T) {
 	press(m, "/")
 	typeText(m, "quit")
 	view := m.View()
-	for _, want := range []string{"General", "Quit from anywhere", "search /quit"} {
+	for _, want := range []string{"General", "Ctrl+q", "search /quit"} {
 		if !strings.Contains(view, want) {
-			t.Errorf("menu search lacks %q:\n%s", want, view)
+			t.Errorf("search lacks %q:\n%s", want, view)
 		}
 	}
 	if strings.Contains(view, "Compose new email") || strings.Contains(view, "the list: move, act, tag") {
-		t.Errorf("menu search shows more than the matches:\n%s", view)
+		t.Errorf("search shows more than the matches:\n%s", view)
 	}
 	if got := m.overlayRowCount(frameHelp); got != 0 {
 		t.Errorf("search results count as %d clickable menu rows", got)
 	}
-	press(m, "enter")
-	press(m, "left")
-	if !m.showHelp || m.helpSection != -1 || m.helpFind.active() {
-		t.Fatal("← from a kept search did not return to the plain menu")
+	press(m, "esc") // clears the search, back to a browsed screen
+	if !m.showHelp || m.helpFind.active() {
+		t.Fatal("Esc from a search did not clear it and stay in help")
 	}
 }
 
@@ -126,6 +142,7 @@ func TestHelp_ReopenedHelpHasNoSearch(t *testing.T) {
 
 // A search never pushes the overlay past the screen.
 func TestHelp_SearchNeverExceedsTheScreen(t *testing.T) {
+	t.Parallel()
 	for height := 6; height <= 45; height += 3 {
 		for width := 40; width <= 120; width += 40 {
 			for _, section := range []int{-1, 0} {

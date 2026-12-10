@@ -48,6 +48,7 @@ func draftsServerCmd(session *Session) clihelp.Command {
 		Subcommands: []clihelp.Command{
 			{
 				Name:        "ls",
+				Aliases:     []string{"list"},
 				Description: "List the drafts on the server.",
 				UsageLine:   "feral msg drafts server ls",
 				Args:        clihelp.MinimumNArgs(0),
@@ -55,6 +56,7 @@ func draftsServerCmd(session *Session) clihelp.Command {
 			},
 			{
 				Name:        "rm",
+				Aliases:     []string{"del"},
 				NoAbbrev:    true,
 				Description: "Trash server drafts by ID, or all of them.",
 				UsageLine:   "feral msg drafts server rm <id>... | all",
@@ -108,7 +110,7 @@ func runServerDraftsList(session *Session) error {
 		if !d.Date.IsZero() {
 			date = d.Date.Format("2006-01-02 15:04")
 		}
-		fmt.Fprintf(session.out(), "%-9s %-16s %-30s %s\n", d.ShortID, date, truncateField(d.To, 30), subjectOrNone(d.Subject))
+		fmt.Fprintf(session.out(), "%-9s %-16s %s %s\n", d.ShortID, date, truncateField(d.To, 30), subjectOrNone(d.Subject))
 	}
 	return nil
 }
@@ -156,12 +158,12 @@ func runServerDraftsRemoveAll(session *Session, client mailclient.MailClient) er
 		return nil
 	}
 	verb := "Trashing"
-	if simulating(session) {
+	if simulating(session, client) {
 		verb = "Would trash"
 	}
 	fmt.Fprintf(session.out(), "%s all %d drafts from %s:\n", verb, len(drafts), folder)
 	for _, d := range drafts {
-		fmt.Fprintf(session.out(), "  %-9s %-30s %s\n", d.ShortID, truncateField(d.To, 30), subjectOrNone(d.Subject))
+		fmt.Fprintf(session.out(), "  %-9s %s %s\n", d.ShortID, truncateField(d.To, 30), subjectOrNone(d.Subject))
 	}
 	return trashServerDrafts(session, client, folder, drafts)
 }
@@ -180,23 +182,28 @@ func runServerDraftsPrune(session *Session, opts organize.PruneOptions) error {
 		return nil
 	}
 	verb := "Trashing"
-	if simulating(session) {
+	if simulating(session, client) {
 		verb = "Would trash"
 	}
 	fmt.Fprintf(session.out(), "%s from %s:\n", verb, folder)
 	for _, d := range plan.Duplicates {
-		fmt.Fprintf(session.out(), "  %-9s older copy    %-30s %s\n", d.ShortID, truncateField(d.To, 30), subjectOrNone(d.Subject))
+		fmt.Fprintf(session.out(), "  %-9s older copy    %s %s\n", d.ShortID, truncateField(d.To, 30), subjectOrNone(d.Subject))
 	}
 	for _, d := range plan.Sent {
-		fmt.Fprintf(session.out(), "  %-9s already sent  %-30s %s\n", d.ShortID, truncateField(d.To, 30), subjectOrNone(d.Subject))
+		fmt.Fprintf(session.out(), "  %-9s already sent  %s %s\n", d.ShortID, truncateField(d.To, 30), subjectOrNone(d.Subject))
 	}
 	return trashServerDrafts(session, client, folder, append(plan.Duplicates, plan.Sent...))
 }
 
 // simulating reports whether the client will only pretend to move: under
 // --read-only, which --dry-run implies, the read-only decorator returns nil
-// from every mutator, so the outcome cannot be read from the error.
-func simulating(session *Session) bool {
+// from every mutator, so the outcome cannot be read from the error. An
+// account that itself refuses changes (its own read_only, or imap) is
+// simulated the same way, so the client is asked too, not only the flags.
+func simulating(session *Session, client mailclient.MailClient) bool {
+	if mailclient.Refuses(client) {
+		return true
+	}
 	return session.Config != nil && (session.Config.DryRun || session.Config.ReadOnly)
 }
 
@@ -216,7 +223,7 @@ func trashServerDrafts(session *Session, client mailclient.MailClient, folder la
 	switch {
 	case session.Config != nil && session.Config.DryRun:
 		fmt.Fprintf(session.out(), "[dry-run] would move %d draft(s) from %s to %s\n", len(ids), folder, trash)
-	case simulating(session):
+	case simulating(session, client):
 		fmt.Fprintf(session.out(), "[read-only] would move %d draft(s) from %s to %s\n", len(ids), folder, trash)
 	default:
 		fmt.Fprintf(session.out(), "Moved %d draft(s) from %s to %s\n", len(ids), folder, trash)

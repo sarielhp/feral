@@ -13,16 +13,16 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// Every description of every page can be scrolled into view at every width:
-// two columns used to switch on at an inner width of 80 whatever the cells
-// held, and a cell wider than its column was clipped at the frame for good.
+// Every description of every screen can be scrolled into view at every
+// width: a description cut at the frame would never be shown whole.
 func TestHelp_EveryDescriptionIsReachable(t *testing.T) {
+	t.Parallel()
 	widths := []int{120}
 	for w := 80; w <= 100; w += 2 {
 		widths = append(widths, w)
 	}
 	for _, width := range widths {
-		for i, sec := range helpSections {
+		for i, scr := range helpScreens {
 			m := helpModel(t)
 			m.width, m.height = width, 40
 			m.showHelp, m.helpSection = true, i
@@ -30,9 +30,12 @@ func TestHelp_EveryDescriptionIsReachable(t *testing.T) {
 			for m.helpScroll = 0; m.helpScroll <= helpScrollBound(m); m.helpScroll++ {
 				seen.WriteString(stripANSI(m.View()))
 			}
-			for _, row := range sec.rows {
-				if !strings.Contains(seen.String(), row.desc) {
-					t.Errorf("%dx40 %s: %q never shown", width, sec.name, row.desc)
+			for _, e := range m.helpEntries() {
+				if e.screen != scr.name {
+					continue
+				}
+				if !strings.Contains(seen.String(), e.desc) {
+					t.Errorf("%dx40 %s: %q never shown", width, scr.name, e.desc)
 				}
 			}
 		}
@@ -44,15 +47,15 @@ func TestHelp_MenuCursorStaysVisible(t *testing.T) {
 	m := helpModel(t)
 	m.width, m.height = 80, 10
 	m.showHelp, m.helpSection = true, -1
-	last := helpSections[len(helpSections)-1].name
+	last := helpScreens[len(helpScreens)-1].name
 	m.Update(tea.KeyMsg{Type: tea.KeyEnd})
 	if !strings.Contains(m.View(), last) {
 		t.Fatalf("End selected %s, which is not on screen", last)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyHome})
-	for range helpSections[1:] {
+	for range helpScreens[1:] {
 		m.Update(tea.KeyMsg{Type: tea.KeyDown})
-		if name := helpSections[m.helpCursor].name; !strings.Contains(m.View(), name) {
+		if name := helpScreens[m.helpCursor].name; !strings.Contains(m.View(), name) {
 			t.Fatalf("cursor on %s, which is not on screen", name)
 		}
 	}
@@ -84,7 +87,7 @@ func TestHelp_LeavesTheFolderTreeOpen(t *testing.T) {
 	m.currentF = "INBOX"
 	m.treeOpen = true
 	m.Update(tea.KeyMsg{Type: tea.KeyF1})
-	if !m.showHelp || helpSections[m.helpSection].name != "Folders" {
+	if !m.showHelp || helpScreens[m.helpSection].name != "Folders" {
 		t.Fatalf("F1 over the tree opened section %d", m.helpSection)
 	}
 	_ = m.View()
@@ -94,53 +97,19 @@ func TestHelp_LeavesTheFolderTreeOpen(t *testing.T) {
 	}
 }
 
-// TestHelp_RowsNameBoundKeys fails when a help row names a key that no
+// TestHelp_RowsNameBoundKeys fails when a help entry names a key that no
 // handler in the package answers to. It cannot tell whether the description
 // is right (that "g" is group reply, not "first email"), only that the key
 // exists; it caught "G", which nothing bound.
 func TestHelp_RowsNameBoundKeys(t *testing.T) {
 	bound := boundKeys(t)
-	for _, sec := range helpSections {
-		for _, row := range sec.rows {
-			for _, k := range helpRowKeys(row.keys) {
-				if !bound[k] {
-					t.Errorf("%s: %q names %q, which no handler binds", sec.name, row.keys, k)
-				}
+	for _, e := range helpModel(t).helpEntries() {
+		for _, k := range e.keys {
+			if !bound[k] {
+				t.Errorf("%s/%s: %q names %q, which no handler binds", e.screen, e.desc, e.keyText, k)
 			}
 		}
 	}
-}
-
-// helpRowKeys turns a row's key cell into key strings as bubbletea spells
-// them. "Ctrl+a / u" is shorthand for Ctrl+a and Ctrl+u.
-func helpRowKeys(cell string) []string {
-	names := map[string]string{
-		"enter": "enter", "esc": "esc", "space": " ", "tab": "tab",
-		"↑": "up", "↓": "down", "←": "left", "→": "right",
-		"shift+←": "shift+left", "shift+→": "shift+right",
-		"pgup": "pgup", "pgdn": "pgdown", "home": "home", "end": "end",
-	}
-	skip := map[string]bool{"type": true, "alt": true, "[ro]": true}
-	var keys []string
-	ctrl := false
-	for _, f := range strings.FieldsFunc(cell, func(r rune) bool { return r == '/' || r == ',' || r == ' ' }) {
-		lower := strings.ToLower(f)
-		switch {
-		case skip[lower]:
-		case names[lower] != "":
-			keys = append(keys, names[lower])
-		case strings.HasPrefix(lower, "ctrl+"):
-			ctrl = true
-			keys = append(keys, lower)
-		case ctrl && len(f) == 1:
-			keys = append(keys, "ctrl+"+lower)
-		case len([]rune(f)) == 1:
-			keys = append(keys, f) // a letter keeps its case: G is not g
-		default:
-			keys = append(keys, lower) // F5, Ctrl+C and the like
-		}
-	}
-	return keys
 }
 
 // boundKeys collects every key the package's handlers compare against: the

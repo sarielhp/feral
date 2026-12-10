@@ -40,7 +40,7 @@ func (s TransferService) MoveAcross(src, dst mailclient.MailClient, source label
 		}
 	}
 	opts := transfer.Options{Reporter: s.rep()}
-	if src.BackendType() == "mbox" {
+	if src.Capabilities().RemoveByDelete {
 		opts.Remove, opts.Defer = transfer.DeleteRemover(src, s.rep()), true
 	} else {
 		trash, err := organize.ResolveTrashTarget(src)
@@ -61,4 +61,24 @@ func (s TransferService) MoveAcross(src, dst mailclient.MailClient, source label
 		err = closeErr
 	}
 	return moved, err
+}
+
+// CopyAcross copies ids from src into dest on dst without modifying src,
+// returning the uploaded IDs and the count of duplicates already in dest.
+func (s TransferService) CopyAcross(src, dst mailclient.MailClient, ids []email.ID, dest label.Folder) ([]email.ID, int, error) {
+	if transfer.SameAccount(src, dst) {
+		return nil, 0, fmt.Errorf("%s is the account the messages are in; a copy within it is not a transfer", dst.Config().SelectedAccount)
+	}
+	if mailclient.Refuses(dst) {
+		return nil, 0, fmt.Errorf("the destination account %s is read-only; nothing was copied", dst.Config().SelectedAccount)
+	}
+	m, err := transfer.NewMover(src, dst, label.Folder{}, transfer.Options{Reporter: s.rep()})
+	if err != nil {
+		return nil, 0, err
+	}
+	copied, existed, err := m.CopyAll(ids, dest)
+	if closeErr := m.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
+	return copied, existed, err
 }

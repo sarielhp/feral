@@ -115,7 +115,18 @@ func (p *processing) encrypted() Result {
 		// carries From, To and Subject; the plaintext carries only the entity.
 		// Rejoining them makes the result a whole message again, so a caller
 		// can parse it exactly as it would parse any other.
-		return Result{Raw: reassemble(routingHeaders(raw), plaintext), Status: status}
+		joined := reassemble(routingHeaders(raw), plaintext)
+		if len(result.Signatures) == 0 {
+			innerEnv := email.SplitPGP(plaintext)
+			if innerEnv.Kind == email.PGPSignedMIME || innerEnv.Kind == email.PGPSignedInline {
+				innerRes := Process(p.ctx, joined, Options{Verify: p.opts.Verify})
+				if innerRes.Status != nil {
+					innerRes.Status.Decrypted = status.Decrypted
+					return Result{Raw: innerRes.Raw, Body: innerRes.Body, Status: innerRes.Status}
+				}
+			}
+		}
+		return Result{Raw: joined, Status: status}
 	}
 	text := string(plaintext)
 	return Result{Raw: plainTextMessage(raw, text), Body: text, Status: status}
@@ -203,7 +214,7 @@ func (p *processing) checkSender(sigs []Signature) {
 		return
 	}
 	from := senderAddress(p.raw)
-	if signedBy(sigs, from) {
+	if signedBy(sigs, from, status.Verdict == email.VerdictValid) {
 		return
 	}
 	status.SenderMismatch, status.Verdict = true, email.VerdictSenderMismatch
@@ -255,7 +266,24 @@ func looksLikeMessage(data []byte) bool {
 			continue
 		}
 		header := data[:idx]
-		return bytes.Contains(header, []byte(":")) && !bytes.Contains(header, []byte("-----BEGIN"))
+		if bytes.Contains(header, []byte("-----BEGIN")) {
+			continue
+		}
+		return hasMIMEEntityHeader(header)
+	}
+	return false
+}
+
+func hasMIMEEntityHeader(header []byte) bool {
+	lines := strings.Split(strings.ReplaceAll(string(header), "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "content-type:") ||
+			strings.HasPrefix(lower, "mime-version:") ||
+			strings.HasPrefix(lower, "content-transfer-encoding:") ||
+			strings.HasPrefix(lower, "content-disposition:") {
+			return true
+		}
 	}
 	return false
 }

@@ -41,10 +41,5 @@ func (c *client) queryMailboxPage(mailboxID jmap.ID) ([]jmap.ID, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, inv := range resp.Responses {
-		if qr, ok := inv.Args.(*email.QueryResponse); ok {
-			return qr.IDs, nil
-		}
-	}
-	return nil, nil
+	return queryResponseIDs(resp)
 }

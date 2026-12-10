@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 )
 
 // Current is the format every file is written in today. A file with no
@@ -54,6 +55,9 @@ func Check(path string, format int) error {
 // own format, rather than Current, when only its shape changed, so that every
 // other file stays readable by the builds before it.
 func CheckAt(path string, format, readable int) error {
+	if format < 0 {
+		return fmt.Errorf("%s is damaged (format %d): fix it or move it aside; feral will not overwrite it", path, format)
+	}
 	if format > readable {
 		return &TooNewError{Path: path, Format: format, Readable: readable}
 	}
@@ -68,17 +72,49 @@ func RefuseWrapped(path string, data []byte) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil
 	}
-	var probe map[string]json.RawMessage
-	if json.Unmarshal(trimmed, &probe) != nil {
+	var probe struct {
+		Format json.RawMessage `json:"format"`
+	}
+	if json.Unmarshal(trimmed, &probe) != nil || len(probe.Format) == 0 {
 		return nil
 	}
-	raw, ok := probe["format"]
+	format, ok := numericFormat(probe.Format)
 	if !ok {
-		return nil
-	}
-	var format int
-	if json.Unmarshal(raw, &format) != nil {
 		return nil // a map entry keyed "format" whose value is not a number
 	}
 	return &TooNewError{Path: path, Format: max(format, Current+1)}
+}
+
+// numericFormat is raw, a JSON number, as an int: any JSON number counts --
+// 2.0 and 2e0 denote a newer format, and one beyond int64 range is clamped
+// to the largest int, still newer than any build reads. ok is false when raw
+// is not a number at all.
+func numericFormat(raw json.RawMessage) (int, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return 0, false
+	}
+	num, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	if n, err := num.Int64(); err == nil {
+		return int(n), true
+	}
+	f, err := num.Float64()
+	if err != nil || math.IsInf(f, 0) {
+		if len(num.String()) > 0 && num.String()[0] == '-' {
+			return math.MinInt, true
+		}
+		return math.MaxInt, true
+	}
+	switch {
+	case f > math.MaxInt:
+		return math.MaxInt, true
+	case f < math.MinInt:
+		return math.MinInt, true
+	}
+	return int(f), true
 }

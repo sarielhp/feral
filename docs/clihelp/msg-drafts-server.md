@@ -18,8 +18,8 @@ feral msg drafts server <ls | rm <id>... | prune [--sent] [--by-subject]>
 
 | Command | Description |
 |---------|-------------|
-| [ls](msg-drafts-server-ls.md) | List the drafts on the server. |
-| [rm](msg-drafts-server-rm.md) | Trash server drafts by ID, or all of them. |
+| [ls (list)](msg-drafts-server-ls.md) | List the drafts on the server. |
+| [rm (del)](msg-drafts-server-rm.md) | Trash server drafts by ID, or all of them. |
 | [prune](msg-drafts-server-prune.md) | Trash superseded and already-sent drafts. |
 
 ## Flags

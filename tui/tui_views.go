@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sarielhp/feral/app"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	"github.com/charmbracelet/lipgloss"
@@ -29,22 +30,140 @@ func (m *tuiModel) topBarAccountName() string {
 	return "default"
 }
 
-func (m *tuiModel) buildTopBarLeft(menuCS render.ColoredString, account, folder, unreadStr string) render.ColoredString {
-	left := joinCol(menuCS, render.Plain(account).WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+// shortReadOnlyTag is a read-only tag shortened for a narrow title:
+// "[READ-ONLY]" and "[RO-FOLDER]" both become "[RO]", which is short
+// enough to stay where the full tag had to give up its cells.
+func shortReadOnlyTag(ro string) string {
+	if ro == "" {
+		return ""
+	}
+	return " [RO]"
+}
+
+// filterShownStr is "X of Y shown" while a list filter is active, so
+// the header does not leave the folder's unread count over the handful
+// of rows a filter kept.
+func (m *tuiModel) filterShownStr() string {
+	if m.searchQuery == "" && !m.fuzzySearch {
+		return ""
+	}
+	total := m.rowsBeforeFilter
+	if total == 0 {
+		total = len(m.rawEmails)
+	}
+	if total < len(m.emails) {
+		total = len(m.emails)
+	}
+	return fmt.Sprintf("%d of %d shown", len(m.emails), total)
+}
+
+// noThreadTitlePrefix is the conversation fallback's title prefix
+// (related.mailboxName): the view's whole subject, kept readable at
+// narrow widths by dropping the account prefix before it.
+const noThreadTitlePrefix = "No thread -- recent mail from "
+
+// topBarLead is the top bar's opening segment: " · account [RO] - ",
+// or nothing when the account prefix was dropped for a long title
+// (leadW 0), so its separators do not spend the cells it freed.
+func topBarLead(accText, ro string, leadW int) render.ColoredString {
+	if leadW == 0 {
+		return render.ColoredString{}
+	}
+	info := render.Plain(" · ").WithFg(render.ColorFg).WithBg(render.ColorTopBg)
+	info = joinCol(info, render.Plain(accText).WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	if ro != "" {
+		info = joinCol(info, render.Plain(ro).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	}
+	return joinCol(info, render.Plain(" - ").WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+}
+
+func (m *tuiModel) buildTopBarInfo(account, folder, unreadStr string, unread int) render.ColoredString {
+	return m.buildTopBarInfoFitted(account, folder, unreadStr, unread, 1<<30)
+}
+
+// buildTopBarInfoFitted is buildTopBarInfo cut to avail cells. The folder
+// gives up its cells first, with an ellipsis: the unread count (and the
+// tagged count, then the read-only tag) stay ahead of the folder's tail
+// instead of being cut off the end of the whole string, which lost
+// "30 unread" entirely at 60 columns and ran the folder into the help hint.
+// The read-only tag is never dropped: when the folder alone cannot make
+// room it shortens to "[RO]", and only then do the account name and the
+// folder shrink to a cell each -- cutting the whole string to avail
+// (below) takes the unread tail first, and the tag sits ahead of it, so
+// "[RO]" stays visible at every width. Dropping the tag outright, as
+// this did, lost "[READ-ONLY]" entirely at 60 columns. The one
+// exception is the conversation fallback title ("No thread -- recent
+// mail from …"): it is the whole subject of the view, so when it alone
+// overflows, the tagged count, the read-only tag and the account prefix
+// (with their separators) are dropped first and only then is the
+// address shortened -- otherwise the title collapsed to "No thread -…"
+// at 80 columns and to a bare ellipsis at 60.
+func (m *tuiModel) buildTopBarInfoFitted(account, folder, unreadStr string, unread, avail int) render.ColoredString {
+	ro := ""
 	if m.isAccountReadOnly() {
-		left = joinCol(left, render.Plain(" [READ-ONLY]").WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+		ro = " [READ-ONLY]"
 	} else if m.isCurrentFolderReadOnly() {
-		left = joinCol(left, render.Plain(" [RO-FOLDER]").WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+		ro = " [RO-FOLDER]"
 	}
-	left = joinCol(left, render.Plain(" - ").WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
-	left = joinCol(left, render.Plain(folder).WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
-	left = joinCol(left, render.Plain(" | ").WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
-	left = joinCol(left, render.Plain(unreadStr).WithFg(render.ColorDate).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	tagged := ""
 	if m.countTagged() > 0 {
-		tagStr := fmt.Sprintf(" | %d tagged", m.countTagged())
-		left = joinCol(left, render.Plain(tagStr).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+		tagged = fmt.Sprintf(" | %d tagged", m.countTagged())
 	}
-	return left
+	unreadPart := " | " + unreadStr
+	shownStr := m.filterShownStr()
+	if shownStr != "" {
+		unreadPart = " | " + shownStr + unreadPart
+	}
+	accText, folderText := account, folder
+	leadW := 3 + 3 // the " · " before the account and the " - " after it
+	fits := func() bool {
+		room := avail - (leadW + terminal.Cells(accText) + terminal.Cells(ro) +
+			terminal.Cells(unreadPart) + terminal.Cells(tagged))
+		if room < 1 {
+			return false
+		}
+		folderText = terminal.Truncate(folder, room)
+		return true
+	}
+	total := leadW + terminal.Cells(accText) + terminal.Cells(ro) +
+		terminal.Cells(folder) + terminal.Cells(unreadPart) + terminal.Cells(tagged)
+	if total > avail && strings.HasPrefix(folder, noThreadTitlePrefix) {
+		tagged, ro, accText, leadW = "", "", "", 0
+	}
+	if total > avail && !fits() {
+		tagged = ""
+		if !fits() {
+			ro = shortReadOnlyTag(ro)
+			if !fits() {
+				folderText = terminal.Truncate(folder, 1)
+				room := avail - (leadW + terminal.Cells(accText) + terminal.Cells(ro) +
+					terminal.Cells(unreadPart) + terminal.Cells(folderText))
+				accText = terminal.Truncate(accText, max(0, room))
+			}
+		}
+	}
+	info := topBarLead(accText, ro, leadW)
+	info = joinCol(info, render.Plain(folderText).WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	if shownStr != "" {
+		info = joinCol(info, render.Plain(" | ").WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+		info = joinCol(info, render.Plain(shownStr).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	}
+	info = joinCol(info, render.Plain(" | ").WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	unreadFg := render.ColorFg
+	if unread > 0 {
+		unreadFg = render.ColorHighlightFg
+	}
+	info = joinCol(info, render.Plain(unreadStr).WithFg(unreadFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	if tagged != "" {
+		info = joinCol(info, render.Plain(tagged).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	}
+	if info.Width() > avail {
+		info = info.TruncateTo(max(0, avail))
+	}
+	if n := m.screenerCount(); n > 0 {
+		info = joinCol(info, render.Plain(fmt.Sprintf(" | Screener: %d", n)).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	}
+	return info
 }
 
 func (m *tuiModel) renderTopBarPrompt(leftStr, rightStr string, leftW, rightW int, topBgStyle lipgloss.Style) string {
@@ -67,7 +186,9 @@ type topBarFrame struct {
 }
 
 // topBarPromptBox returns the text and style of whichever top-bar prompt is
-// open, or ok=false when none is.
+// open, or ok=false when none is. The tagged-set menu and the ;a move
+// prompt are not here: they are drawn on the bottom line (tui_bottom_line.go),
+// where the whole line is theirs.
 func (m *tuiModel) topBarPromptBox() (string, lipgloss.Style, bool) {
 	switch {
 	case m.inSearch || m.searchQuery != "":
@@ -89,9 +210,6 @@ func (m *tuiModel) topBarPromptBox() (string, lipgloss.Style, bool) {
 	case m.inTagPatternPrompt:
 		return " Tag Pattern: " + m.tagPatternQuery + "█ ",
 			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#222222")).Bold(true), true
-	case m.inTagPrefix:
-		return " ; (E:archive d:delete s:move a:to account m:read M:unread S:spam v:save x:mbox) ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
 	case m.inSaveNamePrompt:
 		label := "Save as saved search: "
 		if m.saveNameKind == saveNameMbox {
@@ -99,11 +217,14 @@ func (m *tuiModel) topBarPromptBox() (string, lipgloss.Style, bool) {
 		}
 		return " " + label + m.saveNameQuery + "█ ",
 			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
-	case m.inMovePrompt:
-		return fmt.Sprintf(" Move %d to [account:]folder: %s█ ", m.countTagged(), m.moveQuery),
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
 	case m.inSnoozePrompt:
 		return " Snooze until (+2h, tomorrow 8am, 2026-12-01 09:00): " + m.snoozeQuery + "█ ",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
+	case m.inFollowupPrompt:
+		return " Remind me if no reply by? (e.g. +3d, monday 9am): " + m.followupQuery + "█ ",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
+	case m.inReplyDraftPrompt:
+		return " Draft a reply. Instruction (one line): " + m.replyDraftQuery + "█ ",
 			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
 	case m.inRemoteSearch:
 		return " Remote: " + m.remoteSearchQuery + "█ ",
@@ -117,7 +238,7 @@ func (m *tuiModel) topBarPromptBox() (string, lipgloss.Style, bool) {
 // segments, truncating the text to the space the frame leaves.
 func (m *tuiModel) renderPromptBox(f topBarFrame, boxText string, style lipgloss.Style) string {
 	boxText = truncateBoxText(boxText, max(6, m.width-f.leftW-f.rightW-4))
-	boxW := len([]rune(boxText))
+	boxW := terminal.Cells(boxText)
 
 	remaining := max(0, m.width-f.leftW-f.rightW-boxW)
 	leftPad := 1
@@ -135,21 +256,21 @@ func (m *tuiModel) renderPromptBox(f topBarFrame, boxText string, style lipgloss
 	return sb.String()
 }
 
-// truncateBoxText shortens text to maxW runes, ending it with an ellipsis and a
-// space when it had to cut.
+// truncateBoxText shortens text to maxW cells, ending it with an ellipsis and
+// a space when it had to cut.
 func truncateBoxText(text string, maxW int) string {
-	if len([]rune(text)) <= maxW {
+	if terminal.Cells(text) <= maxW {
 		return text
 	}
-	return string([]rune(text)[:max(1, maxW-1)]) + "… "
+	return terminal.Truncate(text, max(1, maxW-1)) + " "
 }
 
 func renderTopBar(m *tuiModel) string {
 	t := m.theme.Theme()
 	account := m.topBarAccountName()
-	folder := m.currentF
+	folder := folderDisplayName(m.currentF)
 	if folder == "" && len(m.folders) > 0 {
-		folder = m.folders[0].FullName
+		folder = folderDisplayName(m.folders[0].FullName)
 	}
 	unread := 0
 	for _, e := range m.rawEmails {
@@ -158,16 +279,8 @@ func renderTopBar(m *tuiModel) string {
 		}
 	}
 	unreadStr := fmt.Sprintf("%d unread", unread)
+	menuStr, menuW := renderTopBarMenus(m, t)
 
-	menuLabel := " [Menu] "
-	var menuCS render.ColoredString
-	if m.menuOpen {
-		menuCS = render.Plain(menuLabel).WithFg(render.ColorTopBg).WithBg(render.ColorHighlightFg)
-	} else {
-		menuCS = render.Plain(menuLabel).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)
-	}
-
-	left := m.buildTopBarLeft(menuCS, account, folder, unreadStr)
 	helpHint := "h/?: help"
 	if isSearchView(m.currentF) && m.remoteSearchMore {
 		helpHint = m.keyHint(groupList, actLoadMore) + ": more  " + helpHint
@@ -176,19 +289,23 @@ func renderTopBar(m *tuiModel) string {
 		helpHint = mouseOffHint + "  " + helpHint
 	}
 	right := render.Plain(helpHint).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)
-
-	leftW := left.Width()
 	rightW := right.Width()
-	topBgStyle := lipgloss.NewStyle().Background(lipgloss.Color(t.Get(render.ColorTopBg)))
 
-	// A top bar wider than the screen would wrap; keep the hint and shave
-	// the account, folder and unread segments instead.
-	if m.width < leftW+rightW {
-		left = left.TruncateTo(m.width - rightW)
-		right = right.TruncateTo(m.width)
-		leftW, rightW = left.Width(), right.Width()
+	// A top bar wider than the screen would wrap. Fit the info into what
+	// the menus, the hint and at least one space before the hint leave:
+	// the folder is cut with an ellipsis, the unread count stays.
+	avail := 0
+	if m.width > 0 {
+		avail = max(0, m.width-menuW-rightW-1)
+	} else {
+		right = right.TruncateTo(0)
+		rightW = right.Width()
 	}
-	leftStr := left.Render(t)
+	info := m.buildTopBarInfoFitted(account, folder, unreadStr, unread, avail)
+
+	leftW := menuW + info.Width()
+	topBgStyle := lipgloss.NewStyle().Background(lipgloss.Color(t.Get(render.ColorTopBg)))
+	leftStr := menuStr + info.Render(t)
 	rightStr := right.Render(t)
 
 	if prompt := m.renderTopBarPrompt(leftStr, rightStr, leftW, rightW, topBgStyle); prompt != "" {
@@ -228,9 +345,6 @@ func (m *tuiModel) emailRows(start, end, width, subjWidth int) []string {
 
 func renderIndex(m *tuiModel) string {
 	width := m.width
-	if m.menuOpen {
-		width = m.width - 19
-	}
 	headerWidth := m.indexHeaderWidth(width)
 	subjWidth := width - headerWidth
 	t := m.theme.Theme()
@@ -241,6 +355,23 @@ func renderIndex(m *tuiModel) string {
 	}
 
 	if len(m.emails) == 0 {
+		if isFlaggedView(m.currentF) {
+			return flaggedEmptyView(width, numLines)
+		}
+		if m.searchQuery != "" {
+			// A filter that kept nothing says so plainly, above where
+			// the rows were: the empty-mailbox art is for a folder
+			// that is actually empty.
+			line := fmt.Sprintf("No matches for %q — Esc clears", m.searchQuery)
+			if width > 0 {
+				line = terminal.Truncate(line, width)
+			}
+			lines := []string{line}
+			for len(lines) < numLines {
+				lines = append(lines, "")
+			}
+			return strings.Join(lines, "\n")
+		}
 		return renderRainbowBannerEmptyState(width, numLines, t)
 	}
 
@@ -320,6 +451,12 @@ func spliceDialogRow(base, line string, left, boxWidth int) string {
 // source line is darkened; missing lines become a dark filler so the composite
 // always fills the terminal.
 func dimmedBaseLines(width, height int, base string) []string {
+	if height <= 0 {
+		return nil
+	}
+	if width < 0 {
+		width = 0
+	}
 	filler := fmt.Sprintf("\x1b[48;2;26;26;26m%s\x1b[0m", strings.Repeat(" ", width))
 	lines := make([]string, height)
 	for i := range lines {
@@ -338,6 +475,20 @@ func dimmedBaseLines(width, height int, base string) []string {
 func renderErrorBanner(m *tuiModel) string {
 	if m.err == nil {
 		return ""
+	}
+	if text, ok := readOnlyWouldTextOf(m.err); ok {
+		// A simulated action reached the error banner (a handler that
+		// could not turn it into a notice): it is not an error, and
+		// retrying it in read-only would only refuse again.
+		if m.width > 0 {
+			text = terminal.Truncate(text, m.width)
+		}
+		return lipgloss.NewStyle().
+			Width(m.width).
+			Foreground(lipgloss.Color("#ffffff")).
+			Background(lipgloss.Color("#2e7d32")).
+			Bold(true).
+			Render(text)
 	}
 	errStr := fmt.Sprintf("⚠️ Error: %v | Press %s to retry, Esc to dismiss", m.err, m.keyHint(groupList, "refresh"))
 	if isAuthError(m.err) {
@@ -371,8 +522,11 @@ func renderDiag(m *tuiModel) string {
 
 	m.diagVp.Width = max(20, m.width)
 	m.diagVp.Height = max(5, m.height-1)
-	m.diagVp.SetContent(content)
-	m.diagVp.GotoBottom()
+	if content != m.diagLastContent {
+		m.diagVp.SetContent(content)
+		m.diagVp.GotoBottom()
+		m.diagLastContent = content
+	}
 
 	// No frame, as for the folder tree: the panel is the screen.
 	panel := lipgloss.NewStyle().
@@ -393,9 +547,6 @@ func renderAttachmentDrawer(m *tuiModel) string {
 		return ""
 	}
 	width := m.width
-	if m.menuOpen {
-		width = m.width - 19
-	}
 	var lines []string
 	t := m.theme.Theme()
 
@@ -447,29 +598,4 @@ func renderAttachmentDrawer(m *tuiModel) string {
 		Render(statusText)
 
 	return lipgloss.JoinVertical(lipgloss.Bottom, drawerPanel, statusBar)
-}
-
-func renderMenu(m *tuiModel) string {
-	t := m.theme.Theme()
-	borderColor := t.Get(render.ColorBorder)
-	borderStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(borderColor))
-
-	var lines []string
-	lines = append(lines, " "+borderStyle.Render("┌────────────────┐"))
-	for i, item := range m.menuItems {
-		var line string
-		if i == m.menuCursor {
-			line = lipgloss.NewStyle().
-				Foreground(lipgloss.Color(t.Get(render.ColorHighlightFg))).
-				Bold(true).
-				Render(fmt.Sprintf(" > %-12s ", item))
-		} else {
-			line = lipgloss.NewStyle().
-				Foreground(lipgloss.Color(t.Get(render.ColorFg))).
-				Render(fmt.Sprintf("   %-12s ", item))
-		}
-		lines = append(lines, rowZone(frameBase, i, 0, " "+borderStyle.Render("│")+line+borderStyle.Render("│")))
-	}
-	lines = append(lines, " "+borderStyle.Render("└────────────────┘"))
-	return strings.Join(lines, "\n")
 }

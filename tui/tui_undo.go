@@ -3,13 +3,13 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sarielhp/feral/cache/cachedir"
-	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
@@ -61,6 +61,21 @@ type undoBatch struct {
 	// training is what a spam mark taught bogofilter about each message,
 	// which undo takes back once the message is out of the spam folder.
 	training map[email.ID]spam.Training
+	// flagged is each message's flag state before a flag change, set
+	// only on a flag batch: undo sets the flag back to it, message by
+	// message, and moves nothing.
+	flagged map[email.ID]bool
+	// folder is a flag batch's folder when the flag was set, the folder
+	// undoRefusal checks against the locked and read-only folders: a
+	// flag batch names no from/to, and the folder on screen when z is
+	// pressed need not be the one the messages are in.
+	folder string
+	// approvedSender and approvedAdded are a screener approval (y in the
+	// Screener view): the approved address, and whether that approval
+	// added it to approved_senders. Undo moves the messages back to the
+	// Screener folder and removes the approval only when it added it.
+	approvedSender string
+	approvedAdded  bool
 	// blocked says why this batch cannot be moved back, or is empty.
 	blocked string
 }
@@ -98,11 +113,14 @@ func (e undoEntry) title() string {
 type undoDoneMsg struct {
 	title string
 	err   error
+	// batches is what the undo reversed, for triage to step back onto a
+	// message restored into its folder.
+	batches []undoBatch
 }
 
-// newUndoBatch records that cl moved ids from to into from. An Outlook cache
-// that still keys messages by Graph's default IDs cannot be undone: those IDs
-// change with every move, so the ones recorded name nothing afterwards.
+// newUndoBatch records that cl moved ids from to into from. An account
+// whose IDs change on every move (an Outlook cache still keyed by Graph's
+// default IDs) cannot be undone: the IDs recorded name nothing afterwards.
 func newUndoBatch(cl mailclient.MailClient, from, to label.Folder, ids []email.ID) undoBatch {
 	b := undoBatch{client: cl, from: from, to: to, ids: ids}
 	if cl == nil || cl.Config() == nil {
@@ -110,7 +128,7 @@ func newUndoBatch(cl mailclient.MailClient, from, to label.Folder, ids []email.I
 	}
 	cfg := cl.Config()
 	b.account = string(cfg.SelectedAccount)
-	if cl.BackendType() == "outlook" && !meta.ImmutableIDs(cfg.AccountCache) {
+	if cl.Capabilities().IDsChangeOnMove {
 		b.blocked = "Outlook message IDs change on a move (utils cache outlook-ids keeps them)"
 	}
 	return b
@@ -179,7 +197,12 @@ func (m *tuiModel) reportUndoable(verb string, b *undoBatch) {
 func movedBatches(batches []undoBatch) []undoBatch {
 	kept := batches[:0:0]
 	for _, b := range batches {
-		if len(b.ids) == 0 || (b.blocked == "" && strings.EqualFold(b.from.String(), b.to.String())) {
+		if len(b.ids) == 0 {
+			continue
+		}
+		// A flag batch names no folders, so from and to compare equal:
+		// it stands on its flagged map instead.
+		if len(b.flagged) == 0 && b.blocked == "" && strings.EqualFold(b.from.String(), b.to.String()) {
 			continue
 		}
 		kept = append(kept, b)
@@ -266,30 +289,56 @@ func (m *tuiModel) undoLast() (tea.Model, tea.Cmd) {
 				errs = append(errs, fmt.Errorf("%s: %w", b.account, err))
 			}
 		}
-		return undoDoneMsg{title: top.title(), err: errors.Join(errs...)}
+		return undoDoneMsg{title: top.title(), err: errors.Join(errs...), batches: top.batches}
 	}
 }
 
 func (m *tuiModel) undoStatus(text string) tea.Cmd {
 	m.saveStatus = text
 	m.saveStatusTime = time.Now()
-	return nil
+	// saveStatus is drawn nowhere on the list or in triage, so the
+	// notice is what the person actually sees.
+	return m.showNotice(text)
 }
 
 // undoRefusal says why the entry may not be undone now: undo is a server move,
 // refused as every other one is under --read-only, and refused into a folder
-// locked read-only since the action.
+// locked read-only since the action. A flag batch moves nothing and names no
+// destination, so its own folder is checked the same way: undoing a flag in a
+// folder locked since the flag is a server change in that folder.
 func (m *tuiModel) undoRefusal(e undoEntry) string {
 	if m.isAccountReadOnly() {
 		return "🔒 Read-Only Mode: nothing to undo on the server"
 	}
 	for _, b := range e.batches {
-		if m.lockedFolders[strings.ToLower(b.to.String())] {
-			return fmt.Sprintf("🔒 Folder %q is locked read-only; unlock it (L) to undo", b.to)
+		if why := m.undoFolderRefusal(b.account, b.to.String()); why != "" {
+			return why
 		}
-		if acc, err := cfg_g.Lookup(m.getAccounts(), b.account); err == nil && b.account != "" && acc.IsFolderReadOnly(b.to.String()) {
-			return fmt.Sprintf("🔒 %s:%s is read-only; nothing can be moved back into it", acc.Name, b.to)
+		if len(b.flagged) == 0 {
+			continue
 		}
+		folder := b.folder
+		if folder == "" {
+			folder = b.from.String()
+		}
+		if folder == "" {
+			folder = m.currentF
+		}
+		if why := m.undoFolderRefusal(b.account, folder); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
+// undoFolderRefusal is why undo may not act in folder on account: the folder
+// is locked in this session, or read-only in the account's config.
+func (m *tuiModel) undoFolderRefusal(account, folder string) string {
+	if folder != "" && m.lockedFolders[strings.ToLower(folder)] {
+		return fmt.Sprintf("🔒 Folder %q is locked read-only; unlock it (L) to undo", folder)
+	}
+	if acc, err := cfg_g.Lookup(m.getAccounts(), account); err == nil && account != "" && folder != "" && acc.IsFolderReadOnly(folder) {
+		return fmt.Sprintf("🔒 %s:%s is read-only; nothing can be moved back into it", acc.Name, folder)
 	}
 	return ""
 }
@@ -309,10 +358,59 @@ func (m *tuiModel) reverseBatch(b undoBatch) error {
 	if cl == nil {
 		return errors.New("no client for the account")
 	}
-	if err := cl.MoveEmail(b.ids, b.from, b.to); err != nil {
-		return fmt.Errorf("moving back to %s: %w", b.to, err)
+	if len(b.flagged) > 0 {
+		return reverseFlagBatch(cl, b)
+	}
+	err := cl.MoveEmail(b.ids, b.from, b.to)
+	if err != nil {
+		// A partly accepted move back brought the accepted messages
+		// home: their overrides and training are restored for exactly
+		// those, and the refusal is reported beside them.
+		accepted := mailclient.AcceptedIDs(b.ids, err)
+		return errors.Join(
+			fmt.Errorf("moving back to %s: %w", b.to, err),
+			restoreOverrides(cl, subsetByID(b.overrides, accepted)),
+			untrainSpam(cl, subsetByID(b.training, accepted)))
+	}
+	if err := unapproveBatch(cl, b); err != nil {
+		return err
 	}
 	return errors.Join(restoreOverrides(cl, b.overrides), untrainSpam(cl, b.training))
+}
+
+// unapproveBatch takes back a screener approval undo is reversing, once
+// its messages are back in the Screener folder: the address leaves
+// approved_senders only when the approval being undone added it.
+func unapproveBatch(cl mailclient.MailClient, b undoBatch) error {
+	if b.approvedSender == "" || !b.approvedAdded || cl.Config() == nil {
+		return nil
+	}
+	if _, err := removeApprovedSender(cl.Config(), b.approvedSender); err != nil {
+		return fmt.Errorf("moved back, but approved sender %s was not removed: %w", b.approvedSender, err)
+	}
+	return nil
+}
+
+// reverseFlagBatch sets the flag back to what each message had before
+// the flag change undo is reversing, one SetFlagged per direction.
+func reverseFlagBatch(cl mailclient.MailClient, b undoBatch) error {
+	var errs []error
+	for _, want := range []bool{false, true} {
+		var ids []email.ID
+		for _, id := range b.ids {
+			if prev, ok := b.flagged[id]; ok && prev == want {
+				ids = append(ids, id)
+			}
+		}
+		slices.Sort(ids)
+		if len(ids) == 0 {
+			continue
+		}
+		if err := cl.SetFlagged(ids, want); err != nil {
+			errs = append(errs, fmt.Errorf("restoring the flag on %d message(s): %w", len(ids), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // untrainSpam takes back what a spam mark taught bogofilter about each
@@ -339,6 +437,21 @@ func untrainSpam(cl mailclient.MailClient, training map[email.ID]spam.Training) 
 		return fmt.Errorf("moved back, but the spam filter keeps its training: %w", err)
 	}
 	return nil
+}
+
+// subsetByID is in restricted to ids: what a partly accepted undo restored
+// for exactly the messages that came back.
+func subsetByID[V any](in map[email.ID]V, ids []email.ID) map[email.ID]V {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[email.ID]V, len(ids))
+	for _, id := range ids {
+		if v, ok := in[id]; ok {
+			out[id] = v
+		}
+	}
+	return out
 }
 
 // restoreOverrides downloads each message back into the cache -- the action
@@ -375,8 +488,19 @@ func (m *tuiModel) handleUndoDone(msg undoDoneMsg) (tea.Model, tea.Cmd) {
 		m.saveStatus = "Undone: " + msg.title
 		m.saveStatusTime = time.Now()
 	}
+	if m.screener != nil && m.screener.open {
+		if msg.err == nil {
+			m.screener.groups = m.screenerGroupsFromCache(m.screener.folder)
+			m.screener.clampCursor()
+		}
+		return m, nil
+	}
 	if m.currentF == "" || isSearchView(m.currentF) || isVirtualView(m.currentF) {
 		return m, nil
+	}
+	if msg.err == nil {
+		// An undo with nothing restored here clears any earlier name.
+		m.triageRestoreID = m.triageRestoreAfterUndo(msg.batches)
 	}
 	return m, m.loadEmailsCmd(m.currentF)
 }

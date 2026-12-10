@@ -183,6 +183,11 @@ func TestJMAPClient_InitConfiguresHTTPTimeout(t *testing.T) {
 	if client.client.HttpClient.Timeout != 60*time.Second {
 		t.Errorf("expected 60s timeout, got %v", client.client.HttpClient.Timeout)
 	}
+	// The fault tests build their client with problemTransport by hand; this
+	// is what proves production gets it too.
+	if _, ok := client.client.HttpClient.Transport.(problemTransport); !ok {
+		t.Errorf("init left the transport %T unwrapped; a non-problem JSON error would read as empty", client.client.HttpClient.Transport)
+	}
 }
 
 func TestJMAPClient_GetMailboxID_ExactAndCaseInsensitive(t *testing.T) {

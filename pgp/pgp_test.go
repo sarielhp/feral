@@ -460,11 +460,11 @@ func TestProtectHidesTheKeysOfBccRecipients(t *testing.T) {
 // "est@example.com" finds the key of test@example.com.
 func TestRecipientsMatchExactly(t *testing.T) {
 	keyring(t)
-	if HasPublicKey(context.Background(), "est@example.com") {
-		t.Fatal("a substring of an address matched a key")
+	if has, err := HasPublicKey(context.Background(), "est@example.com"); err != nil || has {
+		t.Fatalf("a substring of an address matched a key (has=%v, err=%v)", has, err)
 	}
-	if !HasPublicKey(context.Background(), "Test <test@example.com>") {
-		t.Fatal("the exact address did not match its key")
+	if has, err := HasPublicKey(context.Background(), "Test <test@example.com>"); err != nil || !has {
+		t.Fatalf("the exact address did not match its key (has=%v, err=%v)", has, err)
 	}
 	if got := recipientSpec("0xDEADBEEF"); got != "0xDEADBEEF" {
 		t.Errorf("recipientSpec(key id) = %q, want it untouched", got)

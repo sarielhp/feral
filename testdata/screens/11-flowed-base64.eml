@@ -1,0 +1,13 @@
+Date: Tue, 24 Nov 2026 09:00:00 +0000
+MIME-Version: 1.0
+Message-ID: <11-flowed-base64@screens.example>
+From: Ann <ann@example.com>
+To: bob@example.org
+Subject: format=flowed
+Content-Type: text/plain; charset=utf-8; format=flowed
+Content-Transfer-Encoding: base64
+
+VGhpcyBwYXJhZ3JhcGggaXMgc2VudCBhcyBmb3JtYXQ9Zmxvd2VkIHNvIHRo
+ZSBsaW5lcyBlbmQgd2l0aCBhIHNwYWNlIAphbmQgc2hvdWxkIGJlIGpvaW5l
+ZCBiYWNrIGludG8gb25lIHBhcmFncmFwaCBieSBhIHJlYWRlciB0aGF0IApo
+b25vdXJzIHRoZSBmb3JtYXQuCgpTZWNvbmQgcGFyYWdyYXBoLgo=

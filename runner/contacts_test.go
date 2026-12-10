@@ -10,6 +10,7 @@ import (
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
+	"github.com/sarielhp/feral/ui"
 )
 
 func TestContactService_Path(t *testing.T) {
@@ -157,5 +158,98 @@ func TestContactService_SuggestAndPurge(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "Bob Spammer") {
 		t.Errorf("expected Bob Spammer to be purged, got:\n%s", out.String())
+	}
+}
+
+func TestContactService_LookupFindsHarvestedAndNotesTheCap(t *testing.T) {
+	// CacheRoot too: an empty one makes DefaultHistoryPath the user's real cache.
+	tmp := t.TempDir()
+	cfg := &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: tmp, CacheRoot: tmp}}
+	book := contacts.NewBook()
+	book.Contacts = append(book.Contacts,
+		contacts.Contact{Name: "Dror Book", Emails: []string{"book@example.org"}, Aliases: []string{"dror"}})
+	if err := contacts.SaveBook(contacts.DefaultPath(cfg), book); err != nil {
+		t.Fatalf("SaveBook: %v", err)
+	}
+	hist := contacts.NewHistoryBook()
+	hist.Entries = append(hist.Entries,
+		contacts.ScoredContact{Contact: contacts.Contact{Name: "Dror Mail", Emails: []string{"mail@example.org"}}, Frequency: 3})
+	if err := contacts.SaveHistory(contacts.DefaultHistoryPath(cfg), hist); err != nil {
+		t.Fatalf("SaveHistory: %v", err)
+	}
+
+	var out, status bytes.Buffer
+	svc := ContactService{Out: &out, Rep: ui.NewTerminalReporter(&status)}
+	if err := svc.Lookup(cfg, "dror", 0); err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	if !strings.Contains(out.String(), "Dror Book") || !strings.Contains(out.String(), "mail@example.org") {
+		t.Errorf("want the book contact and the harvested address, got:\n%s", out.String())
+	}
+	if status.Len() != 0 {
+		t.Errorf("nothing hidden, yet a note: %q", status.String())
+	}
+
+	out.Reset()
+	if err := svc.Lookup(cfg, "dror", 1); err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	if !strings.Contains(out.String(), "Dror Book") || strings.Contains(out.String(), "Dror Mail") {
+		t.Errorf("limit 1 should show only the exact alias, got:\n%s", out.String())
+	}
+	if !strings.Contains(status.String(), "1 of 2 matches shown") || strings.Contains(out.String(), "matches shown") {
+		t.Errorf("want the cap note on the status channel only; status %q", status.String())
+	}
+
+	out.Reset()
+	if err := svc.Lookup(cfg, "nobody", 10); err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	if !strings.Contains(out.String(), `No contacts match "nobody".`) {
+		t.Errorf("want the no-match line, got %q", out.String())
+	}
+}
+
+func TestContactService_CheckFixSavesOnlyWhenAllowed(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: tmp, CacheRoot: tmp}}
+	book := contacts.NewBook()
+	book.Contacts = append(book.Contacts, contacts.Contact{ID: "mutt:jo", Name: "Jo <jo@example.org>",
+		Emails: []string{"jo@example.org"}, Nicknames: []string{"jo"}, Source: "mutt"})
+	path := contacts.DefaultPath(cfg)
+	if err := contacts.SaveBook(path, book); err != nil {
+		t.Fatalf("SaveBook: %v", err)
+	}
+	name := func() string {
+		b, err := contacts.LoadBook(path)
+		if err != nil {
+			t.Fatalf("LoadBook: %v", err)
+		}
+		return b.Contacts[0].Name
+	}
+
+	var out bytes.Buffer
+	svc := ContactService{Out: &out}
+	for _, run := range []struct {
+		readOnly, dryRun, fix bool
+	}{{fix: false}, {readOnly: true, fix: true}, {dryRun: true, fix: true}} {
+		cfg.ReadOnly, cfg.DryRun = run.readOnly, run.dryRun
+		if err := svc.Check(cfg, run.fix); err != nil {
+			t.Fatalf("Check %+v: %v", run, err)
+		}
+		if name() != "Jo <jo@example.org>" {
+			t.Fatalf("Check %+v saved the book", run)
+		}
+	}
+	if !strings.Contains(out.String(), `would:   name it "Jo"`) {
+		t.Errorf("want the preview, got:\n%s", out.String())
+	}
+
+	cfg.ReadOnly, cfg.DryRun = false, false
+	if err := svc.Check(cfg, true); err != nil {
+		t.Fatalf("Check --fix: %v", err)
+	}
+	if name() != "Jo" {
+		t.Errorf("after --fix the name is %q", name())
 	}
 }

@@ -19,7 +19,7 @@ func msgSnoozeCmd(session *Session) clihelp.Command {
 		Title:       "msg snooze [flags] [<message-id>...]",
 		Description: "Hide messages until a time, then return them.",
 		LongDescription: "msg snooze --until <time> moves messages into a Snoozed folder on their account, created " +
-			"the first time, and records when each is due in snooze.json in the download directory (H, for hide until, in the TUI, " +
+			"the first time (Snoozed by feral where the server runs a Snoozed folder of its own, as Fastmail does), and records when each is due in snooze.json in the download directory (H, for hide until, in the TUI, " +
 			"on the list or an open message, does the same for that message). When the time " +
 			"comes a watcher puts it back in the inbox, unread: feral watch, or the one the TUI runs while it is open. " +
 			"With neither running the message waits; msg snooze --wake brings back " +
@@ -105,9 +105,13 @@ func runSnoozeUntil(session *Session, refs []string) error {
 	}
 	out := session.out()
 	if dryRun {
+		folder, nameErr := snooze.FolderNameFor(client)
+		if nameErr != nil {
+			return nameErr
+		}
 		for _, item := range items {
 			fmt.Fprintf(out, "[DRY-RUN] Would snooze %s from %s to %s until %s: %s\n",
-				email.ComputeShortID(item.ID), item.Folder, snooze.FolderName, localTime(until), item.Subject)
+				email.ComputeShortID(item.ID), item.Folder, folder, localTime(until), item.Subject)
 		}
 		return nil
 	}
@@ -190,7 +194,7 @@ func runSnoozeList(session *Session) error {
 		if e.Due(now) {
 			until = "due " + until
 		}
-		fmt.Fprintf(out, "%s  %-12s  %-20s  %-14s  %s\n", email.ComputeShortID(e.ID), truncateField(e.Account, 12),
+		fmt.Fprintf(out, "%s  %s  %-20s  %s  %s\n", email.ComputeShortID(e.ID), truncateField(e.Account, 12),
 			until, truncateField(e.FromFolder, 14), e.Subject)
 	}
 	return nil

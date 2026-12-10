@@ -29,6 +29,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 )
 
 // Compact is what the index remembers about one message: the date it was
@@ -54,6 +55,13 @@ const (
 	flagHasICS
 	// FlagScanned says Checks, BogoScore and Stamp hold evidence.
 	FlagScanned
+	// FlagFlagged says the message carries the server-side star/flag.
+	// It rides the existing version 3 Flags byte -- the payload did not
+	// grow -- so a record written by a build that predates it reads
+	// back unchanged, its unknown bit ignored (and preserved: the byte
+	// is carried whole through every rewrite except the v1/v2
+	// conversion, which never held it). No format version bump.
+	FlagFlagged
 )
 
 // The user's decision about a message.
@@ -308,8 +316,18 @@ func AppendToFile(path string, id string, c Compact) error {
 	if err != nil {
 		return fmt.Errorf("open message_info: %w", err)
 	}
-	defer f.Close()
-	return WriteOne(f, id, c)
+	if err := WriteOne(f, id, c); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync message_info: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close message_info: %w", err)
+	}
+	return nil
 }
 
 // AppendBatchToFile appends every entry to the log at path in one buffered
@@ -323,14 +341,25 @@ func AppendBatchToFile(path string, entries []Entry) error {
 	if err != nil {
 		return fmt.Errorf("open message_info: %w", err)
 	}
-	defer f.Close()
 	bw := bufio.NewWriterSize(f, 64*1024)
 	for _, e := range entries {
 		if err := WriteOne(bw, e.ID, e.Compact); err != nil {
+			_ = f.Close()
 			return err
 		}
 	}
-	return bw.Flush()
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync message_info: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close message_info: %w", err)
+	}
+	return nil
 }
 
 // ReadFileStats reads the index at path and says what its log holds. On
@@ -370,12 +399,16 @@ func ReadFromFile(path string) (map[string]Compact, error) {
 // over it. Writing to a temp file in the same directory and renaming means the
 // old contents stay intact until the new file is complete.
 func RewriteFile(path string, entries map[string]Compact) error {
-	tmpPath := fmt.Sprintf("%s.tmp-%d", path, os.Getpid())
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create message_info temp: %w", err)
 	}
+	tmpPath := f.Name()
 	cleanup := func() { _ = f.Close(); _ = os.Remove(tmpPath) }
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod message_info temp: %w", err)
+	}
 	bw := bufio.NewWriterSize(f, 64*1024)
 	for id, c := range entries {
 		if err := WriteOne(bw, id, c); err != nil {

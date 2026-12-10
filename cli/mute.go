@@ -97,6 +97,9 @@ func muteByIDs(session *Session, ids []string) error {
 		if err != nil {
 			return err
 		}
+		if acc.RefusesChanges() && !session.Config.DryRun {
+			return fmt.Errorf("msg mute refused: account %s is read-only", acc.Name)
+		}
 		thread, err := mute.ThreadOf(cached, time.Now())
 		if err != nil {
 			return fmt.Errorf("message %s: %w", ref, err)
@@ -162,17 +165,7 @@ func editMuted(session *Session, acc cfg_acc.AccountConfig, change func(*mute.Li
 	if err != nil {
 		return false, err
 	}
-	list, err := mute.Load(path)
-	if err != nil {
-		return false, err
-	}
-	if !change(list) {
-		return false, nil
-	}
-	if session.Config.DryRun {
-		return true, nil
-	}
-	return true, list.Save(path)
+	return mute.Update(path, session.Config.DryRun, change)
 }
 
 // reportMuteChange says what a mute or unmute did, or under --dry-run what

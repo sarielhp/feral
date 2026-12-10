@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/fileformat"
+	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
 )
 
@@ -34,7 +36,8 @@ func newClient(t *testing.T, root, account string) *mailclient.MockMailClient {
 			SelectedAccount: cfg_g.AccountName(account),
 			AccountCache:    cachedir.ForAccount(root, account),
 		},
-		BackendTypeVal: "jmap",
+		BackendTypeVal:  "jmap",
+		CapabilitiesVal: mailclient.Capabilities{FoldersHaveRoles: true},
 	}
 }
 
@@ -110,6 +113,55 @@ func TestSnoozeUsesExistingFolderInAnyCase(t *testing.T) {
 	}
 }
 
+// Fastmail's Snoozed mailbox has the JMAP role "snoozed": it belongs to the
+// server's own snooze, so feral's waits in a folder of its own beside it. A
+// Snoozed folder with no role is the user's, or feral's, and is used.
+func TestSnoozeAvoidsTheServersOwnSnoozedFolder(t *testing.T) {
+	cases := []struct {
+		name, role, wantDest string
+		noRoles              bool
+		wantEnsured          []string
+		existingOwn          bool
+	}{
+		{name: "server's own", role: "snoozed", wantDest: OwnFolderName, wantEnsured: []string{OwnFolderName}},
+		{name: "server's own, ours exists", role: "snoozed", existingOwn: true, wantDest: OwnFolderName},
+		{name: "a plain folder", wantDest: FolderName},
+		// Only a backend whose folders carry roles is asked for them; a
+		// role in another backend's listing is never read.
+		{name: "folders carry no roles", role: "snoozed", noRoles: true, wantDest: FolderName},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			c := newClient(t, root, "work")
+			c.Labels = append(c.Labels, FolderName)
+			c.LabelItems = []label.Item{{Name: FolderName, FullName: FolderName, Role: tc.role}}
+			if tc.noRoles {
+				c.CapabilitiesVal = mailclient.Capabilities{}
+			}
+			if tc.existingOwn {
+				c.Labels = append(c.Labels, OwnFolderName)
+			}
+			if got, err := FolderNameFor(c); err != nil || got != tc.wantDest {
+				t.Errorf("FolderNameFor = %q, %v; want %q", got, err, tc.wantDest)
+			}
+			done, err := Snooze(c, request(root), []Item{{ID: "m1", Folder: "INBOX"}})
+			if err != nil || len(done) != 1 {
+				t.Fatalf("Snooze = %v, %v", done, err)
+			}
+			if !slices.Equal(c.EnsuredLabels, tc.wantEnsured) {
+				t.Errorf("ensured %v; want %v", c.EnsuredLabels, tc.wantEnsured)
+			}
+			if dest := c.MovedEmails[0].DestLabel; dest != tc.wantDest {
+				t.Errorf("moved to %q; want %q", dest, tc.wantDest)
+			}
+			if got := load(t, root)[0].Folder; got != tc.wantDest {
+				t.Errorf("recorded folder %q; want %q, so waking looks where it waits", got, tc.wantDest)
+			}
+		})
+	}
+}
+
 func TestSnoozeFailedMoveLeavesNoRecord(t *testing.T) {
 	root := t.TempDir()
 	c := newClient(t, root, "work")
@@ -137,8 +189,10 @@ func TestSnoozeRefusesBeforeMoving(t *testing.T) {
 		},
 		"read-only": func(_ *testing.T, _ string, c *mailclient.MockMailClient, _ *Request) { c.Cfg.ReadOnly = true },
 		"dry-run":   func(_ *testing.T, _ string, c *mailclient.MockMailClient, _ *Request) { c.Cfg.DryRun = true },
-		"mbox":      func(_ *testing.T, _ string, c *mailclient.MockMailClient, _ *Request) { c.BackendTypeVal = "mbox" },
-		"past":      func(_ *testing.T, _ string, _ *mailclient.MockMailClient, req *Request) { req.Until = t0 },
+		"single folder": func(_ *testing.T, _ string, c *mailclient.MockMailClient, _ *Request) {
+			c.CapabilitiesVal = mailclient.Capabilities{SingleFolder: true}
+		},
+		"past": func(_ *testing.T, _ string, _ *mailclient.MockMailClient, req *Request) { req.Until = t0 },
 		"no account": func(_ *testing.T, _ string, _ *mailclient.MockMailClient, req *Request) {
 			req.Account = ""
 		},
@@ -160,6 +214,8 @@ func TestSnoozeRefusesBeforeMoving(t *testing.T) {
 			setup(t, root, c, &req)
 			if _, err := Snooze(c, req, []Item{{ID: "m1", Folder: "INBOX"}}); err == nil {
 				t.Fatal("snoozed; want a refusal")
+			} else if name == "single folder" && err.Error() != "an mbox account has only its inbox; there is nowhere to snooze a message to" {
+				t.Errorf("single folder: err = %q, want the mbox wording", err)
 			}
 			if len(c.MovedEmails) != 0 || len(c.EnsuredLabels) != 0 {
 				t.Errorf("moved %+v, created %v before refusing", c.MovedEmails, c.EnsuredLabels)
@@ -378,5 +434,26 @@ func TestSelect(t *testing.T) {
 func TestPathIsInDownloadDir(t *testing.T) {
 	if got := Path("/d"); got != filepath.Join("/d", "snooze.json") {
 		t.Errorf("Path = %s", got)
+	}
+}
+
+func TestRemoveIfUntilPreservesResnoozedEntry(t *testing.T) {
+	root := t.TempDir()
+	resnoozed := t0.Add(24 * time.Hour)
+	seed(t, root, Entry{Account: "work", ID: "m1", Until: resnoozed, Folder: FolderName, FromFolder: "INBOX"})
+
+	if err := RemoveIfUntil(root, "work", "m1", t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got := load(t, root)
+	if len(got) != 1 || !got[0].Until.Equal(resnoozed) {
+		t.Fatalf("mismatched Until removed re-snoozed entry: %+v", got)
+	}
+
+	if err := RemoveIfUntil(root, "work", "m1", resnoozed); err != nil {
+		t.Fatal(err)
+	}
+	if got = load(t, root); len(got) != 0 {
+		t.Fatalf("matching Until left entry behind: %+v", got)
 	}
 }

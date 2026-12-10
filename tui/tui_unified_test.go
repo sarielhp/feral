@@ -15,6 +15,7 @@ import (
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/tui/render"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -389,5 +390,43 @@ func TestUnifiedInboxRecountedWhenTreeOpens(t *testing.T) {
 	tree := res.(*tuiModel).globalTree
 	if len(tree) != 1 || tree[0].MessagesTotal != 2 || tree[0].MessagesUnread != 2 {
 		t.Errorf("after opening the tree: %+v, want All Inboxes with 2 unread of 2", tree)
+	}
+}
+
+// Before every account's inbox has been cached, the unified count is
+// only the cached accounts' partial sum: the tree must show "(…)"
+// until it is known, never that partial number as the total. Once the
+// last account is cached, opening the tree shows the real count.
+func TestUnifiedInbox_ShowsEllipsisUntilEveryAccountCached(t *testing.T) {
+	tmpDir := t.TempDir()
+	acc1 := cfg_acc.AccountConfig{Name: "Personal", Type: "gmail"}
+	acc2 := cfg_acc.AccountConfig{Name: "Work", Type: "outlook"}
+	cfg := &cfg_g.Config{
+		Paths:    cfg_g.Paths{ConfigDir: tmpDir, CacheRoot: tmpDir},
+		Accounts: []cfg_acc.AccountConfig{acc1, acc2},
+	}
+	if err := folderindex.ReplaceAll(cfg.AccountCacheFor(acc1), "INBOX", []email.ID{"p1", "p2", "p3"}); err != nil {
+		t.Fatal(err)
+	}
+	m := &tuiModel{cfg: cfg, currentF: "INBOX"}
+	m.globalTree = label.BuildLabelTree(m.unifiedInboxItems())
+
+	line := func() string {
+		entries := label.FlattenTree(m.globalTree)
+		if len(entries) != 1 {
+			t.Fatalf("tree entries = %+v, want the All Inboxes row", entries)
+		}
+		return email.StripEscapeSequences(render.MakeLabelLine(entries[0], false, render.NewDefaultTheme(), 40))
+	}
+	if got := line(); !strings.Contains(got, "All Inboxes (…)") || strings.Contains(got, "(3/3)") {
+		t.Errorf("before Work is cached the tree line = %q, want 'All Inboxes (…)' and no partial count", got)
+	}
+
+	if err := folderindex.ReplaceAll(cfg.AccountCacheFor(acc2), "INBOX", []email.ID{"w1", "w2"}); err != nil {
+		t.Fatal(err)
+	}
+	m.refreshUnifiedCounts()
+	if got := line(); !strings.Contains(got, "All Inboxes (5/5)") {
+		t.Errorf("after Work is cached the tree line = %q, want the unified 'All Inboxes (5/5)'", got)
 	}
 }

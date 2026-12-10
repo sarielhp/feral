@@ -15,6 +15,7 @@ type SummaryJSON struct {
 	Folder        string    `json:"folder,omitempty"`
 	IsRead        bool      `json:"is_read"`
 	IsReplied     bool      `json:"is_replied"`
+	IsFlagged     bool      `json:"is_flagged"`
 	HasAttachment bool      `json:"has_attachment"`
 	HasICS        bool      `json:"has_ics"`
 	IsSpam        bool      `json:"is_spam"`
@@ -35,6 +36,7 @@ func ToSummaryJSON(e Email, folder string) SummaryJSON {
 		Folder:        folder,
 		IsRead:        e.IsRead,
 		IsReplied:     e.IsReplied,
+		IsFlagged:     e.Flagged,
 		HasAttachment: e.HasAttachment,
 		HasICS:        e.HasICS,
 		IsSpam:        e.IsSpam,

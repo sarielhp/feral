@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -94,9 +93,10 @@ func TestSnoozeKeyRefusedReadOnly(t *testing.T) {
 	if cmd := press(m, "H"); cmd != nil || m.inSnoozePrompt {
 		t.Fatal("H opened the snooze prompt under --read-only")
 	}
-	if !m.showError || len(mock.MovedEmails) != 0 || len(snoozeRecord(t, root)) != 0 {
-		t.Errorf("read-only H: error shown %v, moves %v", m.showError, mock.MovedEmails)
+	if len(mock.MovedEmails) != 0 || len(snoozeRecord(t, root)) != 0 {
+		t.Errorf("read-only H moved %v", mock.MovedEmails)
 	}
+	assertReadOnlyNotice(t, m, "Simulated: would snooze 1 message — nothing changed")
 }
 
 // H on a message already in Snoozed changes its time and moves nothing, so
@@ -131,9 +131,10 @@ func TestSnoozeKeyDryRunReports(t *testing.T) {
 	m.eIdx, m.selectedID, m.mode = 0, "snz-dry", modeIndex
 
 	press(m, "H")
-	if m.inSnoozePrompt || !m.showError || m.err == nil || !strings.Contains(m.err.Error(), "dry-run") {
-		t.Fatalf("prompt %v, error %v; want a dry-run report", m.inSnoozePrompt, m.err)
+	if m.inSnoozePrompt {
+		t.Fatalf("prompt opened under --dry-run")
 	}
+	assertReadOnlyNotice(t, m, "Simulated: would snooze 1 message — nothing changed")
 	if len(mock.MovedEmails) != 0 || len(snoozeRecord(t, root)) != 0 {
 		t.Errorf("dry-run moved %+v", mock.MovedEmails)
 	}

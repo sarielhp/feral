@@ -1,0 +1,28 @@
+Date: Tue, 24 Nov 2026 09:00:00 +0000
+MIME-Version: 1.0
+Message-ID: <09-invitation@screens.example>
+From: Calendar <cal@example.com>
+To: ann@example.com
+Subject: Invitation: Design review
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+You are invited.
+--b
+Content-Type: text/calendar; method=REQUEST; charset=utf-8
+
+BEGIN:VCALENDAR
+VERSION:2.0
+METHOD:REQUEST
+BEGIN:VEVENT
+UID:design-1@example.com
+SUMMARY:Design review with a long summary that wraps across the card
+DTSTART:20261201T150000Z
+DTEND:20261201T160000Z
+LOCATION:Room 4.12, Building C, far corridor far corridor far corridor far corridor far corridor 
+ORGANIZER;CN=Cal:mailto:cal@example.com
+END:VEVENT
+END:VCALENDAR
+--b--

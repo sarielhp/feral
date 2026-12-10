@@ -9,6 +9,7 @@ import (
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/followup"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/last"
 	"github.com/sarielhp/feral/mailclient"
@@ -133,6 +134,11 @@ type AccountOps interface {
 	// that has none.
 	TokenPath(configDir string, acc cfg_acc.AccountConfig) (string, error)
 
+	// TokenFiles are the paths in configDir the account's token may be under,
+	// current and legacy, each with its ".prev" copy; nil for a backend with no
+	// token. Computing them writes nothing.
+	TokenFiles(configDir string, acc cfg_acc.AccountConfig) []string
+
 	// OpenMbox builds a read-only client over a local mbox file, caching into
 	// cacheDir.
 	OpenMbox(config *cfg_g.Config, mboxPath string, cacheDir cachedir.Account) (mailclient.MailClient, error)
@@ -178,6 +184,8 @@ type TUILauncher interface {
 type ContactOps interface {
 	List(config *cfg_g.Config, filter string) error
 	Search(config *cfg_g.Config, query string) error
+	Lookup(config *cfg_g.Config, query string, limit int) error
+	Check(config *cfg_g.Config, fix bool) error
 	ImportMutt(config *cfg_g.Config, customPath string) error
 	SyncGoogle(config *cfg_g.Config, accountName string) error
 	Path(config *cfg_g.Config) error
@@ -272,6 +280,8 @@ type OutboxOps interface {
 	List(config *cfg_g.Config) ([]outbox.Entry, error)
 	Flush(config *cfg_g.Config) ([]outbox.FlushResult, error)
 	Remove(config *cfg_g.Config, id string) error
+	// Release returns a held entry to be sent by the next flush.
+	Release(config *cfg_g.Config, id string) error
 }
 
 // SnoozeOps hides messages until a time and lists, wakes or forgets them.
@@ -288,6 +298,17 @@ type SnoozeOps interface {
 	Wake(config *cfg_g.Config, refs []string) ([]snooze.Entry, error)
 	// Forget drops the selected records and moves nothing.
 	Forget(config *cfg_g.Config, refs []string) ([]snooze.Entry, error)
+}
+
+// FollowupOps records, lists and forgets follow-up reminders on mail
+// the user sent.
+type FollowupOps interface {
+	// Record records a reminder on the message ref names, due when.
+	Record(config *cfg_g.Config, client mailclient.MailClient, ref string, due time.Time) (followup.Entry, error)
+	// List returns every follow-up reminder, the soonest due first.
+	List(config *cfg_g.Config) ([]followup.Entry, error)
+	// Forget drops the reminders refs name and moves nothing.
+	Forget(config *cfg_g.Config, refs []string) ([]followup.Entry, error)
 }
 
 // WatchOps runs the background mail watcher.
@@ -317,6 +338,7 @@ type Deps struct {
 	Outbox   OutboxOps
 	Watch    WatchOps
 	Snooze   SnoozeOps
+	Followup FollowupOps
 }
 
 // One stub per interface, rather than one type implementing all of them:
@@ -423,6 +445,8 @@ func (noCalendar) Week(*cfg_g.Config, ...int) error                  { return Er
 
 type noAccounts struct{}
 
+func (noAccounts) TokenFiles(string, cfg_acc.AccountConfig) []string { return nil }
+
 func (noAccounts) TokenPath(string, cfg_acc.AccountConfig) (string, error) {
 	return "", ErrNotConfigured
 }
@@ -455,16 +479,18 @@ func (noTUI) DefaultKeys() ([]byte, error) { return nil, ErrNotConfigured }
 
 type noContacts struct{}
 
-func (noContacts) List(*cfg_g.Config, string) error       { return ErrNotConfigured }
-func (noContacts) Search(*cfg_g.Config, string) error     { return ErrNotConfigured }
-func (noContacts) ImportMutt(*cfg_g.Config, string) error { return ErrNotConfigured }
-func (noContacts) SyncGoogle(*cfg_g.Config, string) error { return ErrNotConfigured }
-func (noContacts) Path(*cfg_g.Config) error               { return ErrNotConfigured }
-func (noContacts) Suggest(*cfg_g.Config, string) error    { return ErrNotConfigured }
-func (noContacts) Harvest(*cfg_g.Config) error            { return ErrNotConfigured }
-func (noContacts) Purge(*cfg_g.Config, string) error      { return ErrNotConfigured }
-func (noContacts) Pick(*cfg_g.Config, PickOptions) error  { return ErrNotConfigured }
-func (noContacts) Manage(*cfg_g.Config) error             { return ErrNotConfigured }
+func (noContacts) List(*cfg_g.Config, string) error        { return ErrNotConfigured }
+func (noContacts) Search(*cfg_g.Config, string) error      { return ErrNotConfigured }
+func (noContacts) Lookup(*cfg_g.Config, string, int) error { return ErrNotConfigured }
+func (noContacts) Check(*cfg_g.Config, bool) error         { return ErrNotConfigured }
+func (noContacts) ImportMutt(*cfg_g.Config, string) error  { return ErrNotConfigured }
+func (noContacts) SyncGoogle(*cfg_g.Config, string) error  { return ErrNotConfigured }
+func (noContacts) Path(*cfg_g.Config) error                { return ErrNotConfigured }
+func (noContacts) Suggest(*cfg_g.Config, string) error     { return ErrNotConfigured }
+func (noContacts) Harvest(*cfg_g.Config) error             { return ErrNotConfigured }
+func (noContacts) Purge(*cfg_g.Config, string) error       { return ErrNotConfigured }
+func (noContacts) Pick(*cfg_g.Config, PickOptions) error   { return ErrNotConfigured }
+func (noContacts) Manage(*cfg_g.Config) error              { return ErrNotConfigured }
 
 // Accessors. Each substitutes the stub for an unbound dependency, so the 41
 // scattered nil checks this replaces live in one place.
@@ -567,6 +593,7 @@ type noOutbox struct{}
 func (noOutbox) List(*cfg_g.Config) ([]outbox.Entry, error)        { return nil, ErrNotConfigured }
 func (noOutbox) Flush(*cfg_g.Config) ([]outbox.FlushResult, error) { return nil, ErrNotConfigured }
 func (noOutbox) Remove(*cfg_g.Config, string) error                { return ErrNotConfigured }
+func (noOutbox) Release(*cfg_g.Config, string) error               { return ErrNotConfigured }
 
 type noWatch struct{}
 
@@ -621,4 +648,23 @@ func (s *Session) snoozer() SnoozeOps {
 		return noSnooze{}
 	}
 	return s.Deps.Snooze
+}
+
+type noFollowup struct{}
+
+func (noFollowup) Record(*cfg_g.Config, mailclient.MailClient, string, time.Time) (followup.Entry, error) {
+	return followup.Entry{}, ErrNotConfigured
+}
+
+func (noFollowup) List(*cfg_g.Config) ([]followup.Entry, error) { return nil, ErrNotConfigured }
+
+func (noFollowup) Forget(*cfg_g.Config, []string) ([]followup.Entry, error) {
+	return nil, ErrNotConfigured
+}
+
+func (s *Session) followuper() FollowupOps {
+	if s.Deps.Followup == nil {
+		return noFollowup{}
+	}
+	return s.Deps.Followup
 }

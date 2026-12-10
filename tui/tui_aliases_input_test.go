@@ -51,7 +51,7 @@ func TestAliasBrowser_F1InCompose(t *testing.T) {
 		t.Fatal("F6 did not open the browser from compose")
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyF1})
-	if !m.showHelp || helpSections[m.helpSection].name != "Contacts" {
+	if !m.showHelp || helpScreens[m.helpSection].name != "Contacts" {
 		t.Fatalf("help = %v on section %d", m.showHelp, m.helpSection)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyF1})

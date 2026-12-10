@@ -1,6 +1,7 @@
 package jmap
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -51,6 +52,9 @@ func (f rawFetcher) FetchRawBatch(
 	yield func(id mailemail.ID, raw []byte) error,
 ) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := f.client.initContext(ctx); err != nil {
 		return err
 	}
 	details, err := f.client.fetchEmailDetailsContext(ctx, toJmapIDs(msgIDs), []string{"id", "blobId"})
@@ -128,6 +132,10 @@ func (f rawFetcher) downloadBlobs(
 					slog.Warn("JMAP blob download returned empty body", slog.String("id", idStr))
 					continue
 				}
+				if !startsWithHeaderField(raw) {
+					slog.Warn("JMAP blob download is not a message", slog.String("id", idStr))
+					continue
+				}
 
 				yieldMu.Lock()
 				if firstErr == nil {
@@ -145,7 +153,7 @@ func (f rawFetcher) downloadBlobs(
 
 // newMessageStore returns a read-through store over this account's cache.
 func (c *client) newMessageStore() *msgstore.Store {
-	store := msgstore.New(c.config.AccountCache, rawFetcher{client: c})
+	store := msgstore.New(c.config.CacheDir(), rawFetcher{client: c})
 	store.Workers = blobWorkers
 	return store
 }
@@ -153,12 +161,6 @@ func (c *client) newMessageStore() *msgstore.Store {
 var _ msgstore.BatchRawFetcher = rawFetcher{}
 
 func (c *client) GetRawMessageContext(ctx context.Context, msgID mailemail.ID) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := c.initContext(ctx); err != nil {
-		return nil, err
-	}
 	return c.newMessageStore().RawContext(ctx, msgID)
 }
 
@@ -169,12 +171,6 @@ func (c *client) GetRawMessage(msgID mailemail.ID) ([]byte, error) {
 }
 
 func (c *client) GetRawMessagesBatchContext(ctx context.Context, msgIDs []mailemail.ID) ([][]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := c.initContext(ctx); err != nil {
-		return nil, err
-	}
 	return c.newMessageStore().RawBatchContext(ctx, msgIDs)
 }
 
@@ -185,12 +181,6 @@ func (c *client) GetRawMessagesBatch(msgIDs []mailemail.ID) ([][]byte, error) {
 }
 
 func (c *client) GetMessageSummaryContext(ctx context.Context, msgID mailemail.ID) (*mailemail.Email, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := c.initContext(ctx); err != nil {
-		return nil, err
-	}
 	return c.newMessageStore().SummaryContext(ctx, msgID)
 }
 
@@ -201,12 +191,6 @@ func (c *client) GetMessageSummary(msgID mailemail.ID) (*mailemail.Email, error)
 }
 
 func (c *client) GetMessageSummariesBatchContext(ctx context.Context, msgIDs []mailemail.ID) ([]*mailemail.Email, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := c.initContext(ctx); err != nil {
-		return nil, err
-	}
 	return c.newMessageStore().SummariesContext(ctx, msgIDs)
 }
 
@@ -220,9 +204,6 @@ func (c *client) PrefetchMessagesContext(ctx context.Context, msgIDs []mailemail
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := c.initContext(ctx); err != nil {
-		return err
-	}
 	return c.newMessageStore().PrefetchContext(ctx, msgIDs)
 }
 
@@ -231,3 +212,23 @@ func (c *client) PrefetchMessages(msgIDs []mailemail.ID) error {
 	defer cancel()
 	return c.PrefetchMessagesContext(ctx, msgIDs)
 }
+
+// startsWithHeaderField reports whether raw opens with a header field name
+// and its colon, as every message a JMAP server stores does. A 200 from a
+// captive portal or a broken proxy carries an HTML or JSON page instead, and
+// the store used to cache that page as the message for good.
+func startsWithHeaderField(raw []byte) bool {
+	colon := bytes.IndexByte(raw, ':')
+	if colon <= 0 || !isASCIILetter(raw[0]) {
+		return false
+	}
+	for _, b := range raw[:colon] {
+		// RFC 5322 ftext: printable US-ASCII other than the colon.
+		if b < 33 || b > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIILetter(b byte) bool { return (b|0x20) >= 'a' && (b|0x20) <= 'z' }

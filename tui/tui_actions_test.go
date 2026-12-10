@@ -28,6 +28,11 @@ func TestSpamAndArchiveImmediateRemoval(t *testing.T) {
 
 	res, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
 	m = res.(*tuiModel)
+	if m.removeConfirm == nil || len(m.emails) != 2 {
+		t.Fatalf("'S' should ask first and keep both rows: dialog %v, %d rows", m.removeConfirm != nil, len(m.emails))
+	}
+	res, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	m = res.(*tuiModel)
 
 	if len(m.emails) != 1 {
 		t.Errorf("expected 1 email remaining in memory after pressing 'S', got %d", len(m.emails))
@@ -102,7 +107,8 @@ func TestSpamUndo_Flow(t *testing.T) {
 	m.selectedID = "e0"
 
 	// 1. Mark as spam with 'S'
-	res, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	res, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	res, cmd := res.(*tuiModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
 	tm := res.(*tuiModel)
 
 	if cmd == nil {

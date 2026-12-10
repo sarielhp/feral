@@ -286,28 +286,37 @@ func TestMenuNavigation(t *testing.T) {
 		t.Error("expected menuOpen=false by default")
 	}
 
-	// 1. Press 'm' to open the menu
+	// 1. Press 'm' to open the Mail menu
 	res, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("m")})
 	m = res.(*tuiModel)
-	if !m.menuOpen {
-		t.Error("expected menuOpen=true after pressing 'm'")
+	if !m.menuOpen || m.menuIndex != 0 {
+		t.Fatalf("expected menuOpen=true on Mail (0) after pressing 'm', got open=%v idx=%d", m.menuOpen, m.menuIndex)
 	}
 	if m.menuCursor != 0 {
 		t.Errorf("expected menuCursor=0 initially, got %d", m.menuCursor)
 	}
 
-	// 2. Press 'j' to move cursor down to "Exit"
+	// 2. Press 'j' to move cursor down, 'k' back up
 	res, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
 	m = res.(*tuiModel)
 	if m.menuCursor != 1 {
 		t.Errorf("expected menuCursor=1 after pressing 'j', got %d", m.menuCursor)
 	}
-
-	// 3. Press 'k' to move cursor back up to "Move to Spam"
 	res, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
 	m = res.(*tuiModel)
 	if m.menuCursor != 0 {
 		t.Errorf("expected menuCursor=0 after pressing 'k', got %d", m.menuCursor)
+	}
+
+	// 3. Switch to Message menu and select "Move to Spam"
+	res, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = res.(*tuiModel)
+	if m.menuIndex != 1 {
+		t.Fatalf("expected menuIndex=1 (Message) after right, got %d", m.menuIndex)
+	}
+	for m.activeMenuEntries()[m.menuCursor].label != "Move to Spam" {
+		res, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+		m = res.(*tuiModel)
 	}
 
 	// 4. Press 'Enter' on "Move to Spam"

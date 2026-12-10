@@ -96,7 +96,7 @@ func TestAddDomainRuleToConfig(t *testing.T) {
 	}
 
 	// Verify MatchRules matches emails from @acme.org
-	matchedRule := cfg_acc.MatchRules(accs[0].Rules, "bob@acme.org", "Any Subject")
+	matchedRule := cfg_acc.MatchRules(accs[0].Rules, cfg_acc.RuleInput{Sender: "bob@acme.org", Subject: "Any Subject"})
 	if matchedRule == nil {
 		t.Errorf("MatchRules failed to match bob@acme.org against rule @acme.org")
 	}

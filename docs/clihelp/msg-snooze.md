@@ -5,7 +5,7 @@ parent: 'feral msg'
 
 # feral msg snooze
 
-msg snooze --until <time> moves messages into a Snoozed folder on their account, created the first time, and records when each is due in snooze.json in the download directory (H, for hide until, in the TUI, on the list or an open message, does the same for that message). When the time comes a watcher puts it back in the inbox, unread: feral watch, or the one the TUI runs while it is open. With neither running the message waits; msg snooze --wake brings back what is due, or the messages named, at once. Without flags, msg snooze lists what is snoozed.
+msg snooze --until <time> moves messages into a Snoozed folder on their account, created the first time (Snoozed by feral where the server runs a Snoozed folder of its own, as Fastmail does), and records when each is due in snooze.json in the download directory (H, for hide until, in the TUI, on the list or an open message, does the same for that message). When the time comes a watcher puts it back in the inbox, unread: feral watch, or the one the TUI runs while it is open. With neither running the message waits; msg snooze --wake brings back what is due, or the messages named, at once. Without flags, msg snooze lists what is snoozed.
 
 ## Usage
 
@@ -45,7 +45,7 @@ feral msg snooze [flags] [<message-id>...]
 
 ## Times
 
-Local time, as msg send --at reads it: "2026-11-20 08:00", "+2h", "+30m", "+1d", "today 17:00" or "tomorrow 8am". A time already past is refused.
+Local time, as msg send --at reads it: "2026-11-20 08:00", "+2h", "+30m", "+1d", "today 17:00", "tomorrow 8am" or "monday 9am". A time already past is refused.
 
 ## When a message cannot come back
 

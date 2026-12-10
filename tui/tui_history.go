@@ -30,20 +30,22 @@ const quitConfirmGrace = 500 * time.Millisecond
 
 // sentToastFor is how long "Message sent" stays over the list. It does not
 // take keys, so it never swallows the keystroke after a send.
-const sentToastFor = 2 * time.Second
+var sentToastFor = 2 * time.Second
 
 // historyEntry is a view left for another: the folder and the message it had
-// selected. A search's results or a saved set cannot be reloaded by name
-// alone, so their messages are kept with them; a folder reloads from cache.
+// selected, and where its list was scrolled to. A search's results or a
+// saved set cannot be reloaded by name alone, so their messages are kept
+// with them; a folder reloads from cache.
 type historyEntry struct {
 	folder   string
 	selected email.ID
+	start    int
 	raw      []email.Email
 }
 
 // currentEntry is the view on screen, as the stacks keep it.
 func (m *tuiModel) currentEntry() historyEntry {
-	entry := historyEntry{folder: m.currentF, selected: m.selectedID}
+	entry := historyEntry{folder: m.currentF, selected: m.selectedID, start: m.indexStart}
 	if isSearchView(m.currentF) || isVirtualView(m.currentF) {
 		entry.raw = m.rawEmails
 		if m.fuzzyGlobal && m.savedRawEmails != nil {
@@ -61,6 +63,11 @@ func (m *tuiModel) pushHistory(next string) {
 	if m.currentF == "" || m.currentF == next {
 		return
 	}
+	// The view being left remembers its message (see rememberPosition), so
+	// coming back to a folder through reopenFolder opens on it rather than
+	// on its last row: a conversation opened from a folder pushes history
+	// without any reopenFolder to remember the folder for it.
+	m.rememberPosition()
 	m.history = pushCapped(m.history, m.currentEntry())
 	m.forward = nil
 }
@@ -97,6 +104,7 @@ func (m *tuiModel) moveInHistory(from, to *[]historyEntry, empty, verb string) (
 	}
 	entry := (*from)[len(*from)-1]
 	*from = (*from)[:len(*from)-1]
+	m.rememberPosition()
 	*to = pushCapped(*to, m.currentEntry())
 	return m.restoreEntry(entry, verb)
 }
@@ -113,7 +121,16 @@ func (m *tuiModel) noMove(status string) (tea.Model, tea.Cmd) {
 func (m *tuiModel) restoreEntry(entry historyEntry, verb string) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	if entry.raw == nil {
+		// The entry's message is the folder position to reopen on, ahead
+		// of whatever was last remembered.
+		if entry.selected != "" {
+			if m.folderPositions == nil {
+				m.folderPositions = make(map[string]email.ID)
+			}
+			m.folderPositions[m.positionKey(entry.folder)] = entry.selected
+		}
 		_, cmd = m.reopenFolder(entry.folder)
+		m.indexStart = entry.start
 	} else {
 		m.endListFilter()
 		m.endDetailFilter()
@@ -123,6 +140,7 @@ func (m *tuiModel) restoreEntry(entry historyEntry, verb string) (tea.Model, tea
 		m.showList()
 		m.rebuildVisibleEmails()
 		m.selectSearchRow(entry.selected)
+		m.indexStart = entry.start
 	}
 	m.saveStatus = verb + viewTitle(entry.folder)
 	m.saveStatusTime = time.Now()

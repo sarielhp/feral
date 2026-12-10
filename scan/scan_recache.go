@@ -8,7 +8,13 @@ import (
 )
 
 // TrainHamLocally trains Bogofilter that the given message is legitimate (HAM).
-func TrainHamLocally(id email.ID, emailBytes []byte, _ *cfg_g.Config) {
+// Under --dry-run it does not: bogofilter training writes the wordlist
+// database, which is not a re-derivable cache fact, and the decorator
+// cannot see this exec.
+func TrainHamLocally(id email.ID, emailBytes []byte, config *cfg_g.Config) {
+	if config != nil && config.DryRun {
+		return
+	}
 	if err := spam.TrainHam(emailBytes); err != nil {
 		slog.Warn("Failed to run bogofilter HAM training", slog.String("message_id", string(id)), slog.String("error", err.Error()))
 	} else {

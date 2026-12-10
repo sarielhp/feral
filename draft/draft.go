@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/localdir"
 )
 
@@ -127,26 +128,51 @@ func nextCounter(dir string) int {
 	return maxNum + 1
 }
 
-// List returns every draft, newest first. A missing root is an empty list.
+// List returns every draft, newest first. A missing root is an empty list;
+// a root that is not a directory, or a draft.eml that is one, is damaged
+// state and an error. The root is resolved first, as Create and Resolve
+// already work through a symlinked root: WalkDir alone would take the link
+// itself for a file and return nothing.
 func (s Store) List() ([]Entry, error) {
+	root, err := filepath.EvalSymlinks(s.Root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("drafts root %s is not a directory", s.Root)
+	}
 	var entries []Entry
-	err := filepath.WalkDir(s.Root, func(path string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			if path == s.Root && errors.Is(err, os.ErrNotExist) {
+			if path == root && errors.Is(err, os.ErrNotExist) {
 				return filepath.SkipAll
 			}
 			return err
 		}
-		if d.IsDir() || d.Name() != FileName {
+		if d.Name() != FileName {
 			return nil
+		}
+		if d.IsDir() {
+			return fmt.Errorf("draft file %s is a directory", path)
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
+		id := idOf(root, path)
 		entries = append(entries, Entry{
-			ID:      s.idOf(path),
-			Path:    path,
+			ID:      id,
+			Path:    filepath.Join(s.Root, filepath.FromSlash(id), FileName),
 			ModTime: info.ModTime(),
 			Size:    info.Size(),
 		})
@@ -159,8 +185,8 @@ func (s Store) List() ([]Entry, error) {
 	return entries, nil
 }
 
-func (s Store) idOf(path string) string {
-	rel, err := filepath.Rel(s.Root, filepath.Dir(path))
+func idOf(root, path string) string {
+	rel, err := filepath.Rel(root, filepath.Dir(path))
 	if err != nil {
 		return path
 	}
@@ -186,6 +212,9 @@ func (s Store) Resolve(id string) (string, error) {
 func Remove(path string) error {
 	if path == "" {
 		return nil
+	}
+	if cfg_g.LocalWritesForbidden() {
+		return fmt.Errorf("draft %s: %w", path, cfg_g.ErrLocalWriteForbidden)
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

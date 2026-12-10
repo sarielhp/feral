@@ -1,8 +1,9 @@
 package gmail
 
 import (
+	"errors"
 	"fmt"
-	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/backend/paging"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/report"
 	"sort"
@@ -30,12 +31,35 @@ func findSourceAndDestLabels(labels []*gmailapi.Label, oldName, newName string) 
 }
 
 func migrateMessagesBetweenLabels(rep report.Reporter, srv *gmailapi.Service, sourceLabel, destLabel *gmailapi.Label) (int, error) {
+	isSent := sourceLabel.Id == "SENT" || strings.EqualFold(sourceLabel.Name, "SENT")
+	if !isSent {
+		return paging.Converge(
+			func() ([]string, error) {
+				res, err := srv.Users.Messages.List("me").LabelIds(sourceLabel.Id).IncludeSpamTrash(true).MaxResults(500).Do()
+				if err != nil {
+					return nil, fmt.Errorf("failed to list messages in label %q: %w", sourceLabel.Name, err)
+				}
+				ids := make([]string, 0, len(res.Messages))
+				for _, m := range res.Messages {
+					ids = append(ids, m.Id)
+				}
+				return ids, nil
+			},
+			func(ids []string) (int, error) {
+				if err := batchModifyChunked(srv, ids, []string{destLabel.Id}, []string{sourceLabel.Id}); err != nil {
+					return 0, fmt.Errorf("failed to move batch of messages: %w", err)
+				}
+				rep.Infof("Moved %d messages to %q...\n", len(ids), destLabel.Name)
+				return len(ids), nil
+			},
+		)
+	}
+
 	pageToken := ""
 	totalMoved := 0
-	isSent := sourceLabel.Id == "SENT" || strings.EqualFold(sourceLabel.Name, "SENT")
 	for {
-		req := srv.Users.Messages.List("me").LabelIds(sourceLabel.Id).IncludeSpamTrash(true)
-		if isSent && pageToken != "" {
+		req := srv.Users.Messages.List("me").LabelIds(sourceLabel.Id).IncludeSpamTrash(true).MaxResults(500)
+		if pageToken != "" {
 			req = req.PageToken(pageToken)
 		}
 		res, err := req.Do()
@@ -45,32 +69,18 @@ func migrateMessagesBetweenLabels(rep report.Reporter, srv *gmailapi.Service, so
 		if len(res.Messages) == 0 {
 			break
 		}
-
-		var ids []email.ID
+		ids := make([]string, 0, len(res.Messages))
 		for _, m := range res.Messages {
-			ids = append(ids, email.ID(m.Id))
+			ids = append(ids, m.Id)
 		}
-
-		removeLabels := []string{}
-		if !isSent {
-			removeLabels = append(removeLabels, sourceLabel.Id)
-		}
-		err = srv.Users.Messages.BatchModify("me", &gmailapi.BatchModifyMessagesRequest{
-			Ids:            email.IDStrings(ids),
-			AddLabelIds:    []string{destLabel.Id},
-			RemoveLabelIds: removeLabels,
-		}).Do()
-		if err != nil {
+		if err := batchModifyChunked(srv, ids, []string{destLabel.Id}, nil); err != nil {
 			return 0, fmt.Errorf("failed to move batch of messages: %w", err)
 		}
 		totalMoved += len(ids)
 		rep.Infof("Moved %d messages to %q...\n", len(ids), destLabel.Name)
-
-		if isSent {
-			pageToken = res.NextPageToken
-			if pageToken == "" {
-				break
-			}
+		pageToken = res.NextPageToken
+		if pageToken == "" {
+			break
 		}
 	}
 	return totalMoved, nil
@@ -225,7 +235,7 @@ func fixGmailLabelsREST(rep report.Reporter, config *Config) error {
 }
 
 // fixLabelHierarchy handles renaming P_d/* to temp names, creating P_d, and renaming them back.
-func fixLabelHierarchy(rep report.Reporter, srv *gmailapi.Service, missingParent string, allLabels []*gmailapi.Label) error {
+func fixLabelHierarchy(rep report.Reporter, srv *gmailapi.Service, missingParent string, allLabels []*gmailapi.Label) (err error) {
 	parts := strings.Split(missingParent, "/")
 	last := parts[len(parts)-1]
 	parentPath := strings.Join(parts[:len(parts)-1], "/")
@@ -252,6 +262,32 @@ func fixLabelHierarchy(rep report.Reporter, srv *gmailapi.Service, missingParent
 	}
 	var restoreList []RenameRestore
 
+	// Restore is deferred so a failed parent create (or a failed rename
+	// partway through) cannot leave the children under their temporary
+	// names. Each label leaves the list as it is restored, so the deferred
+	// call after a successful restore -- or a second attempt after a failed
+	// one -- only touches labels still carrying a temporary name.
+	restore := func() error {
+		sort.Slice(restoreList, func(i, j int) bool {
+			return len(restoreList[i].OldName) < len(restoreList[j].OldName)
+		})
+		for len(restoreList) > 0 {
+			r := restoreList[0]
+			if _, perr := srv.Users.Labels.Patch("me", r.ID, &gmailapi.Label{
+				Name: r.OldName,
+			}).Do(); perr != nil {
+				return fmt.Errorf("failed to restore label from %q to %q: %w", r.TmpName, r.OldName, perr)
+			}
+			restoreList = restoreList[1:]
+		}
+		return nil
+	}
+	defer func() {
+		if rerr := restore(); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("restore child labels under %q: %w", missingParent, rerr))
+		}
+	}()
+
 	if len(matchingLabels) > 0 {
 		sort.Slice(matchingLabels, func(i, j int) bool {
 			return len(matchingLabels[i].Name) > len(matchingLabels[j].Name)
@@ -262,11 +298,11 @@ func fixLabelHierarchy(rep report.Reporter, srv *gmailapi.Service, missingParent
 			suffix := strings.TrimPrefix(l.Name, missingParent+"/")
 			tmpName := tmpPrefix + "/" + suffix
 
-			_, err := srv.Users.Labels.Patch("me", l.Id, &gmailapi.Label{
+			_, perr := srv.Users.Labels.Patch("me", l.Id, &gmailapi.Label{
 				Name: tmpName,
 			}).Do()
-			if err != nil {
-				return fmt.Errorf("failed to rename %q to %q: %w", l.Name, tmpName, err)
+			if perr != nil {
+				return fmt.Errorf("failed to rename %q to %q: %w", l.Name, tmpName, perr)
 			}
 			restoreList = append(restoreList, RenameRestore{
 				ID:      l.Id,
@@ -277,7 +313,7 @@ func fixLabelHierarchy(rep report.Reporter, srv *gmailapi.Service, missingParent
 	}
 
 	rep.Infof("Creating parent label %q...\n", missingParent)
-	_, err := srv.Users.Labels.Create("me", &gmailapi.Label{
+	_, err = srv.Users.Labels.Create("me", &gmailapi.Label{
 		Name:                  missingParent,
 		LabelListVisibility:   "labelShow",
 		MessageListVisibility: "show",
@@ -288,18 +324,9 @@ func fixLabelHierarchy(rep report.Reporter, srv *gmailapi.Service, missingParent
 	rep.Successf("Parent label %q created successfully.\n", missingParent)
 
 	if len(restoreList) > 0 {
-		sort.Slice(restoreList, func(i, j int) bool {
-			return len(restoreList[i].OldName) < len(restoreList[j].OldName)
-		})
-
 		rep.Infof("Restoring %d child labels back under prefix %q...\n", len(restoreList), missingParent)
-		for _, r := range restoreList {
-			_, err := srv.Users.Labels.Patch("me", r.ID, &gmailapi.Label{
-				Name: r.OldName,
-			}).Do()
-			if err != nil {
-				return fmt.Errorf("failed to restore label from %q to %q: %w", r.TmpName, r.OldName, err)
-			}
+		if err := restore(); err != nil {
+			return err
 		}
 		rep.Successf("All child labels restored under %q.\n", missingParent)
 	}

@@ -83,6 +83,12 @@ func (m *tuiModel) recordVisit(from, to string) {
 // tree and the recent-folders picker change folder, and Esc comes back from
 // it to the view on screen now.
 func (m *tuiModel) enterFolder(folder string) (tea.Model, tea.Cmd) {
+	if isFlaggedTreeFolder(folder) {
+		// The tree's Flagged entry opens the Flagged view, rebuilt
+		// from the cache: there is no server folder of that name
+		// to load, and the view records its own history.
+		return m.openFlaggedView()
+	}
 	m.endListFilter()
 	m.pushHistory(folder)
 	return m.reopenFolder(folder)
@@ -99,6 +105,7 @@ func (m *tuiModel) reopenFolder(folder string) (tea.Model, tea.Cmd) {
 	m.rememberPosition()
 	m.recordVisit(m.currentF, folder)
 	m.currentF = folder
+	m.resetDetachedState()
 	// The selection belongs to the folder being left. Kept, the cache load
 	// took the switch for a reload of the same folder, found no such message,
 	// and kept the old row number -- an unrelated message in the new folder.

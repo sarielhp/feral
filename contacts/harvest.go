@@ -55,6 +55,9 @@ func LoadHistory(path string) (*HistoryBook, error) {
 
 // SaveHistory atomically writes suggested_contacts.json.
 func SaveHistory(path string, hb *HistoryBook) error {
+	if cfg_g.LocalWritesForbidden() {
+		return fmt.Errorf("history %s: %w", path, cfg_g.ErrLocalWriteForbidden)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
@@ -80,6 +83,9 @@ func SaveHistory(path string, hb *HistoryBook) error {
 
 // PurgeAddress removes an email from suggested_contacts.json.
 func PurgeAddress(path string, email string) error {
+	if cfg_g.LocalWritesForbidden() {
+		return fmt.Errorf("history %s: %w", path, cfg_g.ErrLocalWriteForbidden)
+	}
 	hb, err := LoadHistory(path)
 	if err != nil {
 		return err
@@ -134,7 +140,7 @@ func HarvestFromMessageStream(r io.Reader, isSent, isArchived bool, blacklist ma
 	}
 
 	for _, h := range headerVals {
-		addrs, err := mail.ParseAddressList(h)
+		addrs, err := email.ParseAddresses(h)
 		if err != nil {
 			continue
 		}
@@ -284,7 +290,7 @@ func RecordSentRecipients(config *cfg_g.Config, rawBytes []byte) {
 	historyPath := DefaultHistoryPath(config)
 	hb, err := LoadHistory(historyPath)
 	if err != nil {
-		hb = NewHistoryBook()
+		return
 	}
 
 	targetMap := make(map[string]*ScoredContact, len(hb.Entries))
@@ -303,7 +309,7 @@ func RecordSentRecipients(config *cfg_g.Config, rawBytes []byte) {
 	now := time.Now().UTC()
 	updated := false
 	for _, r := range recipients {
-		addrs, err := mail.ParseAddressList(r)
+		addrs, err := email.ParseAddresses(r)
 		if err != nil {
 			continue
 		}
@@ -339,7 +345,7 @@ func RecordArchivedSender(config *cfg_g.Config, downloadDir cachedir.Account, me
 	if fromHdr == "" {
 		return
 	}
-	addr, err := mail.ParseAddress(fromHdr)
+	addr, err := email.ParseAddress(fromHdr)
 	if err != nil || addr == nil || addr.Address == "" {
 		return
 	}
@@ -355,7 +361,7 @@ func RecordArchivedSender(config *cfg_g.Config, downloadDir cachedir.Account, me
 	historyPath := DefaultHistoryPath(config)
 	hb, err := LoadHistory(historyPath)
 	if err != nil {
-		hb = NewHistoryBook()
+		return
 	}
 
 	targetMap := make(map[string]*ScoredContact, len(hb.Entries))
@@ -388,7 +394,7 @@ func PurgeMessageSenders(config *cfg_g.Config, downloadDir cachedir.Account, mes
 		if err != nil {
 			continue
 		}
-		addr, err := mail.ParseAddress(parsed.Header.Get("From"))
+		addr, err := email.ParseAddress(parsed.Header.Get("From"))
 		if err == nil && addr != nil && addr.Address != "" {
 			purgedMap[strings.ToLower(strings.TrimSpace(addr.Address))] = true
 		}

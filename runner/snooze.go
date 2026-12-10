@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sarielhp/feral/cache"
+	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cache/virtual"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -57,11 +58,11 @@ func (s SnoozeService) Items(client mailclient.MailClient, refs []string) ([]sno
 		if err != nil {
 			return nil, fmt.Errorf("message %s: %w", ref, err)
 		}
-		folder := serverFolder(folders, key)
+		folder := folderindex.ServerName(folders, key)
 		if folder == "" {
 			// The index that holds it may be a saved set's (msg last,
 			// a search), which records the folder each message came from.
-			folder = serverFolder(folders, virtual.FindMessageFolder(account, id))
+			folder = folderindex.ServerName(folders, virtual.FindMessageFolder(account, id))
 		}
 		if folder == "" {
 			return nil, fmt.Errorf("message %s: the cache does not say which folder holds it; open the folder first", ref)
@@ -73,22 +74,6 @@ func (s SnoozeService) Items(client mailclient.MailClient, refs []string) ([]sno
 		items = append(items, item)
 	}
 	return items, nil
-}
-
-// serverFolder is the server's name for a folder the cache names, by its
-// index key -- a lowercased, escaped form of the folder -- or by its name in
-// any case: a move must name the folder as the server spells it. "" when
-// none matches.
-func serverFolder(folders []string, key string) string {
-	if key == "" {
-		return ""
-	}
-	for _, f := range folders {
-		if cfg_g.SanitizeLabelForCache(f) == key || strings.EqualFold(f, key) {
-			return f
-		}
-	}
-	return ""
 }
 
 // Snooze snoozes items, all in the client's account, until the given time.

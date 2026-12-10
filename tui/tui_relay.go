@@ -94,7 +94,9 @@ func checkOneRelay(provider ClientProvider, clients map[string]mailclient.MailCl
 		client = c
 		clients[acc.Name] = c
 	}
-	st := inboxage.Check(context.Background(), client, acc, time.Now())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st := inboxage.Check(ctx, client, acc, time.Now())
 	if st.Err != nil {
 		delete(clients, acc.Name)
 	}
@@ -116,6 +118,9 @@ func (m *tuiModel) handleRelayStatus(msg relayStatusMsg) (tea.Model, tea.Cmd) {
 // layout subtracts from the height it gives the list or the message.
 func (m *tuiModel) bannerLines() int {
 	n := 0
+	if m.bottomLineVisible() {
+		n++
+	}
 	if m.showError {
 		n++
 	}
@@ -125,8 +130,13 @@ func (m *tuiModel) bannerLines() int {
 	return n
 }
 
-// withBanners appends the relay banner and the error banner to content.
+// withBanners appends the bottom line, the relay banner and the error
+// banner to content, in that order: the bottom line is the list's own,
+// the banners under it belong to the whole screen.
 func (m *tuiModel) withBanners(content string) string {
+	if m.bottomLineVisible() {
+		content += "\n" + m.renderBottomLine()
+	}
 	if len(m.relay.alerts) > 0 {
 		content += "\n" + renderRelayBanner(m)
 	}

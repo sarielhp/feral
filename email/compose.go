@@ -59,6 +59,36 @@ func MessageIDForSender(from string) string {
 	return GenerateMessageID(domain)
 }
 
+// attachmentTypeAndDisposition are an attachment part's Content-Type and
+// Content-Disposition, its file name in each as MIME writes one: the
+// disposition's filename by RFC 2231 (filename*= with the UTF-8 bytes
+// percent-encoded) when it is not
+// ASCII, and the type's name as an RFC 2047 encoded word, which older
+// clients read instead. They were written with Go's %q, which is not MIME
+// quoting: a name holding a quote came out with a backslash a reader keeps,
+// and a non-ASCII name went raw. ct is the part's type, perhaps with
+// parameters; one that does not parse is sent as application/octet-stream.
+func attachmentTypeAndDisposition(ct, filename string) (string, string) {
+	mediaType, params, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType == "" {
+		mediaType, params = "application/octet-stream", map[string]string{}
+	}
+	name := filename
+	if isNonASCII(name) {
+		name = mime.BEncoding.Encode("utf-8", name)
+	}
+	params["name"] = name
+	contentType := mime.FormatMediaType(mediaType, params)
+	if contentType == "" {
+		contentType = mime.FormatMediaType("application/octet-stream", map[string]string{"name": name})
+	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	return contentType, disposition
+}
+
 // SanitizeHeaderValue strips CR and LF from a header value.
 //
 // Header values reach BuildRFC822 from untrusted mail: replying to a message
@@ -133,10 +163,12 @@ func (c *ComposeMessage) Build() (BuiltMessage, error) {
 // entity's own Content-Type is not among them: it belongs to the entity.
 func (c *ComposeMessage) buildHeaders() []byte {
 	var buf bytes.Buffer
-	writeHeader(&buf, "From", c.From)
-	writeHeader(&buf, "To", c.To)
-	writeHeader(&buf, "Cc", c.Cc)
-	writeHeader(&buf, "Bcc", c.Bcc)
+	// Addresses as typed may hold a name that is not ASCII; on the wire it is
+	// RFC 2047-encoded (EncodeAddressList), as the Subject is below.
+	writeHeader(&buf, "From", EncodeAddressList(SanitizeHeaderValue(c.From)))
+	writeHeader(&buf, "To", EncodeAddressList(SanitizeHeaderValue(c.To)))
+	writeHeader(&buf, "Cc", EncodeAddressList(SanitizeHeaderValue(c.Cc)))
+	writeHeader(&buf, "Bcc", EncodeAddressList(SanitizeHeaderValue(c.Bcc)))
 
 	subj := SanitizeHeaderValue(c.Subject)
 	if isNonASCII(subj) {
@@ -199,13 +231,11 @@ func (c *ComposeMessage) buildEntity() ([]byte, error) {
 		if ct == "" {
 			ct = mime.TypeByExtension(filepath.Ext(att.Filename))
 		}
-		if ct == "" {
-			ct = "application/octet-stream"
-		}
+		contentType, disposition := attachmentTypeAndDisposition(ct, att.Filename)
 
 		attHeader := make(textproto.MIMEHeader)
-		attHeader.Set("Content-Type", fmt.Sprintf("%s; name=%q", ct, att.Filename))
-		attHeader.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", att.Filename))
+		attHeader.Set("Content-Type", contentType)
+		attHeader.Set("Content-Disposition", disposition)
 		attHeader.Set("Content-Transfer-Encoding", "base64")
 
 		part, err := mpWriter.CreatePart(attHeader)
@@ -280,17 +310,17 @@ func ParseRFC822ToCompose(rawBytes []byte) (*ComposeMessage, error) {
 
 	dec := new(mime.WordDecoder)
 	subject := DecodeHeader(dec, msg.Header.Get("Subject"))
-	from := DecodeHeader(dec, msg.Header.Get("From"))
-	to := DecodeHeader(dec, msg.Header.Get("To"))
-	cc := DecodeHeader(dec, msg.Header.Get("Cc"))
-	bcc := DecodeHeader(dec, msg.Header.Get("Bcc"))
+	from := DisplayAddressList(msg.Header.Get("From"))
+	to := DisplayAddressList(msg.Header.Get("To"))
+	cc := DisplayAddressList(msg.Header.Get("Cc"))
+	bcc := DisplayAddressList(msg.Header.Get("Bcc"))
 	inReplyTo := msg.Header.Get("In-Reply-To")
 	references := msg.Header.Get("References")
 	msgID := msg.Header.Get("Message-ID")
 
 	var date time.Time
 	if dateStr := msg.Header.Get("Date"); dateStr != "" {
-		if parsedDate, err := mail.ParseDate(dateStr); err == nil {
+		if parsedDate, dateErr := mail.ParseDate(dateStr); dateErr == nil {
 			date = parsedDate
 		}
 	}
@@ -298,7 +328,10 @@ func ParseRFC822ToCompose(rawBytes []byte) (*ComposeMessage, error) {
 	bodyText, _ := extractPlainBodyTextFromMsg(msg.Header, msg.Body)
 	bodyText = strings.ReplaceAll(bodyText, "\r\n", "\n")
 	bodyText = strings.ReplaceAll(bodyText, "\r", "\n")
-	atts, _ := ExtractAttachments(rawBytes)
+	atts, err := ExtractAttachments(rawBytes)
+	if err != nil {
+		return nil, err
+	}
 
 	return &ComposeMessage{
 		From:        from,

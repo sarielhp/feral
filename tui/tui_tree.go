@@ -3,6 +3,7 @@ package tui
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
@@ -78,26 +79,47 @@ func (m *tuiModel) buildEntries() {
 	}
 }
 
-func (m *tuiModel) sortThreadRoots(roots []*email.ThreadNode) {
-	isBadNode := func(n *email.ThreadNode) bool {
-		return n.Email.IsSpam || n.Email.IsPolitical || n.Email.IsBlacklisted
+func isBadEmail(e *email.Email) bool {
+	return e != nil && (e.IsSpam || e.IsPolitical || e.IsBlacklisted)
+}
+
+func compareThreadOrder(badI, badJ bool, dateI, dateJ time.Time, reverse bool) bool {
+	if badI != badJ {
+		if reverse {
+			return badI
+		}
+		return !badI
 	}
-	sort.Slice(roots, func(i, j int) bool {
-		badI := isBadNode(roots[i])
-		badJ := isBadNode(roots[j])
-		if badI != badJ {
-			if m.sortReverse {
-				return badI
-			}
-			return !badI
+	if reverse {
+		return dateI.After(dateJ)
+	}
+	return dateI.Before(dateJ)
+}
+
+type rootSortKey struct {
+	node *email.ThreadNode
+	bad  bool
+	date time.Time
+}
+
+func (m *tuiModel) sortThreadRoots(roots []*email.ThreadNode) {
+	if len(roots) < 2 {
+		return
+	}
+	keys := make([]rootSortKey, len(roots))
+	for i, r := range roots {
+		keys[i] = rootSortKey{
+			node: r,
+			bad:  isBadEmail(r.Email),
+			date: email.GetThreadNewestDate(r),
 		}
-		dateI := email.GetThreadNewestDate(roots[i])
-		dateJ := email.GetThreadNewestDate(roots[j])
-		if m.sortReverse {
-			return dateI.After(dateJ)
-		}
-		return dateI.Before(dateJ)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return compareThreadOrder(keys[i].bad, keys[j].bad, keys[i].date, keys[j].date, m.sortReverse)
 	})
+	for i, k := range keys {
+		roots[i] = k.node
+	}
 }
 
 func buildThreadIDOrder(roots []*email.ThreadNode) map[email.ID]int {
@@ -196,6 +218,16 @@ func emailMatchesQuery(em *email.Email, lowerQuery string) bool {
 	if matched, isList := matchesListFilter(em, lowerQuery); isList {
 		return matched
 	}
+	// A bracketed query matches the list tag as drawn: "/[tui-dev]"
+	// must find the rows shown with that tag, whose subjects carry no
+	// brackets. A plain query does not match through the tag or the
+	// List-Id -- "list:<id>" is the filter that matches by list.
+	if strings.ContainsAny(lowerQuery, "[]") {
+		if label := email.ListBadge(em.ListID); label != "" &&
+			strings.Contains("["+strings.ToLower(label)+"]", lowerQuery) {
+			return true
+		}
+	}
 	return strings.Contains(strings.ToLower(em.Subject), lowerQuery) ||
 		strings.Contains(strings.ToLower(em.FromRaw), lowerQuery) ||
 		strings.Contains(strings.ToLower(em.FromEmail), lowerQuery) ||
@@ -224,9 +256,17 @@ func filterVisibleEmails(emails []email.Email, query string, fuzzy bool) []email
 	return filtered
 }
 
+// filterRows applies the list filter to rows, remembering how many
+// there were for the header's shown count.
+func (m *tuiModel) filterRows(rows []email.Email) []email.Email {
+	m.rowsBeforeFilter = len(rows)
+	return filterVisibleEmails(rows, m.searchQuery, m.fuzzySearch)
+}
+
 func (m *tuiModel) rebuildVisibleEmails() {
 	if len(m.rawEmails) == 0 {
 		m.emails = nil
+		m.rowsBeforeFilter = 0
 		return
 	}
 	m.markOwnMail()
@@ -249,13 +289,23 @@ func (m *tuiModel) rebuildFlatEmails() {
 		flat[i].ThreadRepliesCount = 0
 		flat[i].ThreadCollapsed = false
 		flat[i].ThreadHiddenUnread = false
+		flat[i].ThreadDetached = false
 		flat[i].ThreadIndex = i + 1
 	}
-	m.emails = filterVisibleEmails(flat, m.searchQuery, m.fuzzySearch)
+	m.emails = m.filterRows(flat)
 }
 
 func (m *tuiModel) rebuildThreadedEmails() {
+	if m.detachUnreadEnabled() {
+		m.rebuildDetachedThreadedEmails()
+		return
+	}
 	roots := email.BuildThreadTree(m.rawEmails)
+	visible := m.flattenThreadRoots(roots)
+	m.emails = m.filterRows(visible)
+}
+
+func (m *tuiModel) flattenThreadRoots(roots []*email.ThreadNode) []email.Email {
 	m.sortThreadRoots(roots)
 	idToNumber := buildThreadIDOrder(roots)
 
@@ -277,6 +327,7 @@ func (m *tuiModel) rebuildThreadedEmails() {
 		em.ThreadCollapsed = isCollapsed
 		em.ThreadPrefix = computeThreadPrefix(depth, isLastSlice, em.ThreadHasReplies, isCollapsed)
 		em.ThreadHiddenUnread = isCollapsed && hasUnreadReply(n)
+		em.ThreadDetached = false
 		if em.ThreadHasReplies {
 			em.ThreadSenderSummary = collectThreadSenders(n)
 			em.ThreadCCSummary = collectThreadCCs(n)
@@ -289,7 +340,7 @@ func (m *tuiModel) rebuildThreadedEmails() {
 	for _, root := range roots {
 		flatten(root, 0, false, []bool{})
 	}
-	m.emails = filterVisibleEmails(visible, m.searchQuery, m.fuzzySearch)
+	return visible
 }
 
 // applySessionFlags writes the read and replied state the session holds onto
@@ -592,13 +643,46 @@ func expandThreadBreadthFirst(target *email.ThreadNode, expanded map[threadKey]b
 	return opened
 }
 
+// tabCyclesThread reports whether Tab on em cycles its thread: it has
+// replies, sits in one, is detached from one, or was attached out of
+// the detached rows by an earlier Tab -- an attached root whose replies
+// are still detached shows none of the thread marks on its row, but a
+// second Tab must still fold it back.
+func (m *tuiModel) tabCyclesThread(em email.Email) bool {
+	return em.ThreadHasReplies || em.ThreadDepth > 0 || em.ThreadDetached || m.attachedIDs[em.ID]
+}
+
+// threadIsUnfolded reports whether target's thread is open at and
+// above target: every ancestor expanded, and target itself expanded
+// when it has replies to show. A leaf Tab attached is unfolded when
+// its ancestors are.
+func threadIsUnfolded(target *email.ThreadNode, expanded map[threadKey]bool) bool {
+	for p := target.Parent; p != nil; p = p.Parent {
+		if !expanded[threadNodeKey(p)] {
+			return false
+		}
+	}
+	if len(target.Children) == 0 {
+		return true
+	}
+	return expanded[threadNodeKey(target)]
+}
+
 // cycleEmailThreadSubtreeExpansion is what Tab does on a message with
 // replies: it opens the subtree breadth-first within threadExpandBudget
 // rows; when the next message alone would exceed the budget it opens one
 // more level across the subtree instead, so a wide thread still unfolds;
-// and once every reply is showing it folds the subtree. The view then
+// and once every reply is showing it folds the subtree. A message Tab
+// attached out of the detached rows folds back into them on the next
+// Tab (detachAttachedAgain), restoring the detached order. The view then
 // scrolls so that as much of the opened subtree as fits is on screen.
 func (m *tuiModel) cycleEmailThreadSubtreeExpansion(emailID email.ID) {
+	if m.detachAttachedAgain(emailID) {
+		return
+	}
+	if m.attachDetachedToThread(emailID) {
+		return
+	}
 	roots := email.BuildThreadTree(m.rawEmails)
 	target := findThreadNode(roots, emailID)
 	if target == nil || len(target.Children) == 0 {
@@ -611,6 +695,7 @@ func (m *tuiModel) cycleEmailThreadSubtreeExpansion(emailID email.ID) {
 	switch {
 	case minUnexpandedDepth == -1:
 		collapseThreadSubtree(target, m.expandedThreads)
+		m.detachAttachedSubtree(target)
 	case !expandThreadBreadthFirst(target, m.expandedThreads, threadExpandBudget):
 		expandThreadSubtreeToDepth(target, m.expandedThreads, 0, minUnexpandedDepth)
 	}

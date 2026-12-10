@@ -6,6 +6,7 @@ import (
 	"github.com/sarielhp/feral/email"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -721,5 +722,36 @@ func TestReadParsedSummaryAndInfo(t *testing.T) {
 	// Non-existent message returns error
 	if _, _, err := ReadParsedSummaryAndInfo(cachedir.At(dir), "missing-id"); err == nil {
 		t.Error("expected error for missing ID, got nil")
+	}
+}
+
+func TestConcurrentSetEvidenceAndSetOverridePreserved(t *testing.T) {
+	dir := t.TempDir()
+	acc := cachedir.At(dir)
+	const id = email.ID("concurrent-msg-1")
+	if err := Store(acc, id, []byte("From: a@b.c\n\nhi"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			_ = SetEvidence(acc, id, Evidence{Checks: CheckBogofilter, BogoScore: 8.5, Stamp: 42})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			_ = SetOverride(acc, id, OverrideHam)
+		}
+	}()
+	wg.Wait()
+	info, err := GetInfo(acc, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Scanned || info.Override != OverrideHam || info.Evidence.Stamp != 42 {
+		t.Fatalf("lost update between SetEvidence and SetOverride: %+v", info)
 	}
 }

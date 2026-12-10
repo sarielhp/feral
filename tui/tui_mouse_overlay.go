@@ -42,6 +42,7 @@ const (
 	frameRecent    = "recent"
 	frameTree      = "tree"
 	frameBlock     = "block"
+	frameConfirm   = "confirm"
 	frameUnsub     = "unsub"
 	frameSpam      = "spam"
 	frameLoading   = "loading"
@@ -52,6 +53,16 @@ const (
 	frameSort     = "sort"
 	frameQuit     = "quit"
 	frameSaveHelp = "savehelp"
+	frameRuleBox  = "ruleform"
+	// Triage draws the base screen's message, but a click there must not
+	// reach the list rows underneath it: only a link in the message acts.
+	frameTriage = "triage"
+	// The attachment finder (A): its rows are click targets, and while it
+	// is drawn a click must never reach the list rows beneath it.
+	frameAttFinder = "attfinder"
+	// The screener view (;n): its sender rows are click targets, and while
+	// it is drawn a click must never reach the list rows beneath it.
+	frameScreener = "screener"
 )
 
 // rowZone marks line part (0, 1, ...) of row i of the list in overlay kind. A
@@ -70,7 +81,7 @@ func hintKeyZone(k, rendered string) string { return zone.Mark("hint:"+k, render
 // hintKeys are every key a hint stands for, in the order they are looked up.
 var hintKeys = []string{
 	"enter", "esc", "space", "tab", "f4", "f5", "f6",
-	"a", "b", "c", "d", "i", "l", "n", "o", "q", "s", "S", "t", "u", "x",
+	"a", "b", "B", "c", "d", "f", "i", "l", "n", "o", "q", "s", "S", "t", "u", "x", "y", "z", "/",
 }
 
 // clickOverlay acts on a click on the overlay of kind: a row, or a key hint.
@@ -97,6 +108,14 @@ func (m *tuiModel) overlayRowCount(kind string) int {
 		return len(m.deadlinesList)
 	case frameAttList:
 		return len(m.attachments)
+	case frameAttFinder:
+		if m.attFinder != nil {
+			return len(m.attFinder.visible())
+		}
+	case frameScreener:
+		if m.screener != nil {
+			return len(m.screener.groups)
+		}
 	case frameICS:
 		return len(m.icsEvents)
 	case frameAccount:
@@ -106,20 +125,20 @@ func (m *tuiModel) overlayRowCount(kind string) int {
 	case frameRecent:
 		return len(m.recentFolders)
 	case frameSpam:
-		return len(spamMenuItems())
+		return len(m.spamMenuItems())
 	case frameContacts:
 		if m.contactPick != nil {
 			return len(m.contactPick.Results)
 		}
 	case frameHelp:
 		if m.showHelp && m.helpSection < 0 && !m.helpFind.active() {
-			return len(helpSections)
+			return len(helpScreens)
 		}
 	case frameAliases:
 		return m.aliasBrowserRowCount()
 	case frameBase:
 		if m.menuOpen {
-			return len(m.menuItems)
+			return len(m.activeMenuEntries())
 		}
 	}
 	return 0
@@ -137,6 +156,16 @@ func (m *tuiModel) clickOverlayRow(kind string, i int) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.selectOrPress(&m.attachmentListCursor, i, enter)
+	case frameAttFinder:
+		if m.attFinder == nil {
+			return m, nil
+		}
+		return m.selectOrPress(&m.attFinder.cursor, i, enter)
+	case frameScreener:
+		if m.screener == nil {
+			return m, nil
+		}
+		return m.selectOrPress(&m.screener.cursor, i, enter)
 	case frameICS:
 		// Enter adds the event to the calendar; a click only shows it.
 		if i != m.icsEventIdx {

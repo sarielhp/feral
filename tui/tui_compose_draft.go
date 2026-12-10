@@ -139,7 +139,12 @@ func (m *tuiModel) saveDraftCopy() (string, []byte, error) {
 // -- and saveAndSyncDraftCmd needs the same bytes twice, for the file and for
 // the upload. Building twice would run gpg twice and, worse, produce two
 // different ciphertexts for one draft.
+var errDraftDryRun = errors.New("dry-run: draft not saved")
+
 func (m *tuiModel) writeLocalDraft(rawBytes []byte) (string, error) {
+	if m.isDryRun() {
+		return "", errDraftDryRun
+	}
 	if m.compose.DraftPath != "" {
 		err := draft.Write(m.compose.DraftPath, rawBytes)
 		if err == nil {

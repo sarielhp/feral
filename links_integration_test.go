@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -109,14 +110,28 @@ func TestLinksEndToEnd(t *testing.T) {
 		t.Fatal("link add made no symlink to the program")
 	}
 
-	if out = w.mustRun(t, "mt", "--version"); !strings.Contains(out, "feral version") {
-		t.Errorf("mt --version:\n%s", out)
+	var (
+		verOut, helpOut, compOut, listOut string
+		verErr, helpErr, compErr, listErr error
+		wg                                sync.WaitGroup
+	)
+	wg.Add(4)
+	go func() { defer wg.Done(); verOut, verErr = w.run(t, "mt", "--version") }()
+	go func() { defer wg.Done(); helpOut, helpErr = w.run(t, "mt", "-h") }()
+	go func() { defer wg.Done(); compOut, compErr = w.run(t, "mt", "__complete", "") }()
+	go func() { defer wg.Done(); listOut, listErr = w.run(t, "feral", "link", "list") }()
+	wg.Wait()
+	if verErr != nil || !strings.Contains(verOut, "feral version") {
+		t.Errorf("mt --version (%v):\n%s", verErr, verOut)
 	}
-	if out = w.mustRun(t, "mt", "-h"); !strings.HasPrefix(out, "mt runs: feral -A acct tui") {
-		t.Errorf("mt -h does not open with what it runs:\n%s", out)
+	if helpErr != nil || !strings.HasPrefix(helpOut, "mt runs: feral -A acct tui") {
+		t.Errorf("mt -h (%v) does not open with what it runs:\n%s", helpErr, helpOut)
+	}
+	if compErr != nil {
+		t.Errorf("mt __complete: %v\n%s", compErr, compOut)
 	}
 	words := map[string]bool{}
-	for _, line := range strings.Split(w.mustRun(t, "mt", "__complete", ""), "\n") {
+	for _, line := range strings.Split(compOut, "\n") {
 		words[strings.SplitN(line, "\t", 2)[0]] = true
 	}
 	if !words["write"] || words["scan"] {
@@ -130,8 +145,8 @@ func TestLinksEndToEnd(t *testing.T) {
 	if !strings.Contains(string(after), "mt") || namesOf(before) == namesOf(after) {
 		t.Errorf("the integration file was not refreshed for mt (names %s -> %s)", namesOf(before), namesOf(after))
 	}
-	if out = w.mustRun(t, "feral", "link", "list"); !strings.Contains(out, "ok") || !strings.Contains(out, "feral -A acct tui") {
-		t.Errorf("link list:\n%s", out)
+	if listErr != nil || !strings.Contains(listOut, "ok") || !strings.Contains(listOut, "feral -A acct tui") {
+		t.Errorf("link list (%v):\n%s", listErr, listOut)
 	}
 
 	w.mustRun(t, "feral", "link", "rm", "mt", "--dir", w.binDir)

@@ -254,41 +254,42 @@ func parseICSRecurrence(child *ical.Component, ev *ICSEvent) {
 		ev.RecurrenceID = prop.Value
 	}
 	if prop := child.Props.Get(ical.PropRecurrenceRule); prop != nil {
-		ev.RRule = prop.Value
+		ev.RRule = email.SanitizeLine(prop.Value)
 	}
 	for _, prop := range child.Props["RDATE"] {
-		ev.RDates = append(ev.RDates, prop.Value)
+		ev.RDates = append(ev.RDates, email.SanitizeLine(prop.Value))
 	}
 	for _, prop := range child.Props["EXDATE"] {
-		ev.ExDates = append(ev.ExDates, prop.Value)
+		ev.ExDates = append(ev.ExDates, email.SanitizeLine(prop.Value))
 	}
 }
 
 // parseSingleICSEvent reads one VEVENT into an ICSEvent.
 //
-// Summary/Description/Location/Organizer/Attendees are shown verbatim by
+// Summary/Description/Location/Organizer/Attendees -- and, through
+// email.SanitizeLine, Status/RRule/RDates/ExDates -- are shown verbatim by
 // every ICS-rendering view in the TUI, the same way email.Email's
 // Subject/From are shown verbatim by the message list and detail views --
-// so they get the same email.StripEscapeSequences treatment
-// email.ParseReader already applies, or a malicious .ics attachment could
-// manipulate the terminal purely through its own property values.
+// so they get the same sanitizing treatment email.ParseReader already
+// applies (the one-line fields through email.SanitizeLine), or a malicious
+// .ics attachment could manipulate the terminal through its property values.
 func parseSingleICSEvent(child *ical.Component, defaultCalTz string) *ICSEvent {
 	ev := &ICSEvent{}
 	if prop := child.Props.Get(ical.PropUID); prop != nil {
 		ev.UID = prop.Value
 	}
 	if prop := child.Props.Get(ical.PropSummary); prop != nil {
-		ev.Summary = email.StripEscapeSequences(prop.Value)
+		ev.Summary = email.StripEscapeSequences(icsText(prop, true))
 	}
 	if prop := child.Props.Get(ical.PropDescription); prop != nil {
-		ev.Description = email.StripEscapeSequences(prop.Value)
+		ev.Description = email.StripEscapeSequences(icsText(prop, false))
 	}
 	if prop := child.Props.Get(ical.PropLocation); prop != nil {
-		ev.Location = email.StripEscapeSequences(prop.Value)
+		ev.Location = email.StripEscapeSequences(icsText(prop, true))
 	}
 	ev.ConferenceURL, ev.Location = parseICSConferenceURL(child, ev.Location)
 	if prop := child.Props.Get(ical.PropStatus); prop != nil {
-		ev.Status = prop.Value
+		ev.Status = email.SanitizeLine(prop.Value)
 	}
 
 	parseICSRecurrence(child, ev)
@@ -300,10 +301,52 @@ func parseSingleICSEvent(child *ical.Component, defaultCalTz string) *ICSEvent {
 	return ev
 }
 
+// icsText is a TEXT property's value with its RFC 5545 escapes undone: "\,"
+// "\;" and "\\" are the character, "\n" and "\N" a line break, and any other
+// backslash stays as written. go-ical's Text is not used: it splits at an
+// unescaped comma and keeps the first piece, and senders write one ("Lunch,
+// then coffee") often enough. An invitation read verbatim showed "Budget\,
+// review". A one-line field passes oneLine, which folds line breaks to spaces.
+func icsText(prop *ical.Prop, oneLine bool) string {
+	v := prop.Value
+	var sb strings.Builder
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '\\' && i+1 < len(v) {
+			switch n := v[i+1]; n {
+			case '\\', ';', ',':
+				sb.WriteByte(n)
+				i++
+				continue
+			case 'n', 'N':
+				c = '\n'
+				i++
+			}
+		}
+		if oneLine && (c == '\n' || c == '\r') {
+			c = ' '
+		}
+		sb.WriteByte(c)
+	}
+	return sb.String()
+}
+
+// decodeICS decodes icsContent, turning a panic in go-ical into an error: its
+// decoder indexes past the end of a parameter with no value (the four bytes
+// "0;0=", found by fuzzing), and an invitation is sender text, so any
+// message carrying one would otherwise crash the TUI or show.
+func decodeICS(icsContent string) (cal *ical.Calendar, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			cal, err = nil, fmt.Errorf("malformed ICS: %v", r)
+		}
+	}()
+	return ical.NewDecoder(strings.NewReader(icsContent)).Decode()
+}
+
 // ParseAllICSEvents extracts and parses all VEVENT blocks from an ICS string using go-ical.
 func ParseAllICSEvents(icsContent string) ([]*ICSEvent, error) {
-	dec := ical.NewDecoder(strings.NewReader(icsContent))
-	cal, err := dec.Decode()
+	cal, err := decodeICS(icsContent)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode ICS calendar: %w", err)
 	}

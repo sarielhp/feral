@@ -2,10 +2,14 @@ package gmail
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
+
+	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/report"
 
 	gmailapi "google.golang.org/api/gmail/v1"
+	"google.golang.org/api/googleapi"
 )
 
 func (c *client) SendEmail(rawBytes []byte) error {
@@ -24,6 +28,10 @@ func sendGmailEmailREST(rep report.Reporter, config *Config, rawBytes []byte) er
 	}
 
 	_, err = srv.Users.Messages.Send("me", gMsg).Do()
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) && mailclient.ServerMayHaveActed(gErr.Code) {
+		return fmt.Errorf("failed to send raw email via Gmail REST API: %w: %w", mailclient.ErrSendOutcomeUnknown, err)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to send raw email via Gmail REST API: %w", err)
 	}

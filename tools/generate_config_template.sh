@@ -55,6 +55,8 @@ cat << 'EOF' > "$TEMPLATE_PATH"
   "browser": "browser-name",
   "attachment_save_dir": "~/Downloads",
   "tui_watch": true,
+  "tui_key_hints": true,
+  "detach_unread": true,
   "save_locations": [
     "~/Downloads",
     "~"

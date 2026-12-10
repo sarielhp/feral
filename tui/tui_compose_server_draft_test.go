@@ -18,6 +18,9 @@ import (
 
 func composeWithTrash(t *testing.T) (*tuiModel, *mailclient.MockMailClient) {
 	t.Helper()
+	prevToast := sentToastFor
+	sentToastFor = time.Millisecond
+	t.Cleanup(func() { sentToastFor = prevToast })
 	m, mock, tempDir := setupTestComposeModel(t, false)
 	m.cfg.ConfigDir = tempDir
 	m.bk.Folders = stubFolders{
@@ -127,6 +130,10 @@ func key(r string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyEsc}
 	case "ctrl+c":
 		return tea.KeyMsg{Type: tea.KeyCtrlC}
+	case "ctrl+r":
+		return tea.KeyMsg{Type: tea.KeyCtrlR}
+	case "ctrl+t":
+		return tea.KeyMsg{Type: tea.KeyCtrlT}
 	case "f3":
 		return tea.KeyMsg{Type: tea.KeyF3}
 	case "f5":

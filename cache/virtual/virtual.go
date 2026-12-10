@@ -11,6 +11,7 @@ package virtual
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -57,6 +58,9 @@ func virtualPath(downloadDir, name string) string {
 // mirror, so a reader never observes the two out of step.
 func Save(account cachedir.Account, vm *Mailbox) error {
 	downloadDir := account.Path()
+	if downloadDir == "" {
+		return errors.New("cache directory is empty")
+	}
 	release, err := dirlock.Guard(downloadDir)
 	if err != nil {
 		slog.Debug("cache lock unavailable, continuing with in-process lock only",
@@ -77,13 +81,18 @@ func Save(account cachedir.Account, vm *Mailbox) error {
 
 	// Also mirror into label index under virtual/<name> or virtual_<name>
 	virtualLabelName := "virtual/" + vm.Name
-	_ = folderindex.ReplaceAll(account, virtualLabelName, vm.MessageIDs)
+	if err := folderindex.ReplaceAll(account, virtualLabelName, vm.MessageIDs); err != nil {
+		return fmt.Errorf("mirror virtual mailbox %q in folder index: %w", vm.Name, err)
+	}
 	return nil
 }
 
 // Load reads a Mailbox from the cache.
 func Load(account cachedir.Account, name string) (*Mailbox, error) {
 	downloadDir := account.Path()
+	if downloadDir == "" {
+		return nil, os.ErrNotExist
+	}
 	p := virtualPath(downloadDir, name)
 	data, err := os.ReadFile(p)
 	if err != nil {
@@ -106,6 +115,9 @@ func Load(account cachedir.Account, name string) (*Mailbox, error) {
 // hide the others.
 func List(account cachedir.Account) ([]Mailbox, error) {
 	downloadDir := account.Path()
+	if downloadDir == "" {
+		return nil, nil
+	}
 	dir := virtualDir(downloadDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -144,6 +156,12 @@ func List(account cachedir.Account) ([]Mailbox, error) {
 // not an error.
 func Delete(account cachedir.Account, name string) error {
 	downloadDir := account.Path()
+	if downloadDir == "" {
+		return nil
+	}
+	if cfg_g.LocalWritesForbidden() {
+		return fmt.Errorf("saved search %q: %w", name, cfg_g.ErrLocalWriteForbidden)
+	}
 	release, err := dirlock.Guard(downloadDir)
 	if err != nil {
 		slog.Debug("cache lock unavailable, continuing with in-process lock only",
@@ -153,7 +171,9 @@ func Delete(account cachedir.Account, name string) error {
 
 	// Clear the mirror rather than removing the key: folderindex has no
 	// delete-a-folder operation, and an empty index is what "no messages" is.
-	_ = folderindex.ReplaceAll(account, "virtual/"+name, []email.ID{})
+	if err := folderindex.ReplaceAll(account, "virtual/"+name, []email.ID{}); err != nil {
+		return fmt.Errorf("clear virtual mailbox %q from folder index: %w", name, err)
+	}
 	if err := os.Remove(virtualPath(downloadDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -185,6 +205,9 @@ func NameForQuery(query string) string {
 // re-sanitizing its name, has no such round-trip to break.
 func FindMessageFolder(account cachedir.Account, msgID email.ID) string {
 	downloadDir := account.Path()
+	if downloadDir == "" {
+		return ""
+	}
 	// First check virtual mailboxes
 	vDir := virtualDir(downloadDir)
 	if entries, err := os.ReadDir(vDir); err == nil {

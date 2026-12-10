@@ -27,7 +27,6 @@ func loadFolderEmail(downloadDir cachedir.Account, id email.ID, _ *mime.WordDeco
 		return PlaceholderEmail(id)
 	}
 
-	em.Subject = email.ReverseHebrewRuns(em.Subject)
 	em.IsSpam = isSpam
 	em.IsAuthored = authored
 	if res != nil {
@@ -70,7 +69,7 @@ func emailState(eml email.Email) string {
 
 func renderEmailRow(w io.Writer, eml email.Email, isEven bool, senderWidth, subjectWidth, idWidth int, verbose bool) {
 	senderPlain := eml.SenderColumn(verbose)
-	senderPadded := padOrTruncate(senderPlain, senderWidth)
+	senderPadded := email.BidiCell(senderPlain, senderWidth)
 	senderState := emailState(eml)
 	senderDisp := getCellStyle(senderState, isEven).Sprint(senderPadded)
 
@@ -83,7 +82,7 @@ func renderEmailRow(w io.Writer, eml email.Email, isEven bool, senderWidth, subj
 	case eml.IsSpam:
 		subjectPlain = "[SPAM] " + subjectPlain
 	}
-	subjectPadded := padOrTruncate(subjectPlain, subjectWidth)
+	subjectPadded := subjectCell(subjectPlain, subjectWidth)
 	subjectDisp := getCellStyle(senderState, isEven).Sprint(subjectPadded)
 
 	idPlain := string(email.ComputeShortID(eml.ID))

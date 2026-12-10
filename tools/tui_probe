@@ -1,0 +1,892 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# tui_probe -- drive the real TUI for agent UI review (plans/ui_review.md Step 1).
+#
+# One invocation per step, so an agent (or a person) can look at the program
+# the way a user does: start a session, press keys, read the screen as text,
+# take a screenshot, resize, and stop. Sessions persist their state (pid,
+# display, socket, home) in a session directory under ProjectTmp, and the
+# printed session id -- that directory's basename -- names it afterwards.
+#
+# Isolation is demo_gif's and the interactive harness's, never weaker than
+# either (interactive/harness_test.go, interactive/sandbox_test.go):
+#
+#   * always `--read-only tui`; no flag turns that off;
+#   * a private HOME with its own config.json (download_dir and browser
+#     inside the session; the browser only records the URLs it is given);
+#   * kitty `--config NONE` on a private Xvfb display, no WAYLAND_DISPLAY,
+#     DBUS_SESSION_BUS_ADDRESS pointing at a socket that does not exist;
+#   * the program runs on a sandbox PATH built exactly as the Go harness
+#     builds it: w3m/bogofilter/gpg/bat/batcat linked to the real tools, and
+#     a recording stub for every other program feral can start (editors, sh,
+#     pagers, openers, notify-send, ssh, clipboard tools). That sandbox is
+#     Go-only (interactive/sandbox_test.go), so its real/stub lists are
+#     reimplemented in Ruby below; the runner also holds the window when
+#     feral exits and records its status, so a quit or panic is detectable.
+#
+# Modes:
+#   --demo (default)  the synthetic mbox accounts of testdata/demo/mailbox.yml,
+#                     built by tools/demo_mbox.rb, as in demo_gif.
+#   --fixtures DIR    the .eml files in DIR (testdata/screens or
+#                     testdata/interactive) packed into one read-only mbox
+#                     account named "fixtures".
+#   --live ACCOUNT    only an account whose account_type is "test" in the
+#                     user's own config; just that account and its OAuth
+#                     token (plus gmail's credentials.json) are copied into
+#                     the private HOME, and anything else is refused before
+#                     starting. See tools/tui_probe_live.rb.
+#
+# Keys: each argument is sent in order. A known special key (enter, escape,
+# tab, space, f1..f12, ...), a common alias of one (pgdn, pagedown, esc,
+# slash, ...) or a modifier combination (ctrl+c) is a key name; a single
+# character is typed as a key. Any other multi-letter name is refused
+# whole, before anything is sent, listing the valid names: typing one
+# out letter by letter once sent p,g,d,n and deleted a message. Plain
+# words go through the explicit `text:TEXT` form, and `key:NAME` forces
+# a key name. Keys then waits until the screen is
+# unchanged for ~300 ms (at most 5 s); `screen` prints it as plain text.
+#
+# The binary run is the repository's bin/feral, rebuilt when it is missing
+# or older than the Go sources.
+#
+# Usage:
+#   tools/tui_probe start [--demo | --fixtures DIR | --live ACCOUNT] [--cols N --rows N]
+#   tools/tui_probe keys SESSION <key names or text>...
+#   tools/tui_probe screen SESSION
+#   tools/tui_probe shot SESSION FILE.png
+#   tools/tui_probe resize SESSION COLS ROWS
+#   tools/tui_probe stop SESSION
+#
+# Needs xvfb-run/Xvfb, kitty, ImageMagick (import), xdotool and go (when a
+# build is due). Tested by interactive/tui_probe_test.go (a Go test in
+# interactive/, gated by FERAL_INTERACTIVE=1, because it sits beside the
+# harness whose isolation it relies on); not part of tools/gate, too slow.
+
+require 'fileutils'
+require 'json'
+require 'open3'
+require 'optparse'
+require_relative 'demo_mbox'
+require_relative 'tmp_space'
+require_relative 'tui_probe_live'
+
+ProjectTmp.project = 'feral'
+
+ROOT = File.expand_path('..', __dir__)
+START_TOOLS = %w[xvfb-run Xvfb kitty import xdotool go].freeze
+# sandbox_real / sandboxStubs in interactive/sandbox_test.go, copied: the
+# real tools are linked when installed, the rest record and refuse.
+SANDBOX_REAL = %w[w3m bogofilter gpg bat batcat].freeze
+SANDBOX_STUBS = %w[
+  sh bash dash zsh fish editor sensible-editor vi vim nvim nano emacs emacsclient ed pager less more
+  xdg-open open sensible-browser x-www-browser www-browser firefox firefox-esr google-chrome chromium brave
+  lynx links notify-send ssh scp rsync curl wget xclip xsel wl-copy wl-paste mail sendmail msmtp
+].freeze
+SPECIAL_KEYS = (%w[enter escape esc tab space backtab home end up down left right page_up page_down delete backspace insert] +
+                (1..12).map { |n| "f#{n}" }).freeze
+# Common spellings of the special keys, alias to kitty's name for it.
+KEY_ALIASES = {
+  'pgdn' => 'page_down', 'pagedown' => 'page_down', 'pgdown' => 'page_down',
+  'pgup' => 'page_up', 'pageup' => 'page_up',
+  'return' => 'enter', 'bksp' => 'backspace', 'del' => 'delete', 'ins' => 'insert',
+  'arrowup' => 'up', 'arrowdown' => 'down', 'arrowleft' => 'left', 'arrowright' => 'right'
+}.freeze
+# Key names for single punctuation characters, resolved by typing the
+# character (or sending it under a modifier).
+TEXT_KEY_ALIASES = {
+  'slash' => '/', 'backslash' => '\\', 'plus' => '+', 'minus' => '-',
+  'comma' => ',', 'period' => '.', 'colon' => ':', 'semicolon' => ';'
+}.freeze
+KEY_MODIFIERS = %w[ctrl alt shift super cmd meta].freeze
+CELL_WIDTH_EST = 9
+CELL_HEIGHT_EST = 18
+MIN_COLS = 20
+MAX_COLS = 300
+MIN_ROWS = 5
+MAX_ROWS = 150
+READY_LIMIT = 20
+SETTLE_LIMIT = 5.0
+SETTLE_STABLE = 0.3
+SETTLE_POLL = 0.1
+USAGE = <<~USAGE
+  usage: tools/tui_probe start [--demo | --fixtures DIR | --live ACCOUNT] [--cols N --rows N]  (prints SESSION)
+         tools/tui_probe keys SESSION <key names or text>...
+         tools/tui_probe screen SESSION
+         tools/tui_probe shot SESSION FILE.png
+         tools/tui_probe resize SESSION COLS ROWS
+         tools/tui_probe stop SESSION
+  keys: a known key name or alias (enter, tab, pgdn, pageup, esc, slash,
+        f1, ctrl+c, ...) or key:NAME sends a key; a single character is
+        typed as a key; any other multi-letter name is refused, listing
+        the valid names; text:TEXT types plain text. Keys waits for the
+        screen to settle.
+USAGE
+
+def monotonic
+  Process.clock_gettime(Process::CLOCK_MONOTONIC)
+end
+
+def require_tools(names)
+  path = ENV.fetch('PATH', '').split(':')
+  missing = names.reject { |name| path.any? { |dir| File.executable?(File.join(dir, name)) } }
+  abort "tui_probe: missing tools: #{missing.join(', ')}" if missing.any?
+end
+
+def parse_positive(value, what)
+  number = Integer(value, 10)
+rescue ArgumentError, TypeError
+  abort "tui_probe: #{what} must be a number, got #{value.inspect}"
+else
+  number
+end
+
+def bounded_size(value, what, min, max)
+  number = parse_positive(value, what)
+  abort "tui_probe: #{what} must be #{min}..#{max}, got #{number}" unless (min..max).cover?(number)
+  number
+end
+
+# --- the binary: freshly built, or built now when missing or stale ---------
+
+def go_source_files
+  files = Dir.glob(File.join(ROOT, '**', '*.go'))
+  files += [File.join(ROOT, 'go.mod'), File.join(ROOT, 'go.sum')]
+  files.select { |f| File.file?(f) && !f.include?('/.git/') && !f.include?('/bin/') }
+end
+
+def sources_newer_than?(bin)
+  newest = go_source_files.map { |f| File.mtime(f) }.max
+  !newest.nil? && File.mtime(bin) < newest
+end
+
+def build_binary(bin)
+  tmp = "#{bin}.tmp#{Process.pid}"
+  out, status = Open3.capture2e('nice', '-n', '19', 'go', 'build', '-o', tmp, '.', chdir: ROOT)
+  unless status.success?
+    FileUtils.rm_f(tmp)
+    abort "tui_probe: go build failed:\n#{out}"
+  end
+  File.rename(tmp, bin)
+  bin
+end
+
+def ensure_binary
+  bin = File.join(ROOT, 'bin', 'feral')
+  return bin if File.executable?(bin) && !sources_newer_than?(bin)
+
+  FileUtils.mkdir_p(File.dirname(bin))
+  build_binary(bin)
+end
+
+# --- homes: the private config for each mode --------------------------------
+
+def write_executable(path, content)
+  File.write(path, content)
+  File.chmod(0o700, path)
+end
+
+def write_config(work, accounts, extra_files)
+  cfg_dir = File.join(work, 'home', '.config', 'feral')
+  FileUtils.mkdir_p(cfg_dir, mode: 0o700)
+  browser = File.join(work, 'browser')
+  write_executable(browser, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '#{File.join(work, 'opened.txt')}'\n")
+  config = { 'download_dir' => File.join(work, 'cache'), 'browser' => browser,
+             'accounts' => accounts, 'tui_watch' => false }
+  config_path = File.join(cfg_dir, 'config.json')
+  File.write(config_path, JSON.pretty_generate(config))
+  File.chmod(0o600, config_path)
+  extra_files.each do |name, data|
+    path = File.join(cfg_dir, File.basename(name))
+    File.binwrite(path, data)
+    File.chmod(0o600, path)
+  end
+end
+
+def demo_accounts(work)
+  mail_dir = File.join(work, 'mail')
+  FileUtils.mkdir_p(mail_dir)
+  DemoMbox.write(mail_dir).map do |name, path|
+    { 'name' => name, 'type' => 'mbox', 'path' => path, 'read_only' => true }
+  end
+end
+
+def mbox_date_for(path)
+  header = File.binread(path).lines.find { |line| line.start_with?('Date:') }
+  date = header&.sub(/\ADate:\s*/, '')&.strip
+  date.nil? || date.empty? ? 'Mon, 01 Jan 2024 00:00:00 +0000' : date.gsub(/\s+/, ' ')
+end
+
+# One mbox entry: a From_ separator, then the message byte for byte with
+# mboxrd escaping (as demo_mbox does), terminated by a blank line.
+def mbox_entry(path)
+  body = File.binread(path).gsub(/^(>*From )/, '>\1')
+  body += "\n" unless body.end_with?("\n")
+  "From MAILER-DAEMON #{mbox_date_for(path)}\n#{body}\n"
+end
+
+def fixtures_account(work, fixtures_dir)
+  files = Dir.glob(File.join(fixtures_dir, '*.eml'))
+  abort "tui_probe: --fixtures #{fixtures_dir} holds no .eml files" if files.empty?
+  mail_dir = File.join(work, 'mail')
+  FileUtils.mkdir_p(mail_dir)
+  path = File.join(mail_dir, 'fixtures.mbox')
+  File.binwrite(path, files.map { |f| mbox_entry(f) }.join)
+  [{ 'name' => 'fixtures', 'type' => 'mbox', 'path' => path, 'read_only' => true }]
+end
+
+def home_inputs(work, opts, live)
+  return [fixtures_account(work, opts.fetch(:fixtures)), {}] if opts[:mode] == :fixtures
+  return [demo_accounts(work), {}] unless opts[:mode] == :live
+
+  extra = {}
+  extra[live.fetch(:token_name)] = live.fetch(:token_data) if live[:token_name]
+  extra[live.fetch(:credentials_name)] = live.fetch(:credentials_data) if live[:credentials_name]
+  [[live.fetch(:account)], extra]
+end
+
+# --- the sandbox PATH: sandbox_test.go's lists, in Ruby ---------------------
+
+def link_real_tool(bin_dir, name)
+  found = ENV.fetch('PATH', '').split(':').map { |d| File.join(d, name) }.find { |p| File.executable?(p) }
+  File.symlink(found, File.join(bin_dir, name)) if found
+end
+
+def build_sandbox(work, tool_log)
+  bin_dir = File.join(work, 'sandbox-bin')
+  FileUtils.mkdir_p(bin_dir, mode: 0o700)
+  SANDBOX_REAL.each { |name| link_real_tool(bin_dir, name) }
+  stub = "#!/bin/sh\nprintf '%s\\n' \"${0##*/} $*\" >> '#{tool_log}'\nexit 1\n"
+  SANDBOX_STUBS.each { |name| write_executable(File.join(bin_dir, name), stub) }
+  bin_dir
+end
+
+# sandboxRunner in sandbox_test.go: run the program on the sandbox PATH,
+# record its exit status, then hold the window so a panic stays readable.
+def write_runner(work)
+  path = File.join(work, 'sandbox-run.sh')
+  content = <<~SH
+    #!/bin/sh
+    exitfile=$1
+    sandbox=$2
+    shift 2
+    PATH=$sandbox "$@"
+    echo $? > "$exitfile"
+    exec sleep 2147483647
+  SH
+  write_executable(path, content)
+  path
+end
+
+def launcher_script(width_px, height_px)
+  <<~SH
+    #!/bin/sh
+    printf 'DISPLAY=%s\\nXAUTHORITY=%s\\n' "$DISPLAY" "$XAUTHORITY" > "$1"
+    sock=$2
+    shift 2
+    exec kitty --config NONE -o allow_remote_control=yes --listen-on "$sock" \\
+      -o font_size=11 -o remember_window_size=no -o cursor_blink_interval=0 \\
+      -o window_padding_width=0 -o linux_display_server=x11 \\
+      -o initial_window_width=#{width_px} -o initial_window_height=#{height_px} "$@"
+  SH
+end
+
+# The whole environment of everything the session starts: no
+# WAYLAND_DISPLAY, no credentials, a session bus that does not exist.
+def clean_env(work)
+  run = File.join(work, 'run')
+  tmp = File.join(work, 'tmp')
+  FileUtils.mkdir_p([run, tmp], mode: 0o700)
+  { 'PATH' => ENV.fetch('PATH'), 'HOME' => File.join(work, 'home'), 'USER' => ENV.fetch('USER', 'probe'),
+    'LANG' => 'C.UTF-8', 'TZ' => 'UTC', 'TMPDIR' => tmp, 'XDG_RUNTIME_DIR' => run,
+    'LIBGL_ALWAYS_SOFTWARE' => '1', 'DBUS_SESSION_BUS_ADDRESS' => "unix:path=#{File.join(work, 'no-bus')}",
+    'NO_AT_BRIDGE' => '1', 'GIO_USE_VFS' => 'local', 'GVFS_DISABLE_FUSE' => '1' }
+end
+
+# --- a running (or finished) session -----------------------------------------
+
+class ProbeSession
+  def initialize(dir, state)
+    @dir = dir
+    @state = state
+  end
+
+  attr_reader :dir, :state
+
+  def id
+    File.basename(dir)
+  end
+
+  def pid
+    state.fetch('pid')
+  end
+
+  def sock
+    state.fetch('sock')
+  end
+
+  def save_state
+    File.write(File.join(dir, 'state.json'), JSON.pretty_generate(state))
+  end
+
+  def kitty(...)
+    Open3.capture2e('kitty', '@', '--to', sock, ...)
+  end
+
+  def kitty!(*args)
+    out, status = kitty(*args)
+    abort "tui_probe: kitty #{args.join(' ')} failed:\n#{out}" unless status.success?
+    out
+  end
+
+  def kitty_ok?
+    _, status = kitty('ls')
+    status.success?
+  end
+
+  def screen_text(ansi: false)
+    args = ['get-text', '--match', 'id:1']
+    args << '--ansi' if ansi
+    out, status = kitty(*args)
+    status.success? ? out : nil
+  end
+
+  # [columns, lines] as kitty reports them, or nil when kitty does not answer.
+  def window_cells
+    out, status = kitty('ls')
+    return nil unless status.success?
+
+    window = JSON.parse(out).dig(0, 'tabs', 0, 'windows', 0)
+    window && [window['columns'], window['lines']]
+  rescue JSON::ParserError
+    nil
+  end
+
+  def display_env
+    path = state.fetch('display_env')
+    return {} unless File.file?(path)
+
+    File.read(path).split.to_h { |kv| kv.split('=', 2) }.select { |k, v| k && v }
+  end
+
+  def exited_status
+    file = state['exit_file']
+    return nil unless file && File.file?(file)
+
+    File.read(file).strip
+  end
+
+  def process_group_alive?
+    Process.kill(0, -pid)
+    true
+  rescue Errno::ESRCH
+    false
+  rescue Errno::EPERM
+    true
+  end
+
+  # Why the session no longer runs, or nil while it does. The sandbox runner
+  # holds the kitty window after feral exits, so the exit file -- not the
+  # window -- is what says the program is gone.
+  def dead_reason
+    status = exited_status
+    return "the program exited with status #{status}" if status
+    return 'its process group is gone' unless process_group_alive?
+    return 'kitty does not answer' unless kitty_ok?
+
+    nil
+  end
+
+  def ensure_alive!
+    reason = dead_reason
+    abort "tui_probe: session #{id} is stale: #{reason}; run `tools/tui_probe stop #{id}` to clean it up" if reason
+  end
+
+  # Waits until the screen is unchanged for ~300 ms, at most SETTLE_LIMIT.
+  def settle
+    deadline = monotonic + SETTLE_LIMIT
+    last = nil
+    changed_at = monotonic
+    loop do
+      status = exited_status
+      abort "tui_probe: the program exited with status #{status} during keys" if status
+      now = screen_text(ansi: true)
+      if now != last
+        last = now
+        changed_at = monotonic
+      end
+      return if monotonic - changed_at >= SETTLE_STABLE
+      return if monotonic >= deadline
+
+      sleep SETTLE_POLL
+    end
+  end
+
+  def poll_cells(cols, rows, seconds)
+    deadline = monotonic + seconds
+    loop do
+      return true if window_cells == [cols, rows]
+      return false if monotonic >= deadline
+
+      sleep 0.15
+    end
+  end
+
+  # The X window id of this session's kitty, last match as the harness takes
+  # it, on this session's own display.
+  def x_window_id(env)
+    out, status = Open3.capture2e(env, 'xdotool', 'search', '--class', 'kitty')
+    return nil unless status.success?
+
+    id = out.strip.split("\n").last
+    id.nil? || id.empty? ? nil : id
+  end
+
+  def window_pixels(env)
+    id = x_window_id(env)
+    return nil unless id
+
+    out, status = Open3.capture2e(env, 'xdotool', 'getwindowgeometry', '--shell', id)
+    return nil unless status.success?
+
+    fields = out.split.to_h { |kv| kv.split('=', 2) }
+    [Integer(fields.fetch('WIDTH')), Integer(fields.fetch('HEIGHT'))]
+  rescue KeyError, ArgumentError
+    nil
+  end
+
+  # One pixel-exact step: scale the window by target/current cells and let
+  # kitty re-derive the cell count. No window manager is involved.
+  def pixel_resize_step?(cols, rows)
+    cells = window_cells
+    pixels = window_pixels(display_env)
+    return false unless cells && pixels
+
+    width = cols == cells[0] ? pixels[0] : [(pixels[0].to_f * cols / cells[0]).round, 1].max
+    height = rows == cells[1] ? pixels[1] : [(pixels[1].to_f * rows / cells[1]).round, 1].max
+    target = [width, height]
+    return false if target == pixels
+
+    id = x_window_id(display_env)
+    return false unless id
+
+    _, status = Open3.capture2e(display_env, 'xdotool', 'windowsize', '--sync', id, target[0].to_s, target[1].to_s)
+    status.success?
+  end
+
+  # kitty sizes in cells directly (--unit=cells); the pixel steps cover the
+  # case where that is refused. True only when kitty reports the size asked.
+  def resize_to?(cols, rows)
+    return true if window_cells == [cols, rows]
+
+    kitty('resize-os-window', '--match', 'id:1', '--unit=cells', '--width', cols.to_s, '--height', rows.to_s)
+    return true if poll_cells(cols, rows, 2.0)
+
+    4.times do
+      pixel_resize_step?(cols, rows)
+      return true if poll_cells(cols, rows, 0.5)
+    end
+    window_cells == [cols, rows]
+  end
+
+  def record_size
+    cells = window_cells
+    return unless cells
+
+    state['cols'] = cells[0]
+    state['rows'] = cells[1]
+  end
+
+  # Stops the process group, then anything that escaped it but still carries
+  # the session directory in its environment or working directory, and
+  # removes the session directory.
+  def stop!
+    signal_group('TERM')
+    wait_group_gone(3)
+    signal_group('KILL')
+    reap_carriers
+    FileUtils.rm_rf(dir)
+  end
+
+  def signal_group(signal)
+    Process.kill(signal, -pid)
+  rescue Errno::ESRCH, Errno::EPERM
+    nil
+  end
+
+  def wait_group_gone(seconds)
+    deadline = monotonic + seconds
+    sleep 0.1 while process_group_alive? && monotonic < deadline
+  end
+
+  def reap_carriers
+    sleep 0.3
+    carrier_pids.each do |carrier|
+      Process.kill('TERM', carrier)
+    rescue SystemCallError
+      next
+    end
+    sleep 0.5
+    carrier_pids.each do |carrier|
+      Process.kill('KILL', carrier)
+    rescue SystemCallError
+      next
+    end
+  end
+
+  def carrier_pids
+    Dir.glob('/proc/[0-9]*/environ').filter_map { |path| carrier_pid(path) }
+  end
+
+  # The pid behind an environ path when it carries this session, else nil.
+  # This process and its parent (the shell that ran stop) are never targets.
+  def carrier_pid(environ_path)
+    carrier = File.basename(File.dirname(environ_path)).to_i
+    return nil if carrier == Process.pid || carrier == Process.ppid
+
+    carries_session?(carrier, environ_path) ? carrier : nil
+  rescue SystemCallError
+    nil
+  end
+
+  def carries_session?(carrier, environ_path)
+    return true if File.binread(environ_path).include?(dir)
+
+    cwd = File.readlink("/proc/#{carrier}/cwd")
+    cwd == dir || cwd.start_with?("#{dir}/")
+  rescue SystemCallError
+    false
+  end
+end
+
+def load_session(id)
+  unless id.is_a?(String) && id.match?(/\A[A-Za-z0-9][A-Za-z0-9._-]*\z/) && !id.include?('..')
+    abort "tui_probe: invalid session id #{id.inspect}"
+  end
+  root = File.expand_path(ProjectTmp.dir('tui-probe'))
+  dir = File.expand_path(File.join(root, id))
+  abort "tui_probe: no such session #{id.inspect} (stopped, or never started)" unless dir.start_with?("#{root}/") && File.directory?(dir)
+  state_path = File.join(dir, 'state.json')
+  abort "tui_probe: session #{id} is stale: #{state_path} is missing" unless File.file?(state_path)
+  state = TuiProbeLive.read_json_object(state_path, 'session state')
+  abort "tui_probe: session #{id} is stale: #{state_path} is damaged" unless state['pid'].is_a?(Integer) && state['sock'].is_a?(String)
+  ProbeSession.new(dir, state)
+end
+
+def log_tail(dir)
+  path = File.join(dir, 'xvfb.log')
+  return '' unless File.file?(path)
+
+  File.read(path)[-2000..] || ''
+end
+
+# Raised (not aborted) so a failed start can clean its session up first.
+def wait_ready(session)
+  deadline = monotonic + READY_LIMIT
+  env_file = session.state.fetch('display_env')
+  loop do
+    status = session.exited_status
+    raise "feral exited immediately with status #{status}; see #{File.join(session.dir, 'home', '.config', 'feral', 'logs')}" if status
+    return if File.exist?(env_file) && session.kitty_ok?
+    raise "kitty did not start; see #{File.join(session.dir, 'xvfb.log')}:\n#{log_tail(session.dir)}" if monotonic >= deadline
+
+    sleep 0.2
+  end
+end
+
+def spawn_session(work, opts, live, runner, sandbox_dir, bin)
+  width_px = (opts.fetch(:cols) * CELL_WIDTH_EST) + 40
+  height_px = (opts.fetch(:rows) * CELL_HEIGHT_EST) + 40
+  screen_w = [(opts.fetch(:cols) * 20) + 400, 1600].max
+  screen_w = [screen_w, 4000].min
+  screen_h = [(opts.fetch(:rows) * 36) + 300, 1200].max
+  screen_h = [screen_h, 3000].min
+  launcher = File.join(work, 'launch.sh')
+  write_executable(launcher, launcher_script(width_px, height_px))
+  sock = "unix:#{File.join(work, 'kitty.sock')}"
+  args = [runner, File.join(work, 'exit.code'), sandbox_dir, bin, '--read-only']
+  args += ['--account', live.fetch(:account).fetch('name')] if opts[:mode] == :live
+  args << 'tui'
+  log = File.join(work, 'xvfb.log')
+  Process.spawn(clean_env(work), 'xvfb-run', '-a', '-s', "-screen 0 #{screen_w}x#{screen_h}x24",
+                launcher, File.join(work, 'display.env'), sock, *args,
+                chdir: work, pgroup: true, unsetenv_others: true, in: File::NULL, %i[out err] => [log, 'w'])
+end
+
+def initial_state(work, pid, opts, live, bin)
+  { 'pid' => pid, 'mode' => opts.fetch(:mode).to_s,
+    'account' => live&.fetch(:account)&.fetch('name'),
+    'cols' => opts.fetch(:cols), 'rows' => opts.fetch(:rows),
+    'requested_cols' => opts.fetch(:cols), 'requested_rows' => opts.fetch(:rows),
+    'sock' => "unix:#{File.join(work, 'kitty.sock')}",
+    'display_env' => File.join(work, 'display.env'),
+    'exit_file' => File.join(work, 'exit.code'),
+    'bin' => bin, 'created_at' => Time.now.to_i }
+end
+
+def cleanup_failed_start(work, session)
+  if session
+    session.stop!
+  else
+    FileUtils.rm_rf(work)
+  end
+rescue StandardError => e
+  warn "tui_probe: cleaning up the failed start ran into #{e.message}; #{work} may remain"
+end
+
+def parse_start_options(argv)
+  opts = { mode: :demo, demo: false, fixtures: nil, live: nil, cols: 120, rows: 40 }
+  parser = OptionParser.new do |o|
+    o.banner = 'usage: tools/tui_probe start [--demo | --fixtures DIR | --live ACCOUNT] [--cols N] [--rows N]'
+    o.on('--demo', 'the synthetic demo mbox accounts (default)') { opts[:demo] = true }
+    o.on('--fixtures DIR', 'one mbox account from DIR\'s .eml files') { |v| opts[:fixtures] = v }
+    o.on('--live ACCOUNT', 'a test account of the user config (token copied)') { |v| opts[:live] = v }
+    o.on('--cols N', 'terminal columns (default 120)') { |v| opts[:cols] = v }
+    o.on('--rows N', 'terminal rows (default 40)') { |v| opts[:rows] = v }
+    o.on('-h', '--help', 'show this help') { opts[:help] = true }
+  end
+  args = argv.dup
+  begin
+    parser.parse!(args)
+  rescue OptionParser::ParseError => e
+    abort "tui_probe: #{e.message}\n#{parser.banner}"
+  end
+  abort "tui_probe: unknown start arguments: #{args.join(' ')}" unless args.empty?
+  chosen = [opts[:demo], !opts[:fixtures].nil?, !opts[:live].nil?].count(true)
+  abort 'tui_probe: --demo, --fixtures and --live are alternatives; give only one' if chosen > 1
+  opts[:mode] = :fixtures if opts[:fixtures]
+  opts[:mode] = :live if opts[:live]
+  puts "#{parser.banner}\n#{USAGE}" if opts[:help]
+  exit 0 if opts[:help]
+  opts[:cols] = bounded_size(opts[:cols], '--cols', MIN_COLS, MAX_COLS) if opts[:cols].is_a?(String)
+  opts[:rows] = bounded_size(opts[:rows], '--rows', MIN_ROWS, MAX_ROWS) if opts[:rows].is_a?(String)
+  validate_mode_options(opts)
+  opts
+end
+
+def validate_mode_options(opts)
+  return unless opts[:mode] == :fixtures
+
+  dir = File.expand_path(opts.fetch(:fixtures).to_s)
+  abort "tui_probe: --fixtures needs a directory, got #{opts[:fixtures].inspect}" unless File.directory?(dir)
+  abort "tui_probe: --fixtures #{dir} holds no .eml files" if Dir.glob(File.join(dir, '*.eml')).empty?
+  opts[:fixtures] = dir
+end
+
+def cmd_start(argv)
+  opts = parse_start_options(argv)
+  require_tools(START_TOOLS)
+  live = TuiProbeLive.prepare_live(opts[:live]) if opts[:mode] == :live
+  bin = ensure_binary
+  work = ProjectTmp.mktmpdir('tui-probe')
+  session = nil
+  begin
+    accounts, extra = home_inputs(work, opts, live)
+    write_config(work, accounts, extra)
+    sandbox_dir = build_sandbox(work, File.join(work, 'tools.log'))
+    runner = write_runner(work)
+    pid = spawn_session(work, opts, live, runner, sandbox_dir, bin)
+    session = ProbeSession.new(work, initial_state(work, pid, opts, live, bin))
+    session.save_state
+    wait_ready(session)
+    unless session.resize_to?(opts.fetch(:cols), opts.fetch(:rows))
+      warn "tui_probe: window is #{session.window_cells.inspect} cells, not #{opts.fetch(:cols)}x#{opts.fetch(:rows)}; continuing anyway"
+    end
+    session.record_size
+    session.save_state
+  rescue StandardError => e
+    cleanup_failed_start(work, session)
+    abort "tui_probe: start failed: #{e.message}"
+  end
+  puts File.basename(work)
+end
+
+# --- keys ---------------------------------------------------------------------
+
+# canonical_key_name is the kitty key name for name, resolving the
+# aliases above, or nil when name is not a known key name.
+def canonical_key_name(name)
+  down = name.downcase
+  return down if SPECIAL_KEYS.include?(down)
+  return KEY_ALIASES[down] if KEY_ALIASES.key?(down)
+  return TEXT_KEY_ALIASES[down] if TEXT_KEY_ALIASES.key?(down)
+
+  nil
+end
+
+# valid_key_names is every key name the refusal lists.
+def valid_key_names
+  (SPECIAL_KEYS + KEY_ALIASES.keys + TEXT_KEY_ALIASES.keys).uniq.sort
+end
+
+# refuse_unknown_key stops the whole keys invocation: a multi-letter
+# name nobody knows must not be typed out letter by letter.
+def refuse_unknown_key(name)
+  abort "tui_probe: unknown key name #{name.inspect}; valid key names are: #{valid_key_names.join(', ')} " \
+        '(single characters are typed as keys; plain words go through text:TEXT)'
+end
+
+# resolve_key_name resolves a key name or modifier combination to the
+# kitty send-key argument, refusing a base it does not know.
+def resolve_key_name(name)
+  abort 'tui_probe: key: needs a key name after it' if name.nil? || name.empty?
+
+  parts = name.split('+')
+  base = parts.fetch(-1)
+  canonical = canonical_key_name(base)
+  canonical ||= base if base.length == 1
+  refuse_unknown_key(name) if canonical.nil?
+  modifiers = parts[0...-1].map(&:downcase)
+  refuse_unknown_key(name) unless (modifiers - KEY_MODIFIERS).empty?
+
+  (modifiers + [canonical]).join('+')
+end
+
+# key_action_for is the resolved action for a canonical key name: a
+# bare punctuation character (slash and friends) is typed as text,
+# which needs no key-name lookup on kitty's side.
+def key_action_for(name)
+  return [:text, name] if name.length == 1 && !name.match?(/[A-Za-z0-9]/)
+
+  [:key, name]
+end
+
+# multi_letter_key? is an argument shaped like a key name but longer
+# than one character: the shape that must be refused when unknown,
+# instead of typed out as the letters it is made of.
+def multi_letter_key?(arg)
+  arg.length > 1 && arg.match?(/\A[A-Za-z][A-Za-z0-9_-]*\z/)
+end
+
+def modifier_key?(arg)
+  parts = arg.split('+')
+  return false if parts.length < 2
+
+  modifiers = parts[0...-1].map(&:downcase)
+  return false unless (modifiers - KEY_MODIFIERS).empty?
+
+  base = parts.fetch(-1)
+  !canonical_key_name(base).nil? || base.length == 1
+end
+
+def key_name?(arg)
+  return true unless canonical_key_name(arg).nil?
+
+  modifier_key?(arg)
+end
+
+# resolve_key_arg resolves one keys argument to a [:key, name] or
+# [:text, text] action, refusing an unknown multi-letter key name.
+def resolve_key_arg(arg)
+  return key_action_for(resolve_key_name(arg[4..])) if arg.start_with?('key:')
+
+  if arg.start_with?('text:')
+    text = arg[5..] || ''
+    abort 'tui_probe: empty text to type' if text.empty?
+
+    return [:text, text]
+  end
+  return key_action_for(resolve_key_name(arg)) if key_name?(arg)
+
+  refuse_unknown_key(arg) if multi_letter_key?(arg)
+  [:text, arg]
+end
+
+def type_text(session, text)
+  abort 'tui_probe: empty text to type' if text.empty?
+  text.each_char { |ch| session.kitty!('send-text', '--match', 'id:1', '--', ch) }
+end
+
+def send_key_arg(session, arg)
+  kind, value = resolve_key_arg(arg)
+  if kind == :key
+    session.kitty!('send-key', '--match', 'id:1', value)
+    return
+  end
+
+  type_text(session, value)
+end
+
+def cmd_keys(argv)
+  abort 'usage: tools/tui_probe keys SESSION <key names or text>...' if argv.length < 2
+  session = load_session(argv.fetch(0))
+  session.ensure_alive!
+  # Resolve every argument first, so an unknown key name refuses the
+  # whole invocation before a single earlier key is sent.
+  argv[1..].each { |arg| resolve_key_arg(arg) }
+  argv[1..].each { |arg| send_key_arg(session, arg) }
+  session.settle
+end
+
+# --- screen, shot, resize, stop ------------------------------------------------
+
+def exact_args(argv, count, usage)
+  abort "usage: #{usage}" unless argv.length == count
+end
+
+def cmd_screen(argv)
+  exact_args(argv, 1, 'tools/tui_probe screen SESSION')
+  session = load_session(argv.fetch(0))
+  session.ensure_alive!
+  text = session.screen_text
+  abort "tui_probe: session #{session.id} is stale: kitty will not give up its screen" if text.nil?
+  puts text.sub(/\n+\z/, '')
+end
+
+def import_window?(env, target, path)
+  _, status = Open3.capture2e(env, 'import', '-window', target, path)
+  status.success? && File.file?(path)
+end
+
+def cmd_shot(argv)
+  exact_args(argv, 2, 'tools/tui_probe shot SESSION FILE.png')
+  session = load_session(argv.fetch(0))
+  session.ensure_alive!
+  path = File.expand_path(argv.fetch(1))
+  FileUtils.mkdir_p(File.dirname(path))
+  env = session.display_env
+  target = session.x_window_id(env)
+  return if target && import_window?(env, target, path)
+  return if import_window?(env, 'root', path)
+
+  abort "tui_probe: import could not capture session #{session.id} (display #{env.fetch('DISPLAY', '?')})"
+end
+
+def cmd_resize(argv)
+  exact_args(argv, 3, 'tools/tui_probe resize SESSION COLS ROWS')
+  session = load_session(argv.fetch(0))
+  cols = bounded_size(argv.fetch(1), 'COLS', MIN_COLS, MAX_COLS)
+  rows = bounded_size(argv.fetch(2), 'ROWS', MIN_ROWS, MAX_ROWS)
+  session.ensure_alive!
+  achieved = session.resize_to?(cols, rows)
+  session.record_size
+  session.save_state
+  return if achieved
+
+  abort "tui_probe: could not resize session #{session.id} to #{cols}x#{rows} (window is #{session.window_cells.inspect} cells)"
+end
+
+def cmd_stop(argv)
+  exact_args(argv, 1, 'tools/tui_probe stop SESSION')
+  session = load_session(argv.fetch(0))
+  session.stop!
+end
+
+# --- dispatch -------------------------------------------------------------------
+
+def main(argv)
+  case argv.fetch(0, nil)
+  when 'start' then cmd_start(argv[1..])
+  when 'keys' then cmd_keys(argv[1..])
+  when 'screen' then cmd_screen(argv[1..])
+  when 'shot' then cmd_shot(argv[1..])
+  when 'resize' then cmd_resize(argv[1..])
+  when 'stop' then cmd_stop(argv[1..])
+  when '-h', '--help', 'help' then puts USAGE
+  else
+    warn USAGE
+    abort 'tui_probe: a subcommand is required (see usage above)'
+  end
+end
+
+main(ARGV)

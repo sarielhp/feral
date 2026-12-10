@@ -73,8 +73,8 @@ func (r *relayTracker) record(deps Deps, rep report.Reporter, st inboxage.Status
 
 // notifySendAlert is the desktop alert for a stalled relay: critical
 // urgency, so it stays on screen until dismissed.
-func notifySendAlert(title, body string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), deliverTimeout)
+func notifySendAlert(parent context.Context, title, body string) error {
+	ctx, cancel := context.WithTimeout(parent, deliverTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "notify-send", "--app-name=feral", "--icon=dialog-warning",
 		"--urgency=critical", "--", title, body)

@@ -248,11 +248,12 @@ func TestTagPrefixXExportsTheTaggedSetToMbox(t *testing.T) {
 	}
 }
 
-// Both prompts must render: the top bar switches on which one is open.
+// Both prompts must render: the tag-prefix menu on the bottom line, the
+// name prompt in the top bar.
 func TestSavePromptsRender(t *testing.T) {
 	m, _ := taggedSetFixture(t)
 	press(m, ";")
-	if view := m.View(); !strings.Contains(view, " ; (") {
+	if view := m.View(); !strings.Contains(view, "E:archive") {
 		t.Errorf("the tag-prefix hint must be on screen, got:\n%s", view)
 	}
 	press(m, "v")

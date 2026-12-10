@@ -77,8 +77,12 @@ func undoFixture(t *testing.T, backend string) *undoBox {
 	}
 	cfg := &cfg_g.Config{SelectedAccount: "Home", Accounts: []cfg_acc.AccountConfig{{Name: "Home", Type: backend}},
 		AccountCache: acct, Paths: cfg_g.Paths{CacheRoot: dir, ConfigDir: t.TempDir()}, Policy: cfg_g.Policy{SpamFolder: "Spam"}}
+	// The outlook fixture's cache is keyed by IDs that change on a move,
+	// which is what makes its batches unundoable.
+	caps := mailclient.Capabilities{IDsChangeOnMove: backend == "outlook"}
 	mock := &mailclient.MockMailClient{Cfg: cfg, RawMessages: raws, InboxFolderVal: "INBOX", BackendTypeVal: backend,
-		Labels: []string{"INBOX", "Archive", "Trash", "Spam", "Projects"}, DownloadedIDs: map[string][]email.ID{"INBOX": ids}}
+		CapabilitiesVal: caps,
+		Labels:          []string{"INBOX", "Archive", "Trash", "Spam", "Projects"}, DownloadedIDs: map[string][]email.ID{"INBOX": ids}}
 	client := mailclient.NewCheckingMailClient(cachingMock{mock}, "Home", nil)
 	bk := &Backend{Folders: stubFolders{ArchiveFn: fixedFolder("Archive"), TrashFn: fixedFolder("Trash"), SpamFn: fixedFolder("Spam")}}
 	m := newTuiModel(client, "INBOX", bk)
@@ -155,6 +159,22 @@ func sameIDs(a, b []email.ID) bool {
 	return slices.Equal(a, b)
 }
 
+// z with nothing to undo says so on screen: saveStatus alone is drawn
+// nowhere on the list, so the message went unseen in triage and list.
+func TestUndo_NothingToUndoShowsOnScreen(t *testing.T) {
+	b := undoFixture(t, "gmail")
+	b.keys("z")
+	if b.m.saveStatus != "Nothing to undo" {
+		t.Fatalf("saveStatus = %q, want 'Nothing to undo'", b.m.saveStatus)
+	}
+	if !b.m.noticeVisible() {
+		t.Error("nothing-to-undo is not shown as a notice")
+	}
+	if view := stripANSI(b.m.View()); !strings.Contains(view, "Nothing to undo") {
+		t.Errorf("list view does not show 'Nothing to undo':\n%s", view)
+	}
+}
+
 // Each undoable action, one message and tagged: z moves what it moved back to
 // INBOX, from the folder the action filed it in, and the folder index follows.
 func TestUndo_EachAction(t *testing.T) {
@@ -173,11 +193,11 @@ func TestUndo_EachAction(t *testing.T) {
 		title string
 	}{
 		{"archive", func(b *undoBox) { b.keys("E") }, one, "Archive", "Archived 1"},
-		{"delete to trash", func(b *undoBox) { b.keys("d") }, one, "Trash", "Deleted 1"},
-		{"mark as spam", func(b *undoBox) { b.keys("S") }, one, "Spam", "Marked as spam 1"},
+		{"delete to trash", func(b *undoBox) { b.keys("d", "y") }, one, "Trash", "Deleted 1"},
+		{"mark as spam", func(b *undoBox) { b.keys("S", "y") }, one, "Spam", "Marked as spam 1"},
 		{"archive tagged", tagged(";", "E"), two, "Archive", "Archived 2"},
-		{"delete tagged", tagged(";", "d"), two, "Trash", "Deleted 2"},
-		{"spam tagged", tagged(";", "S"), two, "Spam", "Marked as spam 2"},
+		{"delete tagged", tagged(";", "d", "y"), two, "Trash", "Deleted 2"},
+		{"spam tagged", tagged(";", "S", "y"), two, "Spam", "Marked as spam 2"},
 		{"move tagged to a folder", func(b *undoBox) {
 			b.m.taggedIDs = map[email.ID]bool{"m1": true, "m2": true}
 			_, cmd := b.m.executeBulkMoveToFolder(label.FromServer("Projects"))
@@ -190,9 +210,6 @@ func TestUndo_EachAction(t *testing.T) {
 			b.keys("enter")
 		}, two, "Projects", "Moved 2"},
 	}
-	// A tagged spam report goes through ReportSpam, which CheckingMailClient
-	// does not reconcile: the index keeps the messages until the next listing.
-	staleIndex := map[string]bool{"spam tagged": true}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := undoFixture(t, "jmap")
@@ -201,7 +218,7 @@ func TestUndo_EachAction(t *testing.T) {
 				t.Fatalf("after the action: %d entries, status %q; want one, offered", len(b.m.undoStack), b.m.saveStatus)
 			}
 			for _, id := range tt.ids {
-				if !staleIndex[tt.name] && slices.Contains(b.inbox(t), id) {
+				if slices.Contains(b.inbox(t), id) {
 					t.Fatalf("%s is still indexed in INBOX after the action", id)
 				}
 			}
@@ -234,7 +251,7 @@ func TestUndo_AfterTheListChanged(t *testing.T) {
 	b := undoFixture(t, "jmap")
 	b.keys("E")
 	b.selectID(t, "m3")
-	b.keys("d")
+	b.keys("d", "y")
 	b.mock.DownloadedIDs["INBOX"] = []email.ID{"m2"}
 	settle(b.m, b.m.loadEmailsCmd("INBOX"))
 	b.m.currentF = "Projects"
@@ -268,7 +285,7 @@ func TestUndo_DeleteRestoresTheOverride(t *testing.T) {
 	if err := msg.SetOverride(b.acct, "m1", msg.OverrideHam); err != nil {
 		t.Fatal(err)
 	}
-	b.keys("d")
+	b.keys("d", "y")
 	if _, err := msg.GetInfo(b.acct, "m1"); err == nil {
 		t.Fatal("delete kept the cached record; this test needs it gone")
 	}
@@ -276,6 +293,33 @@ func TestUndo_DeleteRestoresTheOverride(t *testing.T) {
 	info, err := msg.GetInfo(b.acct, "m1")
 	if err != nil || info.Override != msg.OverrideHam {
 		t.Fatalf("after undo: %+v, %v; want the ham override back", info, err)
+	}
+}
+
+// A batch on an account whose IDs change on a move is blocked at recording
+// time, whatever the backend is called; the same batch with stable IDs is
+// undoable.
+func TestNewUndoBatchIDsChangeOnMove(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		changed bool
+	}{
+		{name: "ids change on a move", changed: true},
+		{name: "ids stable on a move"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := &mailclient.MockMailClient{
+				Cfg:             &cfg_g.Config{SelectedAccount: "Home", AccountCache: cachedir.At(t.TempDir())},
+				CapabilitiesVal: mailclient.Capabilities{IDsChangeOnMove: tc.changed},
+			}
+			b := newUndoBatch(cl, label.FromServer("Archive"), label.FromServer("INBOX"), []email.ID{"m1"})
+			if tc.changed && b.blocked == "" {
+				t.Error("batch not blocked; its recorded IDs would name nothing after the move")
+			}
+			if !tc.changed && b.blocked != "" {
+				t.Errorf("batch blocked %q; its IDs survive a move", b.blocked)
+			}
+		})
 	}
 }
 
@@ -384,7 +428,7 @@ func TestUndo_SpamMarkUntrains(t *testing.T) {
 	b := undoFixture(t, "jmap")
 	filter := bogofiltertest.InstallLearning(t)
 	ledger := train.MessageIDPath(b.m.cfg.ConfigDir)
-	b.keys("S")
+	b.keys("S", "y")
 	if filter.Count(t, "-s") != 1 || !train.OpenOrEmpty(ledger).Has("m1") {
 		t.Fatalf("the mark registered %d times and recorded m1 = %v; want 1 and true",
 			filter.Count(t, "-s"), train.OpenOrEmpty(ledger).Has("m1"))

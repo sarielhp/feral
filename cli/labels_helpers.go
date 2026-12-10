@@ -42,7 +42,7 @@ func updateRuleLabels(w io.Writer, targetAcc *cfg_acc.AccountConfig, oldName, ne
 	for i, rule := range targetAcc.Rules {
 		if strings.EqualFold(rule.Label, oldName) {
 			targetAcc.Rules[i].Label = newName
-			fmt.Fprintf(w, "%s Updated routing rule '%s' to reference renamed label %q\n", app.PrefixSuccess, rule.Sender, newName)
+			fmt.Fprintf(w, "%s Updated routing rule '%s' to reference renamed label %q\n", app.PrefixSuccess, cfg_g.RuleDesc(rule), newName)
 		}
 	}
 }

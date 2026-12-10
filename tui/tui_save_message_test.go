@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,10 +37,23 @@ func confirmSaveIn(m *tuiModel, dir string) {
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
 }
 
-// F2 asks where to save, starting in the working directory, and never
+// savedName is the name F2 gives test-001 with raw's Date: its date and
+// short ID (email.MessageFileStem), the name `export` gives it too.
+func savedName(t *testing.T, raw []byte) string {
+	t.Helper()
+	em := email.ParseReader(bytes.NewReader(raw), "test-001", "")
+	if em == nil || em.EmailDate.IsZero() {
+		t.Fatalf("fixture has no date: %q", raw)
+	}
+	return email.MessageFileStem("test-001", em.EmailDate)
+}
+
+// F2 asks where to save, starting in the working directory, names the file by
+// the message's date and short ID -- never its subject -- and never
 // overwrites an earlier save.
 func TestF2SavesMessageWhereTheUserChooses(t *testing.T) {
-	raw := []byte("From: a@example.com\r\nSubject: Quarterly report: Q3\r\n\r\nbody\r\n")
+	raw := []byte("From: a@example.com\r\nSubject: invoice.pdf\r\nDate: Wed, 25 Nov 2026 14:30:00 +0000\r\n\r\nbody\r\n")
+	stem := savedName(t, raw)
 	cwd, _ := os.Getwd()
 	for _, mode := range []int{modeDetail, modeIndex} {
 		m := newDetailModel(t, 80, 30, "INBOX", nil)
@@ -53,14 +67,14 @@ func TestF2SavesMessageWhereTheUserChooses(t *testing.T) {
 		if m.fileBrowser.CurrentDir != cwd {
 			t.Errorf("mode %v: dialog starts in %q, want the working directory %q", mode, m.fileBrowser.CurrentDir, cwd)
 		}
-		if m.pendingSaveAtt.Filename != "Quarterly_report_Q3.eml" {
+		if m.pendingSaveAtt.Filename != stem+".eml" {
 			t.Errorf("mode %v: proposed name %q", mode, m.pendingSaveAtt.Filename)
 		}
 
 		// The user picks a directory and confirms.
 		dir := t.TempDir()
 		confirmSaveIn(m, dir)
-		first := filepath.Join(dir, "Quarterly_report_Q3.eml")
+		first := filepath.Join(dir, stem+".eml")
 		if got, err := os.ReadFile(first); err != nil || string(got) != string(raw) {
 			t.Fatalf("mode %v: saved file %q: %v", mode, got, err)
 		}
@@ -70,7 +84,7 @@ func TestF2SavesMessageWhereTheUserChooses(t *testing.T) {
 
 		pressF2(t, m)
 		confirmSaveIn(m, dir)
-		if _, err := os.Stat(filepath.Join(dir, "Quarterly_report_Q3_2.eml")); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, stem+"_2.eml")); err != nil {
 			t.Errorf("mode %v: a second save did not get its own name: %v", mode, err)
 		}
 	}
@@ -88,27 +102,25 @@ func TestF2DialogCancel(t *testing.T) {
 }
 
 // F2 inside the dialog saves at once, so F2 F2 saves in the working
-// directory, and a long subject is cut to a prefix unique in that directory.
-func TestF2F2SavesImmediatelyWithShortUniqueName(t *testing.T) {
+// directory, under the date-and-ID name, beside a file already there.
+func TestF2F2SavesImmediately(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	subject := "Re: Fwd: [team-list] Reminder - quarterly budget review meeting on Thursday"
-	stem := "Reminder_quarterly_budget_review_meeting_on_Thursday"
-	// Something already there shares the first 30 characters.
-	if err := os.WriteFile(filepath.Join(dir, stem[:30]+"_old.eml"), nil, 0o644); err != nil {
+	raw := []byte("Subject: Re: Fwd: [team-list] Reminder\r\nDate: Wed, 25 Nov 2026 14:30:00 +0000\r\n\r\nb")
+	if err := os.WriteFile(filepath.Join(dir, "unrelated.eml"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	m := newDetailModel(t, 80, 30, "INBOX", nil)
-	m.client.(*mailclient.MockMailClient).RawMessages = map[email.ID][]byte{"test-001": []byte("Subject: " + subject + "\r\n\r\nb")}
+	m.client.(*mailclient.MockMailClient).RawMessages = map[email.ID][]byte{"test-001": raw}
 	pressF2(t, m)
 	m.Update(tea.KeyMsg{Type: tea.KeyF2})
 
 	if m.fileBrowserOpen {
 		t.Fatal("F2 in the dialog did not save")
 	}
-	want := filepath.Join(dir, stem[:31]+".eml")
-	if _, err := os.Stat(want); err != nil {
-		t.Errorf("expected %s (the shortest prefix unique in the directory): %v", want, err)
+	want := filepath.Join(dir, savedName(t, raw)+".eml")
+	if got, err := os.ReadFile(want); err != nil || string(got) != string(raw) {
+		t.Errorf("expected %s holding the message: %v", want, err)
 	}
 }

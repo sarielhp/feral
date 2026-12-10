@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -50,11 +49,9 @@ func (m *tuiModel) beginSnooze() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.isDryRun() && m.currentEmailID() != "" {
-		m.err = errors.New("--dry-run: would ask until when and move this message to Snoozed; nothing moved")
-		m.showError = true
-		return m, nil
+		return m, m.showReadOnlyWould("snooze", 1, "")
 	}
-	id, ok := m.beginEmailAction()
+	id, ok := m.beginEmailAction("snooze")
 	if !ok {
 		return m, nil
 	}
@@ -94,6 +91,13 @@ func (m *tuiModel) executeSnooze(text string) (tea.Model, tea.Cmd) {
 		m.showError = true
 		return m, nil
 	}
+	if m.triageOpen {
+		// Snooze removes at its done message, not here; triage advances
+		// there, and a failure keeps the current message (tui_triage.go).
+		// Set only once the command below is dispatched, so a mistyped
+		// time never freezes triage's keys on a decision in flight.
+		m.triagePendingID = target.id
+	}
 	root := m.snoozeRoot()
 	m.showList()
 	m.showLoad = loadSnoozing
@@ -101,10 +105,13 @@ func (m *tuiModel) executeSnooze(text string) (tea.Model, tea.Cmd) {
 	return m, func() tea.Msg { return m.runSnooze(target, root, until, now) }
 }
 
-// snoozeRoot is the download directory snooze.json lives in: the root
-// config's, as the drafts directory is, so the record is the one `msg snooze`
-// and the watcher read whichever account the message is in.
-func (m *tuiModel) snoozeRoot() string {
+// snoozeRoot is the download directory snooze.json lives in.
+func (m *tuiModel) snoozeRoot() string { return m.downloadRoot() }
+
+// downloadRoot is the root config's download directory, as the drafts
+// directory is, so a record kept there is the one its other readers find
+// whichever account a message is in.
+func (m *tuiModel) downloadRoot() string {
 	if m.cfg != nil && m.cfg.CacheRoot != "" {
 		return m.cfg.CacheRoot
 	}
@@ -139,11 +146,30 @@ func (m *tuiModel) handleSnoozeDone(msg snoozeDoneMsg) (tea.Model, tea.Cmd) {
 	m.loadEscNoted = false
 	if msg.err != nil {
 		m.reportActionOutcome(msg.err, "snooze", "")
+		if m.triagePendingID == msg.id {
+			m.triagePendingID = ""
+		}
 		return m, nil
 	}
 	if !msg.stayed {
-		m.removeEmailFromList(msg.id)
+		// Drop it from every row list, as the other moves do: leaving
+		// it in rawEmails would resurrect it at the next rebuild.
+		m.removeEmailsByID([]email.ID{msg.id})
+		m.dropFromSavedSet([]email.ID{msg.id})
+		m.removePending(msg.id)
+		// The snooze moved it unrecorded: an older undo entry no longer
+		// knows where it is, so it forgets the message.
+		m.forgetUndo([]email.ID{msg.id})
 	}
 	m.reportActionOutcome(nil, "", "Snoozed until "+msg.until.Local().Format("Mon Jan 2 15:04"))
-	return m, nil
+	if msg.stayed {
+		// The row stayed (only its time changed), so triage's next is
+		// the following message, not this one again.
+		if m.triageOpen && m.triagePendingID == msg.id {
+			m.triagePendingID = ""
+			return m, m.triageMove(1)
+		}
+		return m, nil
+	}
+	return m, m.triageAdvanceAfterDone(msg.id)
 }

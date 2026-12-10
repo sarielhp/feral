@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/sarielhp/feral/app"
@@ -62,6 +62,59 @@ func (s ContactService) Search(config *cfg_g.Config, query string) error {
 	return s.printContacts(config, contacts.Search, query)
 }
 
+// Lookup prints, in full, the contacts and harvested addresses best
+// matching query, at most limit of them (all for zero or less), and says how
+// many more matched.
+func (s ContactService) Lookup(config *cfg_g.Config, query string, limit int) error {
+	book, history, err := contactStore(config).Load()
+	if err != nil {
+		return err
+	}
+	shown, total := contacts.Lookup(book, history, query, limit)
+	if total == 0 {
+		fmt.Fprintf(s.out(), "No contacts match %q.\n", query)
+		return nil
+	}
+	contacts.FormatCards(s.out(), shown)
+	if total > len(shown) {
+		s.rep().Infof("%d of %d matches shown; -a shows them all, -n N shows N.\n", len(shown), total)
+	}
+	return nil
+}
+
+// Check reports what is wrong in the contact book and, with fix, repairs
+// what it can, under the book's lock. Under --read-only or --dry-run the
+// repairs are worked out in memory and reported, and nothing is saved.
+func (s ContactService) Check(config *cfg_g.Config, fix bool) error {
+	path := contacts.DefaultPath(config)
+	book, err := contacts.LoadBook(path)
+	if err != nil {
+		return err
+	}
+	problems := contacts.Check(book)
+	if !fix || !slices.ContainsFunc(problems, contacts.Problem.Fixable) {
+		outcomes := make([]contacts.Outcome, len(problems))
+		for i, p := range problems {
+			outcomes[i] = contacts.Outcome{Problem: p}
+		}
+		contacts.FormatCheck(s.out(), outcomes, contacts.CheckReport)
+		return nil
+	}
+	if config != nil && (config.ReadOnly || config.DryRun) {
+		contacts.FormatCheck(s.out(), contacts.Fix(book), contacts.CheckPreview)
+		return nil
+	}
+	var outcomes []contacts.Outcome
+	if _, err := contacts.Update(path, func(b *contacts.Book) error {
+		outcomes = contacts.Fix(b)
+		return nil
+	}); err != nil {
+		return err
+	}
+	contacts.FormatCheck(s.out(), outcomes, contacts.CheckApplied)
+	return nil
+}
+
 // ImportMutt parses a Mutt alias file and updates mutt contacts in the book.
 func (s ContactService) ImportMutt(config *cfg_g.Config, customPath string) error {
 	targetPath := customPath
@@ -78,6 +131,10 @@ func (s ContactService) ImportMutt(config *cfg_g.Config, customPath string) erro
 	}
 
 	bookPath := contacts.DefaultPath(config)
+	if localWritesDryRun(config) {
+		s.rep().Infof("[DRY-RUN] Would import %d contacts from %s into %s; nothing written\n", len(newContacts), targetPath, bookPath)
+		return nil
+	}
 	if _, err := contacts.Update(bookPath, func(book *contacts.Book) error {
 		contacts.UpdateSource(book, "mutt", newContacts)
 		return nil
@@ -96,12 +153,20 @@ func (s ContactService) SyncGoogle(config *cfg_g.Config, accountName string) err
 		targetAcc = string(config.SelectedAccount)
 	}
 
-	acc := findAccount(config, targetAcc)
-	if acc == nil {
-		return fmt.Errorf("account %q not found in configuration", targetAcc)
+	var accounts []cfg_acc.AccountConfig
+	if config != nil {
+		accounts = config.Accounts
+	}
+	acc, err := cfg_g.Lookup(accounts, targetAcc)
+	if err != nil {
+		return err
 	}
 	if acc.Type != "gmail" {
 		return fmt.Errorf("account %q is type %q; google contacts sync requires a gmail account", acc.Name, acc.Type)
+	}
+	if localWritesDryRun(config) {
+		s.rep().Infof("[DRY-RUN] Would sync Google contacts for account %q; nothing fetched or written\n", acc.Name)
+		return fmt.Errorf("contacts sync for %q refused under --dry-run: it fetches and writes the contacts book", acc.Name)
 	}
 
 	httpClient, err := mailops.NewGoogleOAuthClient(s.rep(), cfg_g.WithAccount(config, *acc))
@@ -183,6 +248,10 @@ func (s ContactService) Harvest(config *cfg_g.Config) error {
 	}
 
 	historyPath := contacts.DefaultHistoryPath(config)
+	if localWritesDryRun(config) {
+		s.rep().Infof("[DRY-RUN] Would harvest %d messages; indexed %d suggested recipients into %s; nothing written\n", totalMsgs, len(history.Entries), historyPath)
+		return nil
+	}
 	if err := contacts.SaveHistory(historyPath, history); err != nil {
 		return err
 	}
@@ -194,22 +263,19 @@ func (s ContactService) Harvest(config *cfg_g.Config) error {
 // Purge removes an email address from the suggestion history.
 func (s ContactService) Purge(config *cfg_g.Config, email string) error {
 	historyPath := contacts.DefaultHistoryPath(config)
+	if localWritesDryRun(config) {
+		s.rep().Infof("[DRY-RUN] Would purge %s from %s; nothing written\n", email, historyPath)
+		return nil
+	}
 	return contacts.PurgeAddress(historyPath, email)
 }
 
-func findAccount(config *cfg_g.Config, name string) *cfg_acc.AccountConfig {
-	if config == nil {
-		return nil
-	}
-	for i := range config.Accounts {
-		if strings.EqualFold(config.Accounts[i].Name, name) {
-			return &config.Accounts[i]
-		}
-	}
-	if name == "" {
-		return cfg_g.DefaultOf(config.Accounts)
-	}
-	return nil
+// localWritesDryRun reports whether this call must not write local records:
+// the config says --dry-run, or the process-wide promise the CLI sets from
+// it on every run is in force (which also reaches the contacts library
+// functions that take no config).
+func localWritesDryRun(config *cfg_g.Config) bool {
+	return cfg_g.LocalWritesForbidden() || (config != nil && config.DryRun)
 }
 
 // contactStore is the contacts files of config.

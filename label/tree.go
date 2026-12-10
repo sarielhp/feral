@@ -96,6 +96,7 @@ func BuildLabelTree(items []Item) []*TreeNode {
 				current.MessagesTotal = item.MessagesTotal
 				current.MessagesUnread = item.MessagesUnread
 				current.IsLabel = item.IsLabel
+				current.CountsUnknown = item.CountsUnknown
 			}
 		}
 	}
@@ -115,6 +116,9 @@ func computeRecursiveLabelCounts(n *TreeNode) int64 {
 	}
 	for _, child := range n.Children {
 		total += computeRecursiveLabelCounts(child)
+		if child.CountsUnknown {
+			n.CountsUnknown = true
+		}
 	}
 	n.MessagesTotal = total
 	return total

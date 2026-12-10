@@ -53,7 +53,7 @@ feral 🐕 -- a terminal mail client for Linux: Gmail, Outlook, Fastmail.
 
 ## Version
 
-0.7.79
+0.7.109
 
 ## Config file location
 

@@ -2,6 +2,7 @@ package mailclient
 
 import (
 	"errors"
+	"fmt"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"log/slog"
@@ -96,6 +97,17 @@ func (r *ReadOnlyMailClient) MarkAsRead(messageIDs []email.ID) error {
 	return nil
 }
 
+// SetFlagged is refused rather than simulated: it returns
+// ErrReadOnlyOperationBlocked naming the account, and flags nothing. A
+// flag the cache recorded for a change the server never got would
+// describe a star that is not there, which is exactly what simulating
+// MarkAsRead can afford (read state is re-derived from the server) and
+// a recorded flag cannot be told apart from.
+func (r *ReadOnlyMailClient) SetFlagged(messageIDs []email.ID, flagged bool) error {
+	slog.Warn("[READ-ONLY] SetFlagged blocked", slog.String("account", r.AccountName), slog.Int("count", len(messageIDs)), slog.Bool("flagged", flagged))
+	return fmt.Errorf("%w: account %q is read-only", ErrReadOnlyOperationBlocked, r.AccountName)
+}
+
 // MarkAsUnread returns nil without clearing any message's read state on the server.
 func (r *ReadOnlyMailClient) MarkAsUnread(messageIDs []email.ID) error {
 	slog.Debug("[READ-ONLY] Simulated MarkAsUnread", slog.String("account", r.AccountName), slog.Int("count", len(messageIDs)))
@@ -176,6 +188,11 @@ func (r *ReadOnlyMailClient) DeleteFilter(id string) error {
 	return ErrReadOnlyOperationBlocked
 }
 
+// ConversationCandidates and RecentWith are reads, so they pass
+// straight through the embedded Reader like the other role interfaces:
+// asking the server which messages it groups with a message changes
+// nothing on it.
+
 // SendEmail is blocked rather than simulated: it returns
 // ErrReadOnlyOperationBlocked and transmits nothing.
 func (r *ReadOnlyMailClient) SendEmail(_ []byte) error {
@@ -188,11 +205,14 @@ func (r *ReadOnlyMailClient) SendEmail(_ []byte) error {
 // fact the server reported, not a change to it.
 
 // Refuses reports whether c refuses server changes: it is, or wraps, a
-// ReadOnlyMailClient, or its config is read-only or a dry run. An account's
-// own read_only setting shows only in the decorator -- the factory does not
-// copy it into the config -- so the wrappers are looked through. A caller
-// about to start a change it could not finish, such as an upload whose
-// removal from the source would then only be simulated, asks first.
+// ReadOnlyMailClient, or its config is read-only or a dry run. The factory
+// copies an account's own read_only (and imap) into the client's config
+// and wraps it in the decorator, so both signals agree for a factory
+// client; the wrappers are still looked through for a client built by
+// hand, such as the decorator stack over a backend whose config flags are
+// clear. A caller about to start a change it could not finish, such as an
+// upload whose removal from the source would then only be simulated, asks
+// first.
 func Refuses(c MailClient) bool {
 	for c != nil {
 		if cfg := c.Config(); cfg != nil && (cfg.ReadOnly || cfg.DryRun) {
@@ -208,4 +228,19 @@ func Refuses(c MailClient) bool {
 		}
 	}
 	return false
+}
+
+// ClientRefuses is Refuses for a client known only by the narrower
+// ConfigProvider interface (organize, spam, snooze and their kin): its
+// config is read-only or a dry run, or -- when it is in fact a full
+// MailClient -- Refuses says so, decorator included.
+func ClientRefuses(c ConfigProvider) bool {
+	if c == nil {
+		return false
+	}
+	if cfg := c.Config(); cfg != nil && (cfg.ReadOnly || cfg.DryRun) {
+		return true
+	}
+	mc, ok := c.(MailClient)
+	return ok && Refuses(mc)
 }

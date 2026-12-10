@@ -20,6 +20,7 @@ import (
 
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/folderindex"
+	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cache/msgstore"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/report"
@@ -44,7 +45,25 @@ func isRetryableGmailError(err error) bool {
 	return false
 }
 
+// isRetryableGmailCreateError is isRetryableGmailError for a create: only
+// a 429 or 503, which the server sends instead of acting. A timeout is not
+// retried, because the create may have reached the server: a stalled label
+// create was sent again once the client's timeout fired (seen against a fake
+// server), and against Gmail the second create of an existing name is
+// expected to be refused, failing a run whose label was made.
+func isRetryableGmailCreateError(err error) bool {
+	var gErr *googleapi.Error
+	return errors.As(err, &gErr) &&
+		(gErr.Code == http.StatusTooManyRequests || gErr.Code == http.StatusServiceUnavailable)
+}
+
 func executeGmailOpWithRetry[T any](ctx context.Context, opName string, do func() (T, error)) (T, error) {
+	return executeGmailOpWithPolicy(ctx, opName, isRetryableGmailError, do)
+}
+
+// executeGmailOpWithPolicy runs do, retrying with backoff while retryable
+// says the failure may be sent again.
+func executeGmailOpWithPolicy[T any](ctx context.Context, opName string, retryable func(error) bool, do func() (T, error)) (T, error) {
 	var zero T
 	if ctx == nil {
 		ctx = context.Background()
@@ -57,7 +76,7 @@ func executeGmailOpWithRetry[T any](ctx context.Context, opName string, do func(
 		if err == nil {
 			return res, nil
 		}
-		if !isRetryableGmailError(err) || attempt == maxGmailListAttempts-1 {
+		if !retryable(err) || attempt == maxGmailListAttempts-1 {
 			return zero, err
 		}
 		wait := gmailListRetryBaseDelay * (1 << attempt)
@@ -120,13 +139,13 @@ func listFolderMessageIDs(ctx context.Context, srv *gmailapi.Service, folderName
 		}
 
 		allMsgs = append(allMsgs, res.Messages...)
-		if len(allMsgs) >= limit || res.NextPageToken == "" {
+		if (limit > 0 && len(allMsgs) >= limit) || res.NextPageToken == "" {
 			break
 		}
 		pageToken = res.NextPageToken
 	}
 
-	if len(allMsgs) > limit {
+	if limit > 0 && len(allMsgs) > limit {
 		allMsgs = allMsgs[:limit]
 	}
 	return allMsgs, nil
@@ -145,38 +164,46 @@ func collectFolderMessageIDs(downloadDir string, allMsgs []*gmailapi.Message) ([
 	return allIDs, nil
 }
 
-func fetchFolderUnreadIDs(ctx context.Context, srv *gmailapi.Service, folderName, labelID string, limit int) ([]string, error) {
+// fetchFolderQueryIDs lists the IDs in a folder matching one Gmail
+// query term (is:unread, is:starred), as the label-scoped list with
+// the term as its query, or the term added to a label: query when no
+// label ID resolved.
+func fetchFolderQueryIDs(ctx context.Context, srv *gmailapi.Service, folderName, labelID string, limit int, term string) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var unreadIDs []string
-	unreadPageToken := ""
+	var ids []string
+	pageToken := ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		call := srv.Users.Messages.List("me").Q("is:unread").IncludeSpamTrash(true).Context(ctx)
+		call := srv.Users.Messages.List("me").IncludeSpamTrash(true).Context(ctx)
 		if labelID != "" {
-			call = call.LabelIds(labelID)
+			call = call.LabelIds(labelID).Q(term)
 		} else {
-			call = call.Q(fmt.Sprintf("label:%q is:unread", folderName))
+			call = call.Q(fmt.Sprintf("label:%q %s", folderName, term))
 		}
-		if unreadPageToken != "" {
-			call = call.PageToken(unreadPageToken)
+		if pageToken != "" {
+			call = call.PageToken(pageToken)
 		}
 		res, err := executeListMessagesWithRetry(ctx, call)
 		if err != nil {
 			return nil, err
 		}
 		for _, m := range res.Messages {
-			unreadIDs = append(unreadIDs, m.Id)
+			ids = append(ids, m.Id)
 		}
-		if len(unreadIDs) >= limit || res.NextPageToken == "" {
+		if len(ids) >= limit || res.NextPageToken == "" {
 			break
 		}
-		unreadPageToken = res.NextPageToken
+		pageToken = res.NextPageToken
 	}
-	return unreadIDs, nil
+	return ids, nil
+}
+
+func fetchFolderUnreadIDs(ctx context.Context, srv *gmailapi.Service, folderName, labelID string, limit int) ([]string, error) {
+	return fetchFolderQueryIDs(ctx, srv, folderName, labelID, limit, "is:unread")
 }
 
 func syncFolderReadState(ctx context.Context, srv *gmailapi.Service, downloadDir cachedir.Account, folderName string, labelID string, allIDs []string, limit int) {
@@ -196,6 +223,29 @@ func syncFolderReadState(ctx context.Context, srv *gmailapi.Service, downloadDir
 	})
 	if err != nil {
 		slog.Error("Failed to save read state after server sync", slog.Any("error", err))
+	}
+}
+
+// syncFolderFlaggedState records each listed message's STARRED state --
+// the is:starred lane of the folder, beside the unread lane above --
+// into the cache index. Like the read state, a failure is logged and
+// the listing stands: the flag lane resyncs on the next one.
+func syncFolderFlaggedState(ctx context.Context, srv *gmailapi.Service, downloadDir cachedir.Account, folderName string, labelID string, allIDs []string, limit int) {
+	starredIDs, err := fetchFolderQueryIDs(ctx, srv, folderName, labelID, limit, "is:starred")
+	if err != nil {
+		slog.Error("Failed to fetch starred message IDs from server", slog.Any("error", err))
+		return
+	}
+	starredSet := make(map[string]bool, len(starredIDs))
+	for _, id := range starredIDs {
+		starredSet[id] = true
+	}
+	flagged := make(map[email.ID]bool, len(allIDs))
+	for _, id := range allIDs {
+		flagged[email.ID(id)] = starredSet[id]
+	}
+	if err := msg.SetFlaggedBatch(downloadDir, flagged); err != nil {
+		slog.Error("Failed to save flagged state after server sync", slog.Any("error", err))
 	}
 }
 
@@ -245,6 +295,7 @@ func fetchAndDownloadEmailsREST(rep report.Reporter, config *Config, folderName 
 		slog.Warn("some messages in folder could not be downloaded",
 			slog.String("folder", folderName), slog.Any("error", err))
 	}
+	syncFolderFlaggedState(ctx, srv, config.AccountCache, folderName, labelID, email.IDStrings(allIDs), config.Limit)
 
 	if err := folderindex.ReplaceAll(config.AccountCache, folderName, allIDs); err != nil {
 		slog.Error("Failed to save folder index", slog.Any("error", err))
@@ -295,7 +346,7 @@ func ensureLabelHierarchyRESTContext(ctx context.Context, rep report.Reporter, s
 			if err := label.ValidateNewName(prefixLabel); err != nil {
 				return "", err
 			}
-			newL, err := executeGmailOpWithRetry(ctx, "create label", func() (*gmailapi.Label, error) {
+			newL, err := executeGmailOpWithPolicy(ctx, "create label", isRetryableGmailCreateError, func() (*gmailapi.Label, error) {
 				return srv.Users.Labels.Create("me", &gmailapi.Label{
 					Name:                  prefixLabel,
 					LabelListVisibility:   "labelShow",

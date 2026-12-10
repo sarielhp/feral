@@ -18,6 +18,9 @@ import (
 	"github.com/sarielhp/feral/mailclient"
 )
 
+// blockTestFolders is the server folder list the block sessions' mock answers.
+var blockTestFolders = []string{"INBOX", "Trash", "Lists/Vendor Mail"}
+
 // setupTestBlockSession wires a session whose global Config.AccountCache and
 // whose validated client's per-account Config.AccountCache are deliberately
 // different directories, mirroring production (`<download_dir>/<account>/`,
@@ -81,7 +84,7 @@ func setupTestBlockSession(t *testing.T) (session *Session, configPath, acctDir 
 					// msg block's MoveEmail call reindexes through this
 					// wrapper, not through any manual code in cli/msg.go
 					// (see mailclient.TestCheckingMailClient_MoveEmail_ReindexesAndRespectsReadOnly).
-					return mailclient.NewCheckingMailClient(&mailclient.MockMailClient{Cfg: &acctCfg}, "default", &cache.NoOpCacheStore{}), nil
+					return mailclient.NewCheckingMailClient(&mailclient.MockMailClient{Cfg: &acctCfg, Labels: blockTestFolders}, "default", &cache.NoOpCacheStore{}), nil
 				},
 			},
 			Contacts: stubContacts{
@@ -167,7 +170,7 @@ func TestBlock_TrashOption(t *testing.T) {
 func TestBlock_MsgBlockCommand(t *testing.T) {
 	session, configPath, acctDir := setupTestBlockSession(t)
 
-	raw := "From: Sales Bot <bot@vendor.com>\nSubject: Special Offer\nMessage-ID: <offer123@vendor.com>\n\nBuy now!"
+	raw := "From: Sales Bot <bot@vendor.example>\nSubject: Special Offer\nMessage-ID: <offer123@vendor.example>\n\nBuy now!"
 	// The message is stored under the per-account directory the validated
 	// client resolves to, never under session.Config.AccountCache (the global
 	// base) -- that mismatch is exactly what H1 fixes.
@@ -189,9 +192,9 @@ func TestBlock_MsgBlockCommand(t *testing.T) {
 	}
 	acc := (*loadedFc.Accounts)[0]
 
-	// Must have Trash rule for bot@vendor.com
-	if len(acc.Rules) != 1 || acc.Rules[0].Sender != "bot@vendor.com" || acc.Rules[0].Label != "Trash" {
-		t.Errorf("expected Trash rule for bot@vendor.com, got %+v", acc.Rules)
+	// Must have Trash rule for bot@vendor.example
+	if len(acc.Rules) != 1 || acc.Rules[0].Sender != "bot@vendor.example" || acc.Rules[0].Label != "Trash" {
+		t.Errorf("expected Trash rule for bot@vendor.example, got %+v", acc.Rules)
 	}
 
 	// The move must be reflected in the account's own folder index, not the
@@ -220,7 +223,7 @@ func TestBlock_MsgBlockCommand_ReadOnlySkipsLocalReindex(t *testing.T) {
 	session, _, acctDir := setupTestBlockSession(t)
 	session.Config.ReadOnly = true
 
-	raw := "From: Sales Bot <bot@vendor.com>\nSubject: Special Offer\nMessage-ID: <offer123@vendor.com>\n\nBuy now!"
+	raw := "From: Sales Bot <bot@vendor.example>\nSubject: Special Offer\nMessage-ID: <offer123@vendor.example>\n\nBuy now!"
 	if err := msg.Store(cachedir.At(acctDir), "offer123", []byte(raw), time.Now()); err != nil {
 		t.Fatalf("msg.Store: %v", err)
 	}
@@ -255,7 +258,11 @@ func TestBlock_MsgBlockCommand_ReadOnlySkipsLocalReindex(t *testing.T) {
 // global flag being set -- mailops.BuildAccountLocalConfig ORs it into the
 // client's own Config().ReadOnly. That account's MoveEmail is still only
 // simulated, so the gate has to read the client's config, not the session's,
-// or it still records a move that never reached the server.
+// or it still records a move that never reached the server. Tightened
+// again since: a per-account read-only block is now refused outright, as
+// the global one above is, so no rule, blacklist entry or index move is
+// written for it at all (the checking client's reindex gate remains the
+// second lock).
 func TestBlock_MsgBlockCommand_PerAccountReadOnlySkipsLocalReindex(t *testing.T) {
 	tempDir := t.TempDir()
 	acctDir := filepath.Join(tempDir, "cache", "default")
@@ -293,14 +300,14 @@ func TestBlock_MsgBlockCommand_PerAccountReadOnlySkipsLocalReindex(t *testing.T)
 					// The account itself is read-only, independent of the
 					// session's global flag.
 					acctCfg.ReadOnly = true
-					return mailclient.NewCheckingMailClient(&mailclient.MockMailClient{Cfg: &acctCfg}, "default", &cache.NoOpCacheStore{}), nil
+					return mailclient.NewCheckingMailClient(&mailclient.MockMailClient{Cfg: &acctCfg, Labels: blockTestFolders}, "default", &cache.NoOpCacheStore{}), nil
 				},
 			},
 			Contacts: stubContacts{PurgeFn: func(_ *cfg_g.Config, _ string) error { return nil }},
 		},
 	}
 
-	raw := "From: Sales Bot <bot@vendor.com>\nSubject: Special Offer\nMessage-ID: <offer123@vendor.com>\n\nBuy now!"
+	raw := "From: Sales Bot <bot@vendor.example>\nSubject: Special Offer\nMessage-ID: <offer123@vendor.example>\n\nBuy now!"
 	if storeErr := msg.Store(cachedir.At(acctDir), "offer123", []byte(raw), time.Now()); storeErr != nil {
 		t.Fatalf("msg.Store: %v", storeErr)
 	}
@@ -308,8 +315,16 @@ func TestBlock_MsgBlockCommand_PerAccountReadOnlySkipsLocalReindex(t *testing.T)
 		t.Fatalf("folderindex.Add: %v", indexErr)
 	}
 
-	if blockErr := blockByIDs(session, []string{"offer123"}, true, false); blockErr != nil {
-		t.Fatalf("blockByIDs failed: %v", blockErr)
+	blockErr := blockByIDs(session, []string{"offer123"}, true, false)
+	if blockErr == nil || !strings.Contains(blockErr.Error(), "refused") {
+		t.Fatalf("blockByIDs on a per-account read-only account: err = %v, want a refusal", blockErr)
+	}
+	loaded, loadErr := cfg_g.LoadConfigFile(configPath)
+	if loadErr != nil {
+		t.Fatalf("load config: %v", loadErr)
+	}
+	if rules := (*loaded.Accounts)[0].Rules; len(rules) != 0 {
+		t.Errorf("rules written for a block that did not happen on a read-only account: %+v", rules)
 	}
 
 	ids, err := folderindex.IDs(cachedir.At(acctDir), "INBOX")
@@ -324,5 +339,80 @@ func TestBlock_MsgBlockCommand_PerAccountReadOnlySkipsLocalReindex(t *testing.T)
 	}
 	if !found {
 		t.Errorf("expected offer123 to remain indexed under INBOX for a per-account read-only account, got %v", ids)
+	}
+}
+
+// useBlockMock points session's client at mock, keeping the per-account cache
+// directory setupTestBlockSession built, so a test can read the moves it saw.
+func useBlockMock(session *Session, acctDir string, mock *mailclient.MockMailClient) {
+	session.Deps.Clients = stubClients{
+		ForSelectedFn: func(c *cfg_g.Config) (mailclient.MailClient, error) {
+			acctCfg := *c
+			acctCfg.CacheRoot = acctDir
+			acctCfg.AccountCache = cachedir.At(acctCfg.CacheRoot)
+			mock.Cfg = &acctCfg
+			return mailclient.NewCheckingMailClient(mock, "default", &cache.NoOpCacheStore{}), nil
+		},
+	}
+}
+
+// TestBlock_TrashNamesTheSourceAsTheServerSpellsIt: the cache finds a message
+// under its folder-index key -- "lists~2f~vendor~20~mail" for "Lists/Vendor
+// Mail" -- and msg block --trash used to hand that key to MoveEmail as the
+// source folder, which names no folder on any backend, so blocking a message
+// in a nested or spaced folder failed after the Trash rule was written.
+func TestBlock_TrashNamesTheSourceAsTheServerSpellsIt(t *testing.T) {
+	session, _, acctDir := setupTestBlockSession(t)
+	mock := &mailclient.MockMailClient{Labels: blockTestFolders}
+	useBlockMock(session, acctDir, mock)
+
+	raw := "From: Sales Bot <bot@vendor.example>\nSubject: Offer\nMessage-ID: <nested1@vendor.example>\n\nBuy now!"
+	if err := msg.Store(cachedir.At(acctDir), "nested1", []byte(raw), time.Now()); err != nil {
+		t.Fatalf("msg.Store: %v", err)
+	}
+	if err := folderindex.Add(cachedir.At(acctDir), "Lists/Vendor Mail", "nested1"); err != nil {
+		t.Fatalf("folderindex.Add: %v", err)
+	}
+
+	if err := blockByIDs(session, []string{"nested1"}, true, false); err != nil {
+		t.Fatalf("blockByIDs: %v", err)
+	}
+	if len(mock.MovedEmails) != 1 {
+		t.Fatalf("MoveEmail calls = %+v, want one", mock.MovedEmails)
+	}
+	if got := mock.MovedEmails[0].SourceLabel; got != "Lists/Vendor Mail" {
+		t.Errorf("move source = %q, want the server's %q", got, "Lists/Vendor Mail")
+	}
+}
+
+// TestBlock_TrashUnplaceableSourceWritesNothing: when the source folder cannot
+// be named, the block stops before the lists change, rather than leaving a
+// Trash rule behind a move that never happened.
+func TestBlock_TrashUnplaceableSourceWritesNothing(t *testing.T) {
+	session, configPath, acctDir := setupTestBlockSession(t)
+	mock := &mailclient.MockMailClient{Labels: []string{"INBOX", "Trash"}}
+	useBlockMock(session, acctDir, mock)
+
+	raw := "From: Sales Bot <bot@vendor.example>\nSubject: Offer\nMessage-ID: <gone1@vendor.example>\n\nBuy now!"
+	if err := msg.Store(cachedir.At(acctDir), "gone1", []byte(raw), time.Now()); err != nil {
+		t.Fatalf("msg.Store: %v", err)
+	}
+	if err := folderindex.Add(cachedir.At(acctDir), "Deleted Folder", "gone1"); err != nil {
+		t.Fatalf("folderindex.Add: %v", err)
+	}
+
+	err := blockByIDs(session, []string{"gone1"}, true, false)
+	if err == nil || !strings.Contains(err.Error(), "which folder holds it") {
+		t.Fatalf("blockByIDs: err = %v, want the unplaceable-folder error", err)
+	}
+	if len(mock.MovedEmails) != 0 {
+		t.Errorf("MoveEmail called: %+v", mock.MovedEmails)
+	}
+	loaded, err := cfg_g.LoadConfigFile(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if rules := (*loaded.Accounts)[0].Rules; len(rules) != 0 {
+		t.Errorf("rules written for a block that did not happen: %+v", rules)
 	}
 }

@@ -3,7 +3,9 @@ package cfg_g
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 )
@@ -19,13 +21,6 @@ import (
 // one array element per line; a final newline. The arrays that are sets are
 // sorted too (setKeys); an ordered list -- rules, editor_args, a link's
 // args, save_locations, accounts -- keeps its order, which means something.
-
-// setKeys are the keys, in config.json and account.json, whose arrays are
-// sets: their order means nothing, so it is sorted away.
-var setKeys = []string{"my_emails", "allowed_languages", "whitelist", "blacklist"}
-
-// setFiles are the shared files that are themselves one set.
-var setFiles = []string{"whitelist.json", "blacklist.json"}
 
 // canonicalJSON is data, a JSON document destined for path, in the canonical
 // layout. Numbers keep their text: a value this build does not know is
@@ -61,7 +56,13 @@ func decodeJSONValue(data []byte) (any, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	// More only peeks for another element, so a trailing '}' or ']' reads
+	// as no data; Token is the check: anything after the value but the
+	// end of the input is trailing data, damage included.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, fmt.Errorf("data after the JSON document: %w", err)
+		}
 		return nil, fmt.Errorf("data after the JSON document")
 	}
 	return v, nil

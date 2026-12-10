@@ -36,6 +36,7 @@ func mboxSpliceAccounts(t *testing.T) (src, dst *mailclient.MockMailClient, down
 	})
 	src = archiveMock(srcDir, configDir, "INBOX", email.IDs(ids)...)
 	src.BackendTypeVal = "mbox"
+	src.CapabilitiesVal = mailclient.Capabilities{SingleFolder: true, RemoveByDelete: true}
 	src.InboxFolderVal = "INBOX"
 	src.Cfg.SelectedAccount = "acc1"
 	dst = &mailclient.MockMailClient{

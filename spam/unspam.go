@@ -116,11 +116,9 @@ func UnspamByID(rep report.Reporter, client interface {
 	}
 
 	subject := ""
-	if data, rErr := msg.Read(client.Config().AccountCache, msgID); rErr == nil {
-		if m, errParse := mail.ReadMessage(bytes.NewReader(data)); errParse == nil {
-			dec := new(mime.WordDecoder)
-			subject = email.DecodeHeader(dec, m.Header.Get("Subject"))
-		}
+	if m, errParse := mail.ReadMessage(bytes.NewReader(emailBytes)); errParse == nil {
+		dec := new(mime.WordDecoder)
+		subject = email.DecodeHeader(dec, m.Header.Get("Subject"))
 	}
 	if subject == "" {
 		subject = "(No Subject)"
@@ -139,7 +137,7 @@ func UnspamByID(rep report.Reporter, client interface {
 
 	_ = msg.SetOverride(client.Config().AccountCache, msgID, msg.OverrideHam)
 
-	if config.ReadOnly {
+	if config.ReadOnly || mailclient.ClientRefuses(client) {
 		rep.Printf("[DRY-RUN] Would move message %s to %s\n", targetID, client.InboxFolder())
 		return nil
 	}
@@ -148,6 +146,7 @@ func UnspamByID(rep report.Reporter, client interface {
 		rep.Successf("Successfully learned message %s as ham locally.\n", targetID)
 		rep.Infof("Moving message back to inbox on server...\n")
 	}
+	folderName = folderindex.SourceName(client, folderName)
 	if err := client.MoveToInbox([]email.ID{msgID}, label.FromServer(folderName)); err != nil {
 		return fmt.Errorf("failed to move message to inbox: %w", err)
 	}
@@ -216,7 +215,7 @@ func UnspamFolder(rep report.Reporter, client interface {
 
 	if len(successIDs) > 0 {
 		rep.Successf("Successfully trained Bogofilter on %d email(s) as ham.\n", len(successIDs))
-		if config.ReadOnly {
+		if config.ReadOnly || mailclient.ClientRefuses(client) {
 			rep.Printf("[DRY-RUN] Would move %d message(s) to %s\n", len(successIDs), client.InboxFolder())
 			return nil
 		}
@@ -224,9 +223,7 @@ func UnspamFolder(rep report.Reporter, client interface {
 		if err := client.MoveToInbox(successIDs, folder); err != nil {
 			return fmt.Errorf("failed to move messages to inbox: %w", err)
 		}
-		for _, id := range successIDs {
-			_ = folderindex.MoveBatch(client.Config().AccountCache, []email.ID{email.ID(id)}, folderName, client.InboxFolder().String())
-		}
+		_ = folderindex.MoveBatch(client.Config().AccountCache, successIDs, folderName, client.InboxFolder().String())
 		rep.Successf("Successfully moved %d email(s) to inbox.\n", len(successIDs))
 	} else {
 		rep.Warnf("No emails successfully trained as ham.\n")

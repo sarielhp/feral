@@ -37,6 +37,7 @@ func HandleConfigShow(w io.Writer, config *cfg_g.Config) error {
 		browserDisp = config.Browser
 	}
 	fmt.Fprintf(w, "  Browser Command:     %s\n", browserDisp)
+	fmt.Fprintf(w, "  Editor Command:      %s\n", cfg_g.JoinCommandLine(cfg_g.EditorWords(config)))
 	saveDirDisp := "system default (~/Downloads)"
 	if config.AttachmentSaveDir != "" {
 		saveDirDisp = config.AttachmentSaveDir
@@ -169,7 +170,7 @@ func validateAccountHost(w io.Writer, acc cfg_acc.AccountConfig) bool {
 
 func validateAccounts(w io.Writer, accounts []cfg_acc.AccountConfig) bool {
 	if len(accounts) == 0 {
-		fmt.Fprintf(w, "%s\n", app.ColorBoldRed.Sprint("[FAIL] No accounts configured in config.json"))
+		fmt.Fprintf(w, "%s\n", app.ColorBoldRed.Sprint("[FAIL] No accounts configured in config.json; add one with: feral account setup"))
 		return false
 	}
 	hasErrors := false
@@ -453,6 +454,11 @@ func HandleConfigReset(w io.Writer, config *cfg_g.Config, key string) error {
 	case "browser":
 		resolved.File.Browser = ""
 		config.Browser = ""
+	case "editor":
+		// Both keys go; the next load seeds cfg_g.DefaultEditor.
+		resolved.File.Editor, resolved.File.EditorArgs = "", nil
+		def := cfg_g.DefaultEditor()
+		config.Editor, config.EditorArgs = def[0], def[1:]
 	case "attachment_save_dir", "save_dir":
 		resolved.File.AttachmentSaveDir = ""
 		config.AttachmentSaveDir = ""
@@ -520,7 +526,7 @@ func HandleConfigReset(w io.Writer, config *cfg_g.Config, key string) error {
 		}
 		config.LLM.AutoSubject = nil
 	default:
-		return fmt.Errorf("unsupported config reset key %q. Supported keys: browser, attachment_save_dir, save_locations, my_emails, default_send_account, mutt_alias_file, mutt_aliases, llm, llm_endpoint, llm_api_key, llm_model, llm_temperature, llm_max_tokens, llm_system_prompt, llm_reasoning_effort, llm_auto_summary, llm_auto_subject", key)
+		return fmt.Errorf("unsupported config reset key %q. Supported keys: browser, editor, attachment_save_dir, save_locations, my_emails, default_send_account, mutt_alias_file, mutt_aliases, llm, llm_endpoint, llm_api_key, llm_model, llm_temperature, llm_max_tokens, llm_system_prompt, llm_reasoning_effort, llm_auto_summary, llm_auto_subject", key)
 	}
 
 	if err := cfg_g.SaveConfigFile(resolved.Path, resolved.File); err != nil {
@@ -547,6 +553,9 @@ func HandleConfigGet(w io.Writer, config *cfg_g.Config, key string) error {
 		return nil
 	case "browser":
 		fmt.Fprintln(w, config.Browser)
+		return nil
+	case "editor":
+		fmt.Fprintln(w, cfg_g.JoinCommandLine(cfg_g.EditorWords(config)))
 		return nil
 	case "attachment_save_dir", "save_dir":
 		fmt.Fprintln(w, config.AttachmentSaveDir)
@@ -607,7 +616,7 @@ func HandleConfigGet(w io.Writer, config *cfg_g.Config, key string) error {
 }
 
 // handleConfigSetGlobal writes a key that lives at the top of config.json
-// rather than in an account -- browser, attachment_save_dir, save_locations,
+// rather than in an account -- browser, editor, attachment_save_dir, save_locations,
 // my_emails, mutt_aliases and default_send_account, with their spellings.
 // handled is false for any other key.
 func handleConfigSetGlobal(w io.Writer, config *cfg_g.Config, resolved cfg_g.Resolved, key, value string) (bool, error) {
@@ -616,6 +625,14 @@ func handleConfigSetGlobal(w io.Writer, config *cfg_g.Config, resolved cfg_g.Res
 	switch key {
 	case "browser":
 		fc.Browser, config.Browser = value, value
+	case "editor":
+		words, err := parseEditor(value)
+		if err != nil {
+			return true, err
+		}
+		fc.Editor, fc.EditorArgs = words[0], words[1:]
+		config.Editor, config.EditorArgs = fc.Editor, fc.EditorArgs
+		shown = cfg_g.JoinCommandLine(cfg_g.EditorWords(config))
 	case "attachment_save_dir", "save_dir":
 		fc.AttachmentSaveDir, config.AttachmentSaveDir = value, value
 	case "save_locations":
@@ -646,4 +663,19 @@ func handleConfigSetGlobal(w io.Writer, config *cfg_g.Config, resolved cfg_g.Res
 	}
 	fprintfPrefixed(w, app.PrefixSuccess, "Successfully updated %s to %q.\n", key, shown)
 	return true, nil
+}
+
+// parseEditor splits `config set editor`'s value into the program and its
+// arguments: "emacs -nw -q" is editor "emacs" with editor_args ["-nw", "-q"],
+// and "vim" is vim with none.
+// The words are run without a shell, so quoting is all it understands.
+func parseEditor(value string) ([]string, error) {
+	words, err := cfg_g.SplitCommandLine(value)
+	if err != nil {
+		return nil, fmt.Errorf("cannot set editor: %w", err)
+	}
+	if len(words) == 0 || words[0] == "" {
+		return nil, fmt.Errorf("cannot set editor: no program named (use `config unset editor` for the default)")
+	}
+	return words, nil
 }

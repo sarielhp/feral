@@ -181,10 +181,9 @@ func TestAccountSwitch_MenuOption(t *testing.T) {
 		t.Fatal("expected menuOpen to be true")
 	}
 
-	// Move cursor down to "Switch Account"
-	m.key(tea.KeyMsg{Type: tea.KeyDown})
-	if m.menuItems[m.menuCursor] != "Switch Account" {
-		t.Fatalf("expected 'Switch Account' at cursor 1, got %q", m.menuItems[m.menuCursor])
+	// Move cursor to "Switch Account"
+	for m.activeMenuEntries()[m.menuCursor].label != "Switch Account" {
+		m.key(tea.KeyMsg{Type: tea.KeyDown})
 	}
 
 	// Press Enter to open account overlay
@@ -467,19 +466,26 @@ func TestReadOnly_MenuSpamAndBulkMoveRefused(t *testing.T) {
 
 	m := setup()
 	m.menuOpen = true
-	m.menuItems = []string{"Move to Spam"}
-	m.menuCursor = 0
+	m.menuIndex = 1
+	for i, e := range m.activeMenuEntries() {
+		if e.label == "Move to Spam" {
+			m.menuCursor = i
+			break
+		}
+	}
 	m.handleMenuSelection()
-	if len(m.emails) != 2 || len(m.pendingEmails) != 0 || !m.showError {
+	if len(m.emails) != 2 || len(m.pendingEmails) != 0 || m.showError {
 		t.Errorf("menu spam under --read-only: rows=%d pending=%v error=%v", len(m.emails), m.pendingEmails, m.showError)
 	}
+	assertReadOnlyNotice(t, m, "Simulated: would mark as spam 1 message — nothing changed")
 
 	m = setup()
 	m.taggedIDs = map[email.ID]bool{"a": true, "b": true}
 	m.executeBulkMoveToFolder(label.FromServer("Archive"))
-	if len(m.emails) != 2 || len(m.pendingEmails) != 0 || !m.showError {
+	if len(m.emails) != 2 || len(m.pendingEmails) != 0 || m.showError {
 		t.Errorf("bulk move under --read-only: rows=%d pending=%v error=%v", len(m.emails), m.pendingEmails, m.showError)
 	}
+	assertReadOnlyNotice(t, m, "Simulated: would move 2 to Archive — nothing changed")
 }
 
 // The sign-in the TUI starts carries --read-only on, so the child does not

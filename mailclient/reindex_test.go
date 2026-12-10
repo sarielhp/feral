@@ -256,3 +256,31 @@ func TestMoveEmailAssumesNothingMovedWithoutAPartialReport(t *testing.T) {
 		t.Errorf("an opaque failure reconciled %v; nothing should have moved", dstIDs)
 	}
 }
+
+// TestDeleteMessages_DropsFromEveryFolderIndex: a delete is permanent on every
+// backend, and a Gmail or JMAP message under two labels is gone from both. The
+// decorator used to drop it from the named folder's index only, so the other
+// label kept listing it.
+func TestDeleteMessages_DropsFromEveryFolderIndex(t *testing.T) {
+	dir := t.TempDir()
+	acct := cachedir.At(dir)
+	cfg := &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: dir}, AccountCache: acct}
+	client, _ := newChecking(t, cfg, true)
+	for folder, ids := range map[string][]email.ID{"INBOX": {"m1", "m2"}, "Work": {"m1"}, "virtual/last": {"m1", "m2"}} {
+		if err := folderindex.ReplaceAll(acct, folder, ids); err != nil {
+			t.Fatalf("seeding %s: %v", folder, err)
+		}
+	}
+	if err := client.DeleteMessages([]email.ID{"m1"}, label.FromServer("INBOX")); err != nil {
+		t.Fatalf("DeleteMessages: %v", err)
+	}
+	for _, folder := range []string{"INBOX", "Work", "virtual/last"} {
+		ids, _ := folderindex.IDs(acct, folder)
+		if contains(ids, "m1") {
+			t.Errorf("%s still lists the deleted m1: %v", folder, ids)
+		}
+	}
+	if ids, _ := folderindex.IDs(acct, "INBOX"); !contains(ids, "m2") {
+		t.Errorf("m2 was not deleted, INBOX is now %v", ids)
+	}
+}

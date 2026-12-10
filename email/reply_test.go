@@ -21,7 +21,7 @@ func TestBuildReplyDetails_GroupExcludesAllOwnAddresses(t *testing.T) {
 	}
 	own := OwnSet("me@example.com", "me2@other.example", "me@work.example")
 	got := BuildReplyDetails(msg, own, true, false).Cc
-	want := []string{`"Bob" <bob@example.com>`, `"Carol" <carol@example.com>`}
+	want := []string{"Bob <bob@example.com>", "Carol <carol@example.com>"}
 	if !slices.Equal(got, want) {
 		t.Errorf("group reply Cc = %v, want %v", got, want)
 	}
@@ -35,7 +35,7 @@ func TestBuildReplyDetails_GroupExcludesAllOwnAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = BuildReplyDetails(msg, own, true, true).Cc
-	want = []string{`"Bob2" <bob2@example.com>`, `"Carol" <carol@example.com>`}
+	want = []string{"Bob2 <bob2@example.com>", "Carol <carol@example.com>"}
 	if !slices.Equal(got, want) {
 		t.Errorf("authored group reply Cc = %v, want %v", got, want)
 	}
@@ -76,7 +76,7 @@ func TestBuildGroupReplyCC(t *testing.T) {
 	}
 
 	cc := BuildGroupReplyCC(msg, "alice@example.com", OwnSet("me@example.com"))
-	expected := []string{"\"Bob\" <bob@example.com>", "\"Charlie\" <charlie@example.com>", "\"David\" <david@example.com>"}
+	expected := []string{"Bob <bob@example.com>", "Charlie <charlie@example.com>", "David <david@example.com>"}
 	if len(cc) != len(expected) {
 		t.Fatalf("BuildGroupReplyCC returned %d addresses (%v); want %d (%v)", len(cc), cc, len(expected), expected)
 	}
@@ -186,7 +186,7 @@ func TestBuildReplyDetails_Authored(t *testing.T) {
 	}
 
 	group := BuildReplyDetails(msg, OwnSet("me@example.com"), true, true)
-	if len(group.Cc) != 1 || group.Cc[0] != `"Dave" <dave@example.com>` {
+	if len(group.Cc) != 1 || group.Cc[0] != "Dave <dave@example.com>" {
 		t.Errorf("authored group reply Cc = %v; want just the original Cc, minus our own address", group.Cc)
 	}
 

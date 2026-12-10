@@ -7,6 +7,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/sarielhp/feral/terminal"
+
 	"golang.org/x/text/unicode/bidi"
 )
 
@@ -71,7 +73,8 @@ func hasRTL(s string) bool {
 
 // BidiDisplay returns s in visual order for a terminal, taking the paragraph
 // direction from its first strong character, and returns s unchanged when it
-// holds no right-to-left letter.
+// holds no right-to-left letter (explicit bidi controls are stripped either
+// way; see BidiDisplayIn).
 func BidiDisplay(s string) string {
 	return BidiDisplayIn(s, BaseDirection(s))
 }
@@ -80,7 +83,11 @@ func BidiDisplay(s string) string {
 // Leading indentation and quote markers, and trailing whitespace, keep their
 // place: the terminal lays every line out from the left margin, so a reversed
 // line stays under its neighbours instead of moving its margin to the right.
+// Explicit bidi embedding/override/isolate controls are stripped first: the
+// reordering here replaces them, and a terminal that applied them again
+// would reorder the already-reordered text a second time.
 func BidiDisplayIn(s string, dir Direction) string {
+	s = stripExplicitBidiControls(s)
 	if !hasRTL(s) {
 		return s
 	}
@@ -113,6 +120,35 @@ func BidiDisplayIn(s string, dir Direction) string {
 	}
 	sb.WriteString(tail)
 	return sb.String()
+}
+
+// BidiCell is s as one listing column width cells wide: s cut to width in
+// reading order, then put in display order (BidiDisplay), then padded. Cutting
+// before the reordering keeps a right-to-left text's beginning rather than its
+// end, and padding last keeps a right-to-left paragraph from carrying the
+// padding to its left. So a subject stays as written in the data -- listings
+// reorder only when they draw it, cut to width first. Explicit bidi controls
+// never reach BidiDisplay: fitLine sanitizes the line first, and BidiDisplay
+// strips them besides, so a terminal never applies them around the
+// reordering. This lives beside BidiDisplay, in the package both listings
+// already import: ui drew its cells through its own subjectCell, and
+// tui/render cannot import ui -- render is a tui-only package over email and
+// label, and ui would drag the CLI's config, cache and spam packages into it.
+func BidiCell(s string, width int) string {
+	cut := strings.TrimRight(fitLine(s, width), " ")
+	return fitLine(BidiDisplay(cut), width)
+}
+
+// fitLine is one sanitized line of sender-controlled text cut or padded to
+// width cells: a cell a first character wider than the column could not fill
+// is left blank rather than overflowing into the next column.
+func fitLine(s string, width int) string {
+	s = strings.TrimSpace(SanitizeLine(s))
+	head, _ := terminal.Cut(s, width)
+	if terminal.Cells(head) > width {
+		head = ""
+	}
+	return terminal.Pad(head, width)
 }
 
 // directionMark is the strong character that fixes a paragraph's direction
@@ -192,7 +228,9 @@ func splitAtoms(s string) []atom {
 }
 
 // escapeLen is the length of the escape sequence that opens s: an OSC up to
-// its BEL or ST terminator, a CSI up to its final byte, or a two-byte escape.
+// its BEL or ST terminator, a CSI up to its final byte, or ESC plus the one
+// whole rune that follows it -- a single byte would split a multibyte
+// character and emit invalid UTF-8 when the atoms are reassembled.
 func escapeLen(s string) int {
 	if m := oscAtStart.FindString(s); m != "" {
 		return len(m)
@@ -200,7 +238,14 @@ func escapeLen(s string) int {
 	if m := csiAtStart.FindString(s); m != "" {
 		return len(m)
 	}
-	return min(2, len(s))
+	if len(s) < 2 {
+		return len(s)
+	}
+	_, size := utf8.DecodeRuneInString(s[1:])
+	if size <= 0 {
+		return 1
+	}
+	return min(1+size, len(s))
 }
 
 // resolveLevels gives every atom its embedding level from the runs x/text

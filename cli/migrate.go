@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sarielhp/feral/app"
@@ -75,7 +77,7 @@ func resolveSSHTarget(target string) (string, error) {
 
 func collectMigrationFiles(configDir string) ([]string, error) {
 	var files []string
-	always := []string{"config.json"}
+	always := []string{"config.json", "contacts.json"}
 	for _, name := range always {
 		path := filepath.Join(configDir, name)
 		if _, err := os.Stat(path); err == nil {
@@ -83,7 +85,7 @@ func collectMigrationFiles(configDir string) ([]string, error) {
 		}
 	}
 
-	patterns := []string{"credentials.json", "token.json", "token_*.json"}
+	patterns := []string{"credentials.json", "token.json", "token_*.json", "outlook_token_*.json"}
 	for _, pattern := range patterns {
 		matches, err := filepath.Glob(filepath.Join(configDir, pattern))
 		if err != nil {
@@ -92,11 +94,41 @@ func collectMigrationFiles(configDir string) ([]string, error) {
 		files = append(files, matches...)
 	}
 
+	// Each account's settings, lists, rules and signature live in its own
+	// directory; without them the remote had the accounts and none of that.
+	accountFiles, err := regularFilesUnder(filepath.Join(configDir, "accounts"))
+	if err != nil {
+		return nil, err
+	}
+	files = append(files, accountFiles...)
+
 	tokensDir := filepath.Join(configDir, "tokens")
-	if entries, err := os.ReadDir(tokensDir); err == nil {
+	if entries, readErr := os.ReadDir(tokensDir); readErr == nil {
 		for _, entry := range entries {
 			files = append(files, filepath.Join(tokensDir, entry.Name()))
 		}
+	}
+	return files, nil
+}
+
+// regularFilesUnder is every regular file below dir; none when dir does not
+// exist.
+func regularFilesUnder(dir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if errors.Is(err, os.ErrNotExist) && path == dir {
+			return filepath.SkipDir
+		}
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("migrate: listing %s: %w", dir, err)
 	}
 	return files, nil
 }
@@ -112,7 +144,9 @@ var remoteConfigDirScript = fmt.Sprintf(
 
 // remoteConfigDir asks the remote which configuration directory it uses.
 func remoteConfigDir(sshTarget string) (string, error) {
-	cmd := exec.Command("ssh", "--", sshTarget, remoteConfigDirScript)
+	// Through sh: the remote's login shell may be fish. The script holds no
+	// single quote.
+	cmd := exec.Command("ssh", "--", sshTarget, "sh -c '"+remoteConfigDirScript+"'")
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -130,7 +164,14 @@ func copyFilesOverSSH(w io.Writer, sshTarget, configDir string, files []string) 
 	if err != nil {
 		return err
 	}
-	sshCmd := exec.Command("ssh", "--", sshTarget, "mkdir", "-p", remoteDir)
+	mkdir := []string{"--", sshTarget, "mkdir", "-p", remoteDir}
+	for _, src := range files {
+		rel, _ := filepath.Rel(configDir, filepath.Dir(src))
+		if rel != "." && !slices.Contains(mkdir, remoteDir+"/"+rel) {
+			mkdir = append(mkdir, remoteDir+"/"+filepath.ToSlash(rel))
+		}
+	}
+	sshCmd := exec.Command("ssh", mkdir...)
 	sshCmd.Stderr = os.Stderr
 	if err := sshCmd.Run(); err != nil {
 		return fmt.Errorf("migrate: failed to create remote config directory: %w", err)

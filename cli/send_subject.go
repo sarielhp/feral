@@ -27,8 +27,10 @@ func fillSubjectFromLLM(session *Session, opts *SendOptions) {
 		return
 	}
 	// Nothing is sent under --read-only or --dry-run, so the body need not go
-	// to the LLM either: it used to, before the send was refused.
-	if session.Config.ReadOnly {
+	// to the LLM either: it used to, before the send was refused. A send
+	// from an account that is read-only on its own setting is refused by
+	// its decorator just the same.
+	if session.Config.ReadOnly || selectedAccountRefusesChanges(session.Config) {
 		fmt.Fprintf(session.errOut(), "%s No subject given; not asking the LLM for one under --read-only/--dry-run\n", app.PrefixInfo)
 		return
 	}

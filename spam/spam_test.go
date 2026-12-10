@@ -122,3 +122,36 @@ func TestRelocateMarkedSpam_ReadOnly(t *testing.T) {
 		t.Errorf("expected no server calls in read only mode, got %d", client.reportSpamCalls)
 	}
 }
+
+// listingSpamReporterClient can also list the server's folders, as every
+// real client can.
+type listingSpamReporterClient struct {
+	mockSpamReporterClient
+	folders []string
+}
+
+func (m *listingSpamReporterClient) GetMatchingLabels(string) ([]string, error) {
+	return m.folders, nil
+}
+
+// TestRelocateMarkedSpam_NamesTheSourceAsTheServerSpellsIt: spam mark (and
+// msg block, which marks through it) found the message under its folder-index
+// key and reported it to the server as coming from that key, which names no
+// folder for one such as "Lists/Vendor Mail".
+func TestRelocateMarkedSpam_NamesTheSourceAsTheServerSpellsIt(t *testing.T) {
+	cfg := &cfg_g.Config{
+		Policy: cfg_g.Policy{SpamFolder: "Spam"},
+		Paths:  cfg_g.Paths{CacheRoot: t.TempDir()}, AccountCache: cachedir.At(t.TempDir()),
+	}
+	client := &listingSpamReporterClient{
+		mockSpamReporterClient: mockSpamReporterClient{cfg: cfg},
+		folders:                []string{"INBOX", "Spam", "Lists/Vendor Mail"},
+	}
+	key := cfg_g.SanitizeLabelForCache("Lists/Vendor Mail")
+	if err := relocateMarkedSpam(report.Discard(), client, cfg, "target123", "msg123", key); err != nil {
+		t.Fatalf("relocateMarkedSpam: %v", err)
+	}
+	if client.lastSourceLabel != "Lists/Vendor Mail" {
+		t.Errorf("source label = %q, want the server's %q", client.lastSourceLabel, "Lists/Vendor Mail")
+	}
+}

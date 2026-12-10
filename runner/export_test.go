@@ -2,11 +2,14 @@ package runner
 
 import (
 	"bytes"
-	"github.com/sarielhp/feral/cache/cachedir"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/email"
 
 	"github.com/sarielhp/feral/backend/mbox"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -188,9 +191,15 @@ func TestRunExport_ThreadEML(t *testing.T) {
 	if len(entries) != 2 {
 		t.Fatalf("expected 2 .eml files, got %d", len(entries))
 	}
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".eml") {
-			t.Errorf("unexpected file in emlDir: %s", e.Name())
+	// Each file is named by its place in the thread, its date and its short
+	// ID -- the name the TUI's save gives the message -- never its subject.
+	want := []string{
+		"001_" + email.MessageFileStem("f1", time.Date(2026, 9, 20, 10, 0, 0, 0, time.UTC)) + ".eml",
+		"002_" + email.MessageFileStem("f2", time.Date(2026, 9, 20, 11, 0, 0, 0, time.UTC)) + ".eml",
+	}
+	for i, e := range entries {
+		if e.Name() != want[i] {
+			t.Errorf("file %d is %s, want %s", i, e.Name(), want[i])
 		}
 	}
 }

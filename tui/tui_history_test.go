@@ -127,6 +127,29 @@ func TestSentToast(t *testing.T) {
 	}
 }
 
+// Back to a folder restores its scroll as well as its cursor, and the
+// folder's listing arriving afterwards does not move either.
+func TestHistory_BackToAFolderRestoresScroll(t *testing.T) {
+	m, _ := recentFixture(t)
+	m.height = 5 // three list rows a page
+	selectRow(t, m, 3)
+	m.indexStart = 2
+	m.pushHistory("B")
+	m.currentF = "B"
+	m.loadCachedEmailsForFolder("B")
+	m.Update(escKey)
+	if m.currentF != "A" || m.selectedID != "a3" || m.eIdx != 3 {
+		t.Fatalf("back to A: %q on %q (row %d), want A on a3 (row 3)", m.currentF, m.selectedID, m.eIdx)
+	}
+	if m.indexStart != 2 {
+		t.Errorf("back to A: indexStart %d, want 2 (the scroll it was left at)", m.indexStart)
+	}
+	m.updateSelectionAfterEmailsLoaded()
+	if m.selectedID != "a3" || m.indexStart != 2 {
+		t.Errorf("after the listing: on %q with scroll %d, want a3 at 2", m.selectedID, m.indexStart)
+	}
+}
+
 // Back to a real folder reloads it, and the tree's folder change is a move
 // Back undoes.
 func TestHistory_BackToAFolder(t *testing.T) {

@@ -11,36 +11,27 @@ import (
 	"github.com/sarielhp/feral/terminal"
 
 	"github.com/fatih/color"
-	"github.com/mattn/go-runewidth"
 )
 
 // padOrTruncate pads or truncates string s to the given terminal width.
+// The cell is one line of sender-controlled text (a subject can carry an
+// encoded CR, a folder name is the server's), so it goes through
+// email.SanitizeLine first: terminal.Cut would otherwise count escape
+// bytes as cells as well as acting on them.
 func padOrTruncate(s string, width int) string {
-	s = strings.TrimSpace(s)
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	currentWidth := runewidth.StringWidth(s)
-	if currentWidth == width {
-		return s
+	s = strings.TrimSpace(email.SanitizeLine(s))
+	head, _ := terminal.Cut(s, width)
+	if terminal.Cells(head) > width { // one character wider than the column
+		head = ""
 	}
-	if currentWidth > width {
-		var sb strings.Builder
-		w := 0
-		for _, r := range s {
-			rw := runewidth.RuneWidth(r)
-			if w+rw > width {
-				break
-			}
-			sb.WriteRune(r)
-			w += rw
-		}
-		remainder := width - w
-		if remainder > 0 {
-			sb.WriteString(strings.Repeat(" ", remainder))
-		}
-		return sb.String()
-	}
-	return s + strings.Repeat(" ", width-currentWidth)
+	return terminal.Pad(head, width)
+}
+
+// subjectCell is a subject column, tag included: email.BidiCell, cut to
+// width in reading order and only then put in display order -- the sender
+// columns draw through the same helper.
+func subjectCell(subject string, width int) string {
+	return email.BidiCell(subject, width)
 }
 
 // getCellStyle returns the terminal color style based on the email state and row parity.
@@ -134,8 +125,8 @@ func renderSummaryRow(w io.Writer, eml email.Email, folderMap map[email.ID]strin
 	state, subjectPrefix := summaryRowState(eml)
 
 	senderPlain := eml.SenderColumn(verbose)
-	senderDisp := getCellStyle(state, isEven).Sprint(padOrTruncate(senderPlain, cols.sender))
-	subjectDisp := getCellStyle(state, isEven).Sprint(padOrTruncate(subjectPrefix+eml.Subject, cols.subject))
+	senderDisp := getCellStyle(state, isEven).Sprint(email.BidiCell(senderPlain, cols.sender))
+	subjectDisp := getCellStyle(state, isEven).Sprint(subjectCell(subjectPrefix+eml.Subject, cols.subject))
 	idDisp := getCellStyle("id", isEven).Sprint(padOrTruncate(string(email.ComputeShortID(eml.ID)), cols.id))
 
 	return renderSummaryFolderCell(w, eml, folderMap, cols, isEven) + senderDisp + " " + subjectDisp + " " + idDisp

@@ -165,7 +165,6 @@ func getOAuthClientContext(ctx context.Context, rep report.Reporter, config *oau
 		errStr := err.Error()
 		if strings.Contains(errStr, "invalid_grant") || strings.Contains(errStr, "expired") || strings.Contains(errStr, "revoked") {
 			rep.Warnf("Cached OAuth token is invalid, expired, or revoked (%s). Re-authenticating...\n", errStr)
-			_ = os.Remove(tokenPath)
 			tok, err = getTokenFromWebContext(ctx, rep, config, appConfig)
 			if err != nil {
 				return nil, err

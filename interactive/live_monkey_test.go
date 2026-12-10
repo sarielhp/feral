@@ -150,6 +150,7 @@ var monkeyStarts = []monkeyStart{
 	{"recent", []string{"f8"}}, {"sort", []string{"o"}}, {"deadlines", []string{"D"}},
 	{"tag-prefix", []string{";"}}, {"tag-pattern", []string{"T"}}, {"remote-search", []string{"ctrl+f"}},
 	{"aliases", []string{"f6"}}, {"save-to-folder", []string{"s"}},
+	{"screener", []string{";", "n"}},
 }
 
 // monkeyRound runs one program until it quits cleanly or budget keys are

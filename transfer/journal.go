@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/fileformat"
 )
 
@@ -66,9 +67,29 @@ type journalFile struct {
 func OpenJournal(acct cachedir.Account) (*Journal, error) {
 	fp := filepath.Join(acct.Path(), JournalFile)
 	j := &Journal{path: fp, Format: JournalFormat, Entries: make(map[string]Entry)}
+	release, err := dirlock.GuardFile(fp)
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock splice journal %q: %w", fp, err)
+	}
+	entries, err := readJournalEntries(fp)
+	if err != nil {
+		return nil, err
+	}
+	j.Entries = entries
+	return j, nil
+}
+
+// readJournalEntries reads the journal file at fp as the entries map it
+// records, or an empty map when there is no file yet. The caller holds the
+// file lock when it means to act on the answer.
+func readJournalEntries(fp string) (map[string]Entry, error) {
+	entries := make(map[string]Entry)
 	data, err := os.ReadFile(fp)
 	if errors.Is(err, os.ErrNotExist) {
-		return j, nil
+		return entries, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read splice journal %q: %w", fp, err)
@@ -88,26 +109,66 @@ func OpenJournal(acct cachedir.Account) (*Journal, error) {
 				e.SourceID = key
 			}
 		}
-		j.Entries[entryKey(e.SourceFolder, e.SourceID)] = e
+		entries[entryKey(e.SourceFolder, e.SourceID)] = e
 	}
-	return j, nil
+	return entries, nil
 }
 
 // RecordUpload records that e's message is confirmed on the destination.
+// It is one read-modify-write under the file lock, re-reading the file
+// first: two journals over one account (two processes, or two movers) must
+// not lose each other's entries by overwriting the file with the snapshot
+// each took when it was opened.
 func (j *Journal) RecordUpload(e Entry) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.Entries[entryKey(e.SourceFolder, e.SourceID)] = e
+	release, err := dirlock.GuardFile(j.path)
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		return err
+	}
+	entries, err := readJournalEntries(j.path)
+	if err != nil {
+		return err
+	}
+	entries[entryKey(e.SourceFolder, e.SourceID)] = e
+	j.Entries = entries
 	return j.save()
 }
 
 // RecordDeleted drops the entry for id in folder once it is gone from the
 // source, and removes the file when nothing is left.
 func (j *Journal) RecordDeleted(folder, id string) error {
+	return j.RecordDeletedBatch(folder, []string{id})
+}
+
+// RecordDeletedBatch drops every id in folder once gone from the source, and
+// removes the file when nothing is left. Like RecordUpload it re-reads the
+// file under the lock before applying the change.
+func (j *Journal) RecordDeletedBatch(folder string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	delete(j.Entries, entryKey(folder, id))
-	if len(j.Entries) == 0 {
+	release, err := dirlock.GuardFile(j.path)
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		return err
+	}
+	entries, err := readJournalEntries(j.path)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		delete(entries, entryKey(folder, id))
+	}
+	j.Entries = entries
+	if len(entries) == 0 {
 		return j.removeFile()
 	}
 	return j.save()
@@ -133,21 +194,31 @@ func (j *Journal) save() error {
 	if err != nil {
 		return err
 	}
-	tmp := j.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, j.path)
+	return dirlock.AtomicWrite(j.path, data, 0o600)
 }
 
-// Close removes the journal file if nothing is owed.
+// Close removes the journal file if nothing is owed. It re-reads the file
+// under the lock first, so closing one journal cannot remove another
+// writer's entries recorded since this one was opened.
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if len(j.Entries) == 0 {
-		return j.removeFile()
+	release, err := dirlock.GuardFile(j.path)
+	if release != nil {
+		defer release()
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	entries, err := readJournalEntries(j.path)
+	if err != nil {
+		return err
+	}
+	j.Entries = entries
+	if len(entries) > 0 {
+		return nil
+	}
+	return j.removeFile()
 }
 
 // removeFile deletes the journal file; one already gone is not an error.

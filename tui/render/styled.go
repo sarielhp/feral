@@ -1,10 +1,10 @@
 package render
 
 import (
-	"fmt"
+	"strconv"
 	"strings"
 
-	"github.com/mattn/go-runewidth"
+	"github.com/sarielhp/feral/terminal"
 )
 
 // Segment is one run of text together with the colours and strikethrough it is
@@ -28,60 +28,81 @@ func (c ColoredString) Render(t *Theme) string {
 	if len(c.Segments) == 0 {
 		return ""
 	}
-	var result string
-	for _, seg := range c.Segments {
-		result += segmentRender(seg, t)
-	}
-	return result
-}
-
-func segmentRender(seg Segment, t *Theme) string {
 	var sb strings.Builder
-	esc := string([]byte{27})
-	if seg.Fg >= 0 || seg.Bg >= 0 {
-		sb.WriteString(esc + "[")
-		var codes []string
-		if seg.Fg >= 0 {
-			codes = append(codes, fmtFgCode(t.Get(seg.Fg)))
-		}
-		if seg.Bg >= 0 {
-			codes = append(codes, fmtBgCode(t.Get(seg.Bg)))
-		}
-		sb.WriteString(strings.Join(codes, ";"))
-		sb.WriteString("m")
-	}
-	if seg.Strike {
-		sb.WriteString(esc + "[9m")
-	}
-	sb.WriteString(seg.Text)
-	if seg.Strike {
-		sb.WriteString(esc + "[29m")
-	}
-	if seg.Fg >= 0 || seg.Bg >= 0 {
-		sb.WriteString(esc + "[0m")
+	for _, seg := range c.Segments {
+		writeSegment(&sb, seg, t)
 	}
 	return sb.String()
 }
 
-// fmtColorCode formats color as an SGR parameter, using the truecolour form
-// for a #rrggbb value and the 256-colour form otherwise. sel is the SGR
-// selector: "38" for a foreground, "48" for a background.
-func fmtColorCode(color, sel string) string {
-	if strings.HasPrefix(color, "#") {
-		h := color[1:]
-		if len(h) == 6 {
-			var r, g, b int
-			if _, err := fmt.Sscanf(h, "%02x%02x%02x", &r, &g, &b); err == nil {
-				return fmt.Sprintf("%s;2;%d;%d;%d", sel, r, g, b)
-			}
+func writeSegment(sb *strings.Builder, seg Segment, t *Theme) {
+	if seg.Fg >= 0 || seg.Bg >= 0 {
+		sb.WriteString("\x1b[")
+		if seg.Fg >= 0 {
+			writeColorCode(sb, t.Get(seg.Fg), "38")
 		}
+		if seg.Bg >= 0 {
+			if seg.Fg >= 0 {
+				sb.WriteByte(';')
+			}
+			writeColorCode(sb, t.Get(seg.Bg), "48")
+		}
+		sb.WriteByte('m')
 	}
-	return fmt.Sprintf("%s;5;%s", sel, color)
+	if seg.Strike {
+		sb.WriteString("\x1b[9m")
+	}
+	sb.WriteString(seg.Text)
+	if seg.Strike {
+		sb.WriteString("\x1b[29m")
+	}
+	if seg.Fg >= 0 || seg.Bg >= 0 {
+		sb.WriteString("\x1b[0m")
+	}
 }
 
-func fmtFgCode(color string) string { return fmtColorCode(color, "38") }
+// writeColorCode formats color as an SGR parameter, using the truecolour form
+// for a #rrggbb value and the 256-colour form otherwise. sel is the SGR
+// selector: "38" for a foreground, "48" for a background.
+func writeColorCode(sb *strings.Builder, color, sel string) {
+	if len(color) == 7 && color[0] == '#' {
+		r, rOK := parseHexByte(color[1], color[2])
+		g, gOK := parseHexByte(color[3], color[4])
+		b, bOK := parseHexByte(color[5], color[6])
+		if rOK && gOK && bOK {
+			sb.WriteString(sel)
+			sb.WriteString(";2;")
+			sb.WriteString(strconv.Itoa(r))
+			sb.WriteByte(';')
+			sb.WriteString(strconv.Itoa(g))
+			sb.WriteByte(';')
+			sb.WriteString(strconv.Itoa(b))
+			return
+		}
+	}
+	sb.WriteString(sel)
+	sb.WriteString(";5;")
+	sb.WriteString(color)
+}
 
-func fmtBgCode(color string) string { return fmtColorCode(color, "48") }
+func parseHexByte(hi, lo byte) (int, bool) {
+	h, ok1 := hexNibble(hi)
+	l, ok2 := hexNibble(lo)
+	return (h << 4) | l, ok1 && ok2
+}
+
+func hexNibble(b byte) (int, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return int(b - '0'), true
+	case b >= 'a' && b <= 'f':
+		return int(b-'a') + 10, true
+	case b >= 'A' && b <= 'F':
+		return int(b-'A') + 10, true
+	default:
+		return 0, false
+	}
+}
 
 // Plain returns the segment text with all styling removed.
 func (c ColoredString) Plain() string {
@@ -97,7 +118,7 @@ func (c ColoredString) Plain() string {
 func (c ColoredString) Width() int {
 	w := 0
 	for _, seg := range c.Segments {
-		w += runewidth.StringWidth(seg.Text)
+		w += terminal.Cells(seg.Text)
 	}
 	return w
 }
@@ -128,26 +149,34 @@ func (c ColoredString) TruncateTo(width int) ColoredString {
 // place.
 func (c ColoredString) terminateAt(width int) (used, limit int) {
 	for i := range c.Segments {
-		w := runewidth.StringWidth(c.Segments[i].Text)
+		w := terminal.Cells(c.Segments[i].Text)
 		if used+w <= width {
 			used += w
 			continue
 		}
-		runes := []rune(c.Segments[i].Text)
-		for used+runewidth.StringWidth(string(runes)) > width {
-			runes = runes[:len(runes)-1]
-		}
-		c.Segments[i].Text = string(runes)
-		used += runewidth.StringWidth(c.Segments[i].Text)
+		c.Segments[i].Text = truncateRightToWidth(c.Segments[i].Text, width-used)
+		used += terminal.Cells(c.Segments[i].Text)
 		return used, i
 	}
 	return used, len(c.Segments) - 1
 }
 
 // TruncateLeft shortens every segment to at most width display cells by
-// dropping runes from its front; a non-positive width empties the segments.
-// Like TruncateTo, it shortens the caller's shared segments in place.
+// dropping whole characters from its front; a non-positive width empties the
+// segments. Like TruncateTo, it shortens the caller's shared segments in
+// place.
 func (c ColoredString) TruncateLeft(width int) ColoredString {
+	return c.truncateSegments(width, truncateLeftToWidth)
+}
+
+// TruncateRight shortens every segment to at most width display cells by
+// dropping whole characters from its end; a non-positive width empties the
+// segments.
+func (c ColoredString) TruncateRight(width int) ColoredString {
+	return c.truncateSegments(width, truncateRightToWidth)
+}
+
+func (c ColoredString) truncateSegments(width int, trim func(string, int) string) ColoredString {
 	if width <= 0 {
 		for i := range c.Segments {
 			c.Segments[i].Text = ""
@@ -155,40 +184,35 @@ func (c ColoredString) TruncateLeft(width int) ColoredString {
 		return c
 	}
 	for i := range c.Segments {
-		w := runewidth.StringWidth(c.Segments[i].Text)
-		if w > width {
-			runes := []rune(c.Segments[i].Text)
-			for w > width {
-				runes = runes[1:]
-				w = runewidth.StringWidth(string(runes))
-			}
-			c.Segments[i].Text = string(runes)
+		if terminal.Cells(c.Segments[i].Text) > width {
+			c.Segments[i].Text = trim(c.Segments[i].Text, width)
 		}
 	}
 	return c
 }
 
-// TruncateRight shortens every segment to at most width display cells by
-// dropping runes from its end; a non-positive width empties the segments.
-func (c ColoredString) TruncateRight(width int) ColoredString {
-	if width <= 0 {
-		for i := range c.Segments {
-			c.Segments[i].Text = ""
-		}
-		return c
+// truncateRightToWidth is s cut to limit cells, through terminal.Cut, which
+// never cuts inside a character: a rune-at-a-time loop left half a flag (one
+// regional indicator) and orphaned combining marks. A first character wider
+// than the room goes to the cut alone in Cut, so that it advances a wrapper;
+// here it does not fit and is dropped whole.
+func truncateRightToWidth(s string, limit int) string {
+	if limit <= 0 {
+		return ""
 	}
-	for i := range c.Segments {
-		w := runewidth.StringWidth(c.Segments[i].Text)
-		if w > width {
-			runes := []rune(c.Segments[i].Text)
-			for w > width {
-				runes = runes[:len(runes)-1]
-				w = runewidth.StringWidth(string(runes))
-			}
-			c.Segments[i].Text = string(runes)
-		}
+	head, _ := terminal.Cut(s, limit)
+	if terminal.Cells(head) > limit {
+		return ""
 	}
-	return c
+	return head
+}
+
+func truncateLeftToWidth(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	_, rest := terminal.CutLeft(s, limit)
+	return rest
 }
 
 // PadLeft prepends spaces, in the first segment's colours, to bring the string

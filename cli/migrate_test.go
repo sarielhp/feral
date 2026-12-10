@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -153,5 +154,39 @@ func TestRemoteConfigDirScript(t *testing.T) {
 	}
 	if got := answer(); got != ".config/feral" {
 		t.Errorf("remote already migrated: %q", got)
+	}
+}
+
+// migrate copies what a machine needs to run as this one: config.json, each
+// account's own directory, the contacts, the OAuth app and every token --
+// Outlook's included -- and nothing else.
+func TestCollectMigrationFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"config.json":                  `{}`,
+		"contacts.json":                `{}`,
+		"credentials.json":             `{}`,
+		"token_gmail.json":             `{}`,
+		"outlook_token_work_1a2b.json": `{}`,
+		"accounts/work/account.json":   `{}`,
+		"accounts/work/rules.json":     `[]`,
+		"accounts/work/signature.txt":  "sig",
+		"logs/feral.log":               "not copied",
+		"trained_uids.json":            "not copied",
+	})
+	files, err := collectMigrationFiles(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range files {
+		rel, _ := filepath.Rel(dir, f)
+		got = append(got, filepath.ToSlash(rel))
+	}
+	slices.Sort(got)
+	want := []string{"accounts/work/account.json", "accounts/work/rules.json", "accounts/work/signature.txt",
+		"config.json", "contacts.json", "credentials.json", "outlook_token_work_1a2b.json", "token_gmail.json"}
+	if !slices.Equal(got, want) {
+		t.Errorf("collected %v\nwant      %v", got, want)
 	}
 }

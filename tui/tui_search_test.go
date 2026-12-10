@@ -141,6 +141,26 @@ func TestListSearch_GlobalFilterRestoresFolderOnEsc(t *testing.T) {
 	}
 }
 
+// "~" swaps the rows for the whole cache and the typed text filters those
+// rows: a message that is only in another folder must appear, even when a
+// reload of the folder on screen (the background classification finishing)
+// lands while the search is being typed.
+func TestListSearch_GlobalFuzzySurvivesClassifyReload(t *testing.T) {
+	m := cachedModel(t)
+	m.Update(runeKey("~"))
+	m.Update(classifyDoneMsg{})
+	if len(m.rawEmails) != 3 {
+		t.Fatalf("classify reload replaced the whole-cache rows: %d rows, want 3", len(m.rawEmails))
+	}
+	typeKeys(m, "subject x")
+	for _, e := range m.emails {
+		if e.ID == "x" {
+			return
+		}
+	}
+	t.Fatalf("~ + typed text did not list the Archive-only message x: emails = %v", m.emails)
+}
+
 // A folder refresh that lands under "~" refreshes the rows Esc restores, and
 // a message removed under "~" does not come back with them.
 func TestListSearch_GlobalFilterKeepsFolderRowsCurrent(t *testing.T) {
@@ -174,6 +194,72 @@ func TestListSearch_EndsOnFolderChange(t *testing.T) {
 	m.enterFolder("Archive")
 	if m.searchQuery != "" || m.inSearch {
 		t.Errorf("filter carried into Archive: %q (typing %v)", m.searchQuery, m.inSearch)
+	}
+}
+
+// While a list filter is active the header says how many rows it shows,
+// beside the folder's unread count, instead of leaving the folder count
+// over a handful of rows.
+func TestListFilter_HeaderSaysHowManyShown(t *testing.T) {
+	m := newTuiModel(nil, "INBOX", nil)
+	m.width, m.height = 120, 40
+	m.currentF = "INBOX"
+	m.rawEmails = []email.Email{
+		{ID: "1", Subject: "alpha one", FromRaw: "A <a@example.com>"},
+		{ID: "2", Subject: "alpha two", FromRaw: "B <b@example.com>", IsRead: true},
+		{ID: "3", Subject: "beta", FromRaw: "C <c@example.com>"},
+		{ID: "4", Subject: "gamma", FromRaw: "D <d@example.com>"},
+	}
+	m.rebuildVisibleEmails()
+	if bar := email.StripEscapeSequences(renderTopBar(m)); strings.Contains(bar, "shown") {
+		t.Errorf("unfiltered header already claims a shown count: %q", bar)
+	}
+	m.Update(runeKey("/"))
+	typeKeys(m, "alpha")
+	m.Update(tea.KeyEnter)
+	if len(m.emails) != 2 {
+		t.Fatalf("filter shows %d rows, want 2", len(m.emails))
+	}
+	bar := email.StripEscapeSequences(renderTopBar(m))
+	if !strings.Contains(bar, "2 of 4 shown") {
+		t.Errorf("filtered header = %q, want '2 of 4 shown'", bar)
+	}
+	if !strings.Contains(bar, "3 unread") {
+		t.Errorf("filtered header lost the unread count: %q", bar)
+	}
+}
+
+// A filter matching the list tag as drawn, brackets and all, matches
+// literally; a filter matching nothing says so in a plain line instead
+// of the empty-mailbox art.
+func TestListFilter_BracketTagMatchesAndNoMatchesLine(t *testing.T) {
+	m := newTuiModel(nil, "INBOX", nil)
+	m.width, m.height = 120, 40
+	m.currentF = "INBOX"
+	m.rawEmails = []email.Email{
+		{ID: "1", Subject: "Mouse support", ListID: "tui-dev.lists.example.org", FromRaw: "Priya <priya@tui-dev.example.org>"},
+		{ID: "2", Subject: "Release checklist", ListID: "tui-dev.lists.example.org", FromRaw: "Tom <tom@tui-dev.example.org>"},
+		{ID: "3", Subject: "Other", FromRaw: "Rosa <rosa@example.com>"},
+	}
+	m.rebuildVisibleEmails()
+	m.setListFilter("[tui-dev]")
+	if len(m.emails) != 2 {
+		t.Fatalf("literal [tui-dev] filter shows %d rows, want the 2 list rows", len(m.emails))
+	}
+	if bar := email.StripEscapeSequences(renderTopBar(m)); !strings.Contains(bar, "2 of 3 shown") {
+		t.Errorf("header = %q, want '2 of 3 shown'", bar)
+	}
+
+	m.setListFilter("nomatch")
+	if len(m.emails) != 0 {
+		t.Fatalf("nomatch filter shows %d rows, want 0", len(m.emails))
+	}
+	view := stripANSI(m.View())
+	if !strings.Contains(view, "No matches for \"nomatch\" — Esc clears") {
+		t.Errorf("empty filtered view lacks the plain no-matches line:\n%s", view)
+	}
+	if bar := email.StripEscapeSequences(renderTopBar(m)); !strings.Contains(bar, "0 of 3 shown") {
+		t.Errorf("header = %q, want '0 of 3 shown'", bar)
 	}
 }
 

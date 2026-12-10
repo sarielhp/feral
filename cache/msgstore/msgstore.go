@@ -166,15 +166,25 @@ func (s *Store) Prefetch(msgIDs []email.ID) error {
 // PrefetchContext makes sure every ID is present in the cache, downloading only the
 // ones that are missing, while respecting context cancellation.
 func (s *Store) PrefetchContext(ctx context.Context, msgIDs []email.ID) error {
+	_, err := s.prefetchMissing(ctx, msgIDs)
+	return err
+}
+
+func (s *Store) prefetchMissing(ctx context.Context, msgIDs []email.ID) (map[email.ID]error, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	missing := s.missing(msgIDs)
 	if len(missing) == 0 {
-		return nil
+		return nil, nil
 	}
 	if s.Fetch == nil {
-		return fmt.Errorf("%w: %d message(s)", ErrNoFetcher, len(missing))
+		err := fmt.Errorf("%w: %d message(s)", ErrNoFetcher, len(missing))
+		failed := make(map[email.ID]error, len(missing))
+		for _, id := range missing {
+			failed[id] = ErrNoFetcher
+		}
+		return failed, err
 	}
 	if batcher, ok := s.Fetch.(BatchRawFetcher); ok {
 		return s.prefetchBatched(ctx, batcher, missing)
@@ -208,14 +218,29 @@ func (s *Store) missing(msgIDs []email.ID) []email.ID {
 	return out
 }
 
-func (s *Store) prefetchBatched(ctx context.Context, batcher BatchRawFetcher, missing []email.ID) error {
+func (s *Store) openStoreBatch() (*msg.StoreBatch, error) {
+	if s.Dir.IsZero() {
+		return nil, nil
+	}
+	batch, err := msg.NewStoreBatch(s.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("open store batch: %w", err)
+	}
+	return batch, nil
+}
+
+func (s *Store) prefetchBatched(ctx context.Context, batcher BatchRawFetcher, missing []email.ID) (map[email.ID]error, error) {
 	var errs []error
+	failed := make(map[email.ID]error)
 	for chunk := range slicesChunk(missing, s.batchSize()) {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
+		batch, openErr := s.openStoreBatch()
+		var yieldMu sync.Mutex
 		seen := make(map[email.ID]bool, len(chunk))
+		var stored []email.ID
 		err := batcher.FetchRawBatch(ctx, chunk, func(id email.ID, raw []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -223,32 +248,112 @@ func (s *Store) prefetchBatched(ctx context.Context, batcher BatchRawFetcher, mi
 			if len(raw) == 0 {
 				return fmt.Errorf("fetch message %s: backend returned no data", id)
 			}
+			yieldMu.Lock()
+			defer yieldMu.Unlock()
 			seen[id] = true
-			s.store(id, raw)
+			storeErr := openErr
+			if storeErr == nil && batch != nil {
+				if stErr := batch.Store(id, raw, email.ExtractDateOrNow(raw)); stErr != nil {
+					storeErr = fmt.Errorf("cache message %s: %w", id, stErr)
+				} else {
+					stored = append(stored, id)
+				}
+			}
+			if storeErr != nil {
+				errs = append(errs, storeErr)
+				failed[id] = storeErr
+			}
 			return nil
 		})
+		if batch != nil {
+			if closeErr := batch.Close(); closeErr != nil {
+				wrapped := fmt.Errorf("close store batch: %w", closeErr)
+				errs = append(errs, wrapped)
+				for _, id := range stored {
+					failed[id] = wrapped
+				}
+			}
+		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("fetch batch of %d: %w", len(chunk), err))
+			chunkErr := fmt.Errorf("fetch batch of %d: %w", len(chunk), err)
+			errs = append(errs, chunkErr)
+			for _, id := range chunk {
+				if !seen[id] {
+					failed[id] = chunkErr
+				}
+			}
 			continue
 		}
 		for _, id := range chunk {
 			if !seen[id] {
-				errs = append(errs, fmt.Errorf("fetch message %s: not returned by backend", id))
+				missErr := fmt.Errorf("fetch message %s: not returned by backend", id)
+				failed[id] = missErr
+				errs = append(errs, missErr)
 			}
 		}
 	}
-	return joinFetchErrors(errs, len(missing))
+	return failed, joinFetchErrors(errs, len(missing), len(failed))
 }
 
-func (s *Store) prefetchPooled(ctx context.Context, missing []email.ID) error {
+type fetchedItem struct {
+	id  email.ID
+	raw []byte
+}
+
+type fetchErrItem struct {
+	id  email.ID
+	err error
+}
+
+func (s *Store) startBatchWriter() (chan<- fetchedItem, <-chan []fetchErrItem) {
+	ch := make(chan fetchedItem, s.workers())
+	done := make(chan []fetchErrItem, 1)
+	go func() {
+		defer close(done)
+		batch, openErr := s.openStoreBatch()
+		var failures []fetchErrItem
+		var stored []email.ID
+		for item := range ch {
+			if batch == nil {
+				if openErr != nil {
+					failures = append(failures, fetchErrItem{id: item.id, err: openErr})
+				}
+				continue
+			}
+			if err := batch.Store(item.id, item.raw, email.ExtractDateOrNow(item.raw)); err != nil {
+				failures = append(failures, fetchErrItem{id: item.id, err: fmt.Errorf("cache message %s: %w", item.id, err)})
+				continue
+			}
+			stored = append(stored, item.id)
+		}
+		if batch != nil {
+			if err := batch.Close(); err != nil {
+				wrapped := fmt.Errorf("close store batch: %w", err)
+				for _, id := range stored {
+					failures = append(failures, fetchErrItem{id: id, err: wrapped})
+				}
+			}
+		}
+		done <- failures
+	}()
+	return ch, done
+}
+
+func (s *Store) prefetchPooled(ctx context.Context, missing []email.ID) (map[email.ID]error, error) {
 	workers := min(s.workers(), len(missing))
 	tasks := make(chan email.ID, len(missing))
-	errCh := make(chan error, len(missing))
+	errCh := make(chan fetchErrItem, len(missing))
 
 	for _, id := range missing {
 		tasks <- id
 	}
 	close(tasks)
+
+	var writeCh chan<- fetchedItem
+	var writerDone <-chan []fetchErrItem
+	if !s.Dir.IsZero() {
+		writeCh, writerDone = s.startBatchWriter()
+	}
 
 	var wg sync.WaitGroup
 	for range workers {
@@ -261,40 +366,55 @@ func (s *Store) prefetchPooled(ctx context.Context, missing []email.ID) error {
 				}
 				raw, err := s.fetchOne(ctx, id)
 				if err != nil {
-					errCh <- err
+					errCh <- fetchErrItem{id: id, err: err}
 					continue
 				}
-				if ctx.Err() != nil {
-					return
+				if writeCh != nil {
+					writeCh <- fetchedItem{id: id, raw: raw}
 				}
-				s.store(id, raw)
 			}
 		}()
 	}
 
 	wg.Wait()
+	var storeFailures []fetchErrItem
+	if writeCh != nil {
+		close(writeCh)
+		storeFailures = <-writerDone
+	}
 	close(errCh)
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
 	var errs []error
-	for err := range errCh {
-		errs = append(errs, err)
+	failed := make(map[email.ID]error)
+	for item := range errCh {
+		errs = append(errs, item.err)
+		failed[item.id] = item.err
 	}
-	return joinFetchErrors(errs, len(missing))
+	for _, item := range storeFailures {
+		errs = append(errs, item.err)
+		failed[item.id] = item.err
+	}
+	return failed, joinFetchErrors(errs, len(missing), len(failed))
 }
 
 // joinFetchErrors summarizes per-message failures. The count leads because a
 // caller usually wants to know how much of a batch survived before it wants the
-// individual reasons.
-func joinFetchErrors(errs []error, attempted int) error {
-	if len(errs) == 0 {
-		return nil
+// individual reasons. failedCount counts messages, not the errors in errs: a
+// batch failure is one error for every message in its chunk. A caller with
+// failures the count does not name (a cancelled context) still gets errs back.
+func joinFetchErrors(errs []error, attempted, failedCount int) error {
+	if failedCount == 0 {
+		if len(errs) == 0 {
+			return nil
+		}
+		return errors.Join(errs...)
 	}
 	return fmt.Errorf("%d of %d message(s) could not be retrieved: %w",
-		len(errs), attempted, errors.Join(errs...))
+		failedCount, attempted, errors.Join(errs...))
 }
 
 // slicesChunk yields successive chunks of at most size elements.
@@ -344,7 +464,7 @@ func (s *Store) RawBatchContext(ctx context.Context, msgIDs []email.ID) ([][]byt
 		}
 		out[i] = data
 	}
-	return out, joinFetchErrors(finalErrs, len(msgIDs))
+	return out, joinFetchErrors(finalErrs, len(msgIDs), len(finalErrs))
 }
 
 // RawBatch returns raw payloads for every ID, in the order given, imposing DefaultFetchTimeout.
@@ -359,14 +479,12 @@ func (s *Store) RawBatch(msgIDs []email.ID) ([][]byte, error) {
 // is unconfigured or when a cached message payload is unreadable.
 func (s *Store) readOrFetch(ctx context.Context, msgID email.ID) ([]byte, error) {
 	if !s.Dir.IsZero() {
-		if exists, _ := msg.Exists(s.Dir, msgID); exists {
-			data, err := msg.Read(s.Dir, msgID)
-			if err == nil && len(data) > 0 {
-				return data, nil
-			}
-			slog.Debug("cached message unreadable, falling back to fetch",
-				slog.String("id", string(msgID)), slog.Any("error", err))
+		data, err := msg.Read(s.Dir, msgID)
+		if err == nil && len(data) > 0 {
+			return data, nil
 		}
+		slog.Debug("cached message unreadable, falling back to fetch",
+			slog.String("id", string(msgID)), slog.Any("error", err))
 	}
 	data, err := s.fetchOne(ctx, msgID)
 	if err != nil {
@@ -383,7 +501,11 @@ func (s *Store) SummaryContext(ctx context.Context, msgID email.ID) (*email.Emai
 	if err != nil {
 		return nil, err
 	}
-	return summarize(msgID, raw)
+	parsed, err := summarize(msgID, raw)
+	if err == nil {
+		s.overlayFlagged(parsed)
+	}
+	return parsed, err
 }
 
 // Summary returns parsed header metadata for one message, imposing DefaultFetchTimeout:
@@ -428,10 +550,11 @@ func (s *Store) SummariesContext(ctx context.Context, msgIDs []email.ID) ([]*ema
 			finalErrs = append(finalErrs, fmt.Errorf("%s: %w", id, pErr))
 			continue
 		}
+		s.overlayFlagged(parsed)
 		out[i] = parsed
 	}
 
-	return out, joinFetchErrors(finalErrs, len(msgIDs))
+	return out, joinFetchErrors(finalErrs, len(msgIDs), len(finalErrs))
 }
 
 // Summaries returns header metadata for many messages, in the order given, imposing DefaultFetchTimeout.
@@ -440,6 +563,21 @@ func (s *Store) Summaries(msgIDs []email.ID) ([]*email.Email, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultFetchTimeout)
 	defer cancel()
 	return s.SummariesContext(ctx, msgIDs)
+}
+
+// overlayFlagged sets parsed's flag from the cache index, when the
+// store has a cache directory holding one. The flag is not in the
+// message bytes, so a summary parsed from them alone never knows it;
+// the index bit a backend sync or an accepted SetFlagged recorded is
+// the only copy a read-through summary can honestly report. With no
+// cache directory, or no record, the parsed false stands.
+func (s *Store) overlayFlagged(parsed *email.Email) {
+	if parsed == nil || s.Dir.IsZero() {
+		return
+	}
+	if info, err := msg.GetInfo(s.Dir, parsed.ID); err == nil && info != nil {
+		parsed.Flagged = info.Flagged
+	}
 }
 
 func summarize(msgID email.ID, raw []byte) (*email.Email, error) {

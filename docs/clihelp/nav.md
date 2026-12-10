@@ -29,10 +29,14 @@ title: 'feral — Navigation'
   - [outbox](msg-outbox.md) — Manage offline outbound email queue.
     - [ls](msg-outbox-ls.md) — List queued messages in outbox.
     - [flush](msg-outbox-flush.md) — Transmit queued messages that are due.
+    - [retry](msg-outbox-retry.md) — Send held messages again on next flush.
     - [rm](msg-outbox-rm.md) — Delete queued messages from outbox.
   - [archive](msg-archive.md) — Archive one or more messages by ID.
+  - [flag](msg-flag.md) — Flag messages as starred.
+  - [unflag](msg-unflag.md) — Clear the flag from messages.
   - [block](msg-block.md) — Block the senders of messages and move them.
   - [snooze](msg-snooze.md) — Hide messages until a time, then return them.
+  - [followup](msg-followup.md) — Set a reminder to chase a reply.
   - [unsub](msg-unsub.md) — Leave the mailing list a message came from.
   - [mute](msg-mute.md) — Archive a thread's new messages on arrival.
   - [unmute](msg-unmute.md) — Let a muted thread reach the inbox again.
@@ -84,8 +88,9 @@ title: 'feral — Navigation'
 - [rule](rule.md) — Manage routing rules and server filters.
   - [add](rule-add.md) — Add rule by sender or message ID.
   - [add-title](rule-add-title.md) — Add rule matching subject prefix.
+  - [add-list](rule-add-list.md) — Add rule matching a mailing list.
   - [add-domain](rule-add-domain.md) — Add rule for a sender's domain.
-  - [rm](rule-rm.md) — Remove rule by sender or subject.
+  - [rm](rule-rm.md) — Remove rule by sender, subject or list.
   - [list](rule-list.md) — List custom routing rules.
   - [tidy](rule-tidy.md) — Remove duplicate routing rules.
   - [rm-all](rule-rm-all.md) — Delete all rules for account.
@@ -102,12 +107,14 @@ title: 'feral — Navigation'
 - [contacts](contacts.md) — Manage contacts and aliases.
   - [list](contacts-list.md) — List stored contacts and aliases.
   - [tui](contacts-tui.md) — Manage contacts full screen.
-  - [pick](contacts-pick.md) — Choose contacts full screen; print them on stdout.
+  - [pick](contacts-pick.md) — Pick contacts full screen; print to stdout.
+  - [lookup](contacts-lookup.md) — Show the contacts matching a name.
   - [search](contacts-search.md) — Search contacts by name, email, or note.
   - [suggest](contacts-suggest.md) — Suggest ranked recipients from history.
   - [harvest](contacts-harvest.md) — Build suggestion index from cached mail.
   - [import-mutt](contacts-import-mutt.md) — Import contacts from a Mutt alias file.
   - [sync](contacts-sync.md) — Sync contacts from Google People API.
+  - [check](contacts-check.md) — Find and repair malformed contacts.
   - [path](contacts-path.md) — Print the file path to local contacts store.
 - [account](account.md) — Configure accounts and sign in.
   - [list](account-list.md) — List configured accounts.
@@ -124,6 +131,7 @@ title: 'feral — Navigation'
   - [user-email](account-user-email.md) — Set the address outgoing mail is sent from.
   - [stale](account-stale.md) — Check relay inboxes for mail left too long.
   - [inbox-max-age](account-inbox-max-age.md) — Mark an account as a relay to watch.
+  - [screener](account-screener.md) — Screen mail from new senders.
   - [rm](account-rm.md) — Delete an account and its credentials.
   - [setup](account-setup.md) — Configure an email account interactively.
   - [migrate](account-migrate.md) — Copy config and credentials via SSH.
@@ -140,6 +148,8 @@ title: 'feral — Navigation'
   - [emails](config-emails.md) — List the addresses that count as yours.
   - [unset](config-unset.md) — Reset a configuration parameter to default.
   - [check](config-check.md) — Validate config, DNS, and Bogofilter.
+  - [pull](config-pull.md) — Add settings missing here from another host.
+  - [sync](config-sync.md) — Sync settings through a shared directory.
   - [llm](config-llm.md) — Test the configured LLM endpoint.
     - [test](config-llm-test.md) — Send a sample email to the configured LLM.
 - [utils](utils.md) — Maintain cache and shell integration.
@@ -149,7 +159,7 @@ title: 'feral — Navigation'
     - [repair](utils-cache-repair.md) — Check and rewrite this account's index.
     - [outlook-ids](utils-cache-outlook-ids.md) — Key an Outlook cache by stable message IDs.
   - [color](utils-color.md) — Test the terminal's true-color support.
-  - [doctor](utils-doctor.md) — Diagnose credentials, connectivity, mail flow.
+  - [doctor](utils-doctor.md) — Check credentials, connectivity, mail flow.
     - [run](utils-doctor-run.md) — Execute connection and integration tests.
   - [keys](utils-keys.md) — Print the default TUI keys as keys.json.
   - [completion](utils-completion.md) — Generate or install shell tab-completion scripts

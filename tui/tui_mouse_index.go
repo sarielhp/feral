@@ -40,16 +40,29 @@ func (m *tuiModel) clickTree(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// clickBase acts on the index or the reader with nothing drawn over them: a
-// message row, or else a link.
+// clickBase acts on the index or the reader: a top-bar menu tab, an open
+// menu row, a message row, or else a link.
 func (m *tuiModel) clickBase(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	// The main menu is drawn beside the index, not over it.
+	for i := range topMenus() {
+		if zone.Get(menuZoneID(i)).InBounds(msg) {
+			if m.menuOpen && m.menuIndex == i {
+				m.menuOpen = false
+				return m, nil
+			}
+			m.menuOpen = true
+			m.menuIndex = i
+			m.menuCursor = 0
+			return m, nil
+		}
+	}
 	if m.menuOpen {
-		for i := range m.menuItems {
+		for i := range m.activeMenuEntries() {
 			if zone.Get(rowZoneID(frameBase, i, 0)).InBounds(msg) {
 				return m.clickOverlayRow(frameBase, i)
 			}
 		}
+		m.menuOpen = false
+		return m, nil
 	}
 	for i := range m.emails {
 		if zone.Get("idx:" + strconv.Itoa(i)).InBounds(msg) {

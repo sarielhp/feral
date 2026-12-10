@@ -51,6 +51,7 @@ func newSenderListRemoveCmd(session *Session, spec senderListRemoveSpec) clihelp
 func newSenderListListCmd(session *Session, path, description, listType string) clihelp.Command {
 	return clihelp.Command{
 		Name:        "list",
+		Aliases:     []string{"ls"},
 		Description: description,
 		UsageLine:   "feral " + path + " list",
 		Args:        clihelp.NoArgs,
@@ -176,6 +177,7 @@ func remoteCmd(session *Session, name, path string) clihelp.Command {
 		Subcommands: []clihelp.Command{
 			{
 				Name:        "list",
+				Aliases:     []string{"ls"},
 				Description: "List server-side filters for this account.",
 				UsageLine:   "feral " + path + " list",
 				Args:        clihelp.NoArgs,
@@ -207,6 +209,7 @@ func remoteCmd(session *Session, name, path string) clihelp.Command {
 func newRuleRemoteDelCmd(session *Session, path string) clihelp.Command {
 	return clihelp.Command{
 		Name:        "rm",
+		Aliases:     []string{"del"},
 		Title:       "rule remote rm <target>",
 		Description: "Delete a server filter and its local rule.",
 		UsageLine:   "feral " + path + " rm <target> [flags]",
@@ -420,6 +423,9 @@ func localRuleDesc(r *cfg_acc.Rule) string {
 	if r.Sender != "" {
 		return r.Sender
 	}
+	if r.List != "" {
+		return "list " + normalizedListID(r.List)
+	}
 	return "[Subject: " + r.Subject + "]"
 }
 
@@ -454,7 +460,6 @@ func whitelistOrBlacklist(session *Session, listType string, args []string) erro
 				AddToList(session.out(), resolved.Account, field, emailAddr)
 				ensureRuleForBlacklist(session.out(), resolved.Account, emailAddr)
 			}
-			_ = session.contacts().Purge(session.Config, emailAddr)
 		}
 	case "whitelistdel":
 		for _, emailAddr := range args {
@@ -473,6 +478,7 @@ func whitelistOrBlacklist(session *Session, listType string, args []string) erro
 	if err := cfg_g.SaveConfigFile(resolved.Path, resolved.File); err != nil {
 		return err
 	}
+	purgeBlacklistedContacts(session, listType, args)
 	if flagBlockPush && listType == "blacklistadd" {
 		client, err := GetValidatedClient(session)
 		if err != nil {
@@ -486,10 +492,23 @@ func whitelistOrBlacklist(session *Session, listType string, args []string) erro
 	return nil
 }
 
+// purgeBlacklistedContacts drops each newly blacklisted address from the
+// suggestion history. It runs only after the blacklist save succeeded:
+// purging first took the sender out of the history for an entry a refused
+// save (under --dry-run) never recorded.
+func purgeBlacklistedContacts(session *Session, listType string, args []string) {
+	if listType != "blacklistadd" {
+		return
+	}
+	for _, emailAddr := range args {
+		_ = session.contacts().Purge(session.Config, emailAddr)
+	}
+}
+
 func ensureRuleForTrash(w io.Writer, targetAcc *cfg_acc.AccountConfig, emailAddr string) {
 	trashTarget := "Trash"
 	for i, r := range targetAcc.Rules {
-		if strings.EqualFold(r.Sender, emailAddr) {
+		if r.Sender != "" && strings.EqualFold(r.Sender, emailAddr) {
 			targetAcc.Rules[i].Label = trashTarget
 			targetAcc.Rules[i].Exported = false
 			fmt.Fprintf(w, "%s Updated rule: %q -> %q for account %s.\n", app.PrefixSuccess, emailAddr, trashTarget, targetAcc.Name)
@@ -506,7 +525,7 @@ func ensureRuleForBlacklist(w io.Writer, targetAcc *cfg_acc.AccountConfig, email
 		return
 	}
 	for _, r := range targetAcc.Rules {
-		if strings.EqualFold(r.Sender, emailAddr) {
+		if r.Sender != "" && strings.EqualFold(r.Sender, emailAddr) {
 			return
 		}
 	}
@@ -516,7 +535,7 @@ func ensureRuleForBlacklist(w io.Writer, targetAcc *cfg_acc.AccountConfig, email
 
 func removeRuleForBlacklist(w io.Writer, targetAcc *cfg_acc.AccountConfig, emailAddr string) {
 	for i, r := range targetAcc.Rules {
-		if strings.EqualFold(r.Sender, emailAddr) {
+		if r.Sender != "" && strings.EqualFold(r.Sender, emailAddr) {
 			targetAcc.Rules = append(targetAcc.Rules[:i], targetAcc.Rules[i+1:]...)
 			fmt.Fprintf(w, "%s Removed rule for %q on account %s.\n", app.PrefixSuccess, emailAddr, targetAcc.Name)
 			return

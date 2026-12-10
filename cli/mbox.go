@@ -350,7 +350,7 @@ func extractEnvelopeFromDate(rawBytes []byte) (string, time.Time) {
 	dateVal := time.Now()
 	if err == nil {
 		fromAddr := strings.TrimSpace(m.Header.Get("From"))
-		if addr, pErr := mail.ParseAddress(fromAddr); pErr == nil && addr != nil {
+		if addr, pErr := email.ParseAddress(fromAddr); pErr == nil && addr != nil {
 			cleanFrom = addr.Address
 		}
 		if dateStr := m.Header.Get("Date"); dateStr != "" {

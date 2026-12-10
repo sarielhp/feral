@@ -23,49 +23,58 @@ import (
 type screen string
 
 const (
-	scrNone           screen = "none" // the program has finished
-	scrList           screen = "list"
-	scrMessage        screen = "message"
-	scrListSearch     screen = "list-search"
-	scrMessageSearch  screen = "message-search"
-	scrRightPane      screen = "right-pane"
-	scrFolderTree     screen = "folder-tree"
-	scrFolderSearch   screen = "folder-search"
-	scrPipePrompt     screen = "pipe-prompt"
-	scrTagPattern     screen = "tag-pattern"
-	scrSaveName       screen = "save-name"
-	scrMovePrompt     screen = "move-prompt"
-	scrSnoozePrompt   screen = "snooze-prompt"
-	scrTagPrefix      screen = "tag-prefix"
-	scrRemoteSearch   screen = "remote-search"
-	scrExiting        screen = "exiting"
-	scrQuitConfirm    screen = "quit-confirm"
-	scrHelp           screen = "help"
-	scrHelpSearch     screen = "help-search"
-	scrCompose        screen = "compose"
-	scrContacts       screen = "contacts"
-	scrSaveToFolder   screen = "save-to-folder"
-	scrSaveToDisk     screen = "save-to-disk"
-	scrSaveHelp       screen = "save-help"
-	scrFileBrowser    screen = "file-browser"
-	scrAttachmentList screen = "attachment-list"
-	scrICS            screen = "ics"
-	scrAttachment     screen = "attachment"
-	scrAttachmentHelp screen = "attachment-help"
-	scrAttachmentBar  screen = "attachment-drawer"
-	scrMenu           screen = "menu"
-	scrSpamMenu       screen = "spam-menu"
-	scrDiag           screen = "diag"
-	scrSummary        screen = "summary"
-	scrDeadlines      screen = "deadlines"
-	scrBlock          screen = "block"
-	scrUnsubscribe    screen = "unsubscribe"
-	scrAliases        screen = "aliases"
-	scrAccounts       screen = "accounts"
-	scrSort           screen = "sort"
-	scrSavedSearches  screen = "saved-searches"
-	scrRecent         screen = "recent"
-	scrLoading        screen = "loading"
+	scrNone            screen = "none" // the program has finished
+	scrList            screen = "list"
+	scrMessage         screen = "message"
+	scrListSearch      screen = "list-search"
+	scrMessageSearch   screen = "message-search"
+	scrRightPane       screen = "right-pane"
+	scrFolderTree      screen = "folder-tree"
+	scrFolderSearch    screen = "folder-search"
+	scrPipePrompt      screen = "pipe-prompt"
+	scrTagPattern      screen = "tag-pattern"
+	scrSaveName        screen = "save-name"
+	scrMovePrompt      screen = "move-prompt"
+	scrSnoozePrompt    screen = "snooze-prompt"
+	scrFollowupPrompt  screen = "followup-prompt"
+	scrSendLaterPrompt screen = "send-later-prompt"
+	scrDraftPrompt     screen = "reply-draft-prompt"
+	scrTagPrefix       screen = "tag-prefix"
+	scrRemoteSearch    screen = "remote-search"
+	scrExiting         screen = "exiting"
+	scrQuitConfirm     screen = "quit-confirm"
+	scrHelp            screen = "help"
+	scrHelpSearch      screen = "help-search"
+	scrCompose         screen = "compose"
+	scrContacts        screen = "contacts"
+	scrSaveToFolder    screen = "save-to-folder"
+	scrSaveToDisk      screen = "save-to-disk"
+	scrSaveHelp        screen = "save-help"
+	scrFileBrowser     screen = "file-browser"
+	scrAttachmentList  screen = "attachment-list"
+	scrICS             screen = "ics"
+	scrAttachment      screen = "attachment"
+	scrAttachmentHelp  screen = "attachment-help"
+	scrAttachmentBar   screen = "attachment-drawer"
+	scrMenu            screen = "menu"
+	scrSpamMenu        screen = "spam-menu"
+	scrDiag            screen = "diag"
+	scrSummary         screen = "summary"
+	scrDeadlines       screen = "deadlines"
+	scrBlock           screen = "block"
+	scrRemoveConfirm   screen = "remove-confirm"
+	scrUnsubscribe     screen = "unsubscribe"
+	scrAliases         screen = "aliases"
+	scrAccounts        screen = "accounts"
+	scrSort            screen = "sort"
+	scrSavedSearches   screen = "saved-searches"
+	scrRecent          screen = "recent"
+	scrLoading         screen = "loading"
+	scrTriage          screen = "triage"
+	scrAttFinder       screen = "attachment-finder"
+	scrRuleForm        screen = "rule-form"
+	scrRuleFolderPick  screen = "rule-folder-pick"
+	scrScreener        screen = "screener"
 )
 
 // keyScreen is the screen the next key goes to: the top open layer.
@@ -113,10 +122,42 @@ func (m *tuiModel) flagProblems() []string {
 		"a help search is set with no help open")
 	add(m.fuzzyGlobal && !m.fuzzySearch, "a whole-cache search is marked without a fuzzy search")
 	add(m.snoozeTarget != nil && !m.inSnoozePrompt, "a snooze target is kept with no snooze prompt open")
+	add(m.followupTarget != nil && !m.inFollowupPrompt, "a follow-up target is kept with no follow-up prompt open")
+	add(m.inSendLaterPrompt && (m.mode != modeCompose || m.compose == nil),
+		"a send-later prompt is open outside compose")
+	add(m.inReplyDraftPrompt && (m.mode != modeCompose || m.compose == nil),
+		"a reply-draft prompt is open outside compose")
+	add(m.compose != nil && m.compose.draftingReply && m.replyDraftCancel == nil,
+		"a reply draft is in flight with no request to cancel")
+	add(m.showLoad == loadSummarizingThread && m.threadCancel == nil,
+		"a thread summary notice is up with no request behind it")
 	add(m.savedRawEmails != nil && !m.fuzzyGlobal, "a folder's rows are kept aside with no whole-cache search")
 	add(len(m.emails) > 0 && (m.eIdx < 0 || m.eIdx >= len(m.emails)),
 		fmt.Sprintf("the selection %d is outside the list of %d", m.eIdx, len(m.emails)))
 	add(len(m.undoStack) > undoStackDepth, fmt.Sprintf("the undo stack holds %d actions", len(m.undoStack)))
+	add(m.helpConfirm != nil && !m.showHelp, "a help confirm is pending with help closed")
+	add(m.triageAtEnd && !m.triageOpen, "triage is at its end with no triage open")
+	add(m.triageOpen && m.treeOpen, "triage is open with the folder tree")
+	add(m.ruleFolderPicking && m.ruleForm == nil, "the rule folder picker is open with no rule form")
+	add(m.ruleForm != nil && m.ruleForm.deferLoad && m.treeOpen, "the rule folder tree is open behind a deferred folder load")
+	add(m.ruleForm != nil && m.ruleForm.applyPrompt && m.treeOpen, "the rule folder picker is open behind the apply prompt")
+	add(m.triagePendingID != "" && !m.triageOpen, "a triage decision is pending with no triage open")
+	add(m.triageRestoreID != "" && !m.triageOpen, "a triage undo restore is pending with no triage open")
+	add(m.attFinder != nil && !m.attFinder.open, "an attachment finder is kept with no screen open")
+	add(m.attFinder != nil && m.attFinder.open && m.attFinder.cursor < 0,
+		"the attachment finder cursor is negative")
+	add(m.attFinder != nil && m.attFinder.open && len(m.attFinder.visible()) > 0 &&
+		m.attFinder.cursor >= len(m.attFinder.visible()),
+		"the attachment finder cursor is outside its list")
+	add(m.screener != nil && !m.screener.open, "a screener view is kept with no screen open")
+	add(m.screener != nil && m.screener.open && m.screener.cursor < 0,
+		"the screener cursor is negative")
+	add(m.screener != nil && m.screener.open && len(m.screener.groups) > 0 &&
+		m.screener.cursor >= len(m.screener.groups),
+		"the screener cursor is outside its list")
+	add((m.movePickerLoading || m.movePickerHighlight >= 0 || len(m.moveCandidates) > 0 || len(m.moveUnavailable) > 0) && !m.inMovePrompt,
+		"a move folder picker is kept with no move prompt open")
+	add(m.movePickerHighlight < -1, "the move picker highlight is below none")
 	return out
 }
 
@@ -144,6 +185,7 @@ func (m *tuiModel) closeTree() {
 // the list by assigning the mode, and the ones that forgot the search carried
 // it -- prompt and all -- into the next message opened.
 func (m *tuiModel) showList() {
+	m.closeSendLaterPrompt()
 	m.endDetailFilter()
 	m.mode = modeIndex
 }
@@ -174,6 +216,9 @@ func (m *tuiModel) busyBlocks(s string) bool {
 	case "f", "F", "f1", "h", "?":
 		return !m.busyFetching()
 	}
+	if m.keyAction(m.screenGroup(), keyMsgFor(s)) == "help_search" {
+		return !m.busyFetching() // opening help, like F1
+	}
 	return true
 }
 
@@ -181,5 +226,6 @@ func (m *tuiModel) busyBlocks(s string) bool {
 // opposed to a change in flight or a summary being written.
 func (m *tuiModel) busyFetching() bool {
 	return m.showLoad == "Downloading..." || m.showLoad == "Searching server..." ||
+		m.showLoad == loadAttFinderScan || m.showLoad == loadAttFinderFetch ||
 		strings.HasPrefix(m.showLoad, "Opening ")
 }

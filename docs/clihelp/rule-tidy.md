@@ -5,7 +5,7 @@ parent: 'feral rule'
 
 # feral rule tidy
 
-Remove duplicate routing rules, keeping the last rule for each sender or subject.
+Remove duplicate routing rules, keeping the last rule for each sender, subject or list.
 
 ## Usage
 

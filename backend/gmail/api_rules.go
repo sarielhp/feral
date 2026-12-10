@@ -40,8 +40,9 @@ func matchRulesForCachedMessages(rep report.Reporter, messageIDs []email.ID, con
 
 		sender := email.ParseEmailAddress(mailMsg.Header.Get("From"))
 		subject := email.DecodeHeader(dec, mailMsg.Header.Get("Subject"))
+		listID := email.ParseListID(mailMsg.Header.Get("List-Id"))
 
-		if rule := cfg_acc.MatchRules(config.Rules, sender, subject); rule != nil {
+		if rule := cfg_acc.MatchRules(config.Rules, cfg_acc.RuleInput{Sender: sender, Subject: subject, ListID: listID}); rule != nil {
 			ruleMatches[*rule] = append(ruleMatches[*rule], id)
 			matchedIDs[id] = true
 			if config.Verbose {
@@ -130,6 +131,8 @@ func applyBatchModifyRule(rep report.Reporter, srv *gmailapi.Service, rule rule,
 	ruleDesc := rule.Sender
 	if rule.Subject != "" {
 		ruleDesc = fmt.Sprintf("subject: %s*", rule.Subject)
+	} else if rule.List != "" {
+		ruleDesc = "list " + rule.List
 	}
 
 	if rule.Exported {
@@ -137,12 +140,7 @@ func applyBatchModifyRule(rep report.Reporter, srv *gmailapi.Service, rule rule,
 	}
 	rep.Successf("Applying rule: labeling %d emails matching '%s' with %q and archiving them from %s\n", len(affectedIDs), ruleDesc, rule.Label, sourceLabelName)
 
-	err := srv.Users.Messages.BatchModify("me", &gmailapi.BatchModifyMessagesRequest{
-		Ids:            affectedIDs,
-		AddLabelIds:    []string{targetLabelID},
-		RemoveLabelIds: removeLabels,
-	}).Do()
-	if err != nil {
+	if err := batchModifyChunked(srv, affectedIDs, []string{targetLabelID}, removeLabels); err != nil {
 		return fmt.Errorf("failed to batch modify messages for rule %q: %w", ruleDesc, err)
 	}
 	return nil

@@ -168,6 +168,33 @@ func TestSendService_DryRun(t *testing.T) {
 	}
 }
 
+// An account whose login is not an email address (and which sets no
+// user_email) is refused before any request, on whichever backend it
+// names: its From would not be an address, and the server's refusal
+// (Graph's 403 ErrorSendAsDenied) says nothing about the fix.
+func TestSendService_RefusesAccountWithoutSendAddress(t *testing.T) {
+	var buf bytes.Buffer
+	svc := SendService{Rep: report.Discard(), Out: &buf}
+	cfg := &cfg_g.Config{
+		Paths: cfg_g.Paths{CacheRoot: t.TempDir()},
+		Accounts: []cfg_acc.AccountConfig{
+			{Name: "work", Username: "work-login", Type: "outlook"},
+		},
+	}
+
+	err := svc.Send(cfg, cli.SendOptions{
+		To:      []string{"recipient@example.com"},
+		Subject: "No address",
+		Body:    "body",
+	})
+	if err == nil || !strings.Contains(err.Error(), "feral account user-email work <addr>") {
+		t.Fatalf("err = %v, want the no-address refusal naming the fix", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("output %q was produced for a refused send", buf.String())
+	}
+}
+
 // gpgKeyring points the test process at a throwaway keyring holding one
 // passphrase-less key, and returns the user id. It skips when gpg is not
 // installed, because none of these tests can mean anything without it.
@@ -176,7 +203,11 @@ func gpgKeyring(t *testing.T) string {
 	if !pgp.Available() {
 		t.Skip("gpg is not installed")
 	}
-	home := t.TempDir()
+	home, err := os.MkdirTemp("", "fgpg-*")
+	if err != nil {
+		t.Fatalf("create gpg temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
 	t.Setenv("GNUPGHOME", home)
 	cmd := exec.Command("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
 		"--quick-generate-key", "Test User <test@example.com>", "default", "default", "never")
@@ -231,7 +262,9 @@ func TestSendService_DryRunEncryptsTheMessage(t *testing.T) {
 	user := gpgKeyring(t)
 	var buf bytes.Buffer
 	svc, cfg := sendServiceFor(t, &buf, cfg_acc.AccountConfig{
-		Name: "work", Username: "user@work.com", UserEmail: user, UserName: "Worker", Type: "jmap",
+		// The generated key's address, bare: a send address, not the
+		// key's user id (which stays the recipient `user` below).
+		Name: "work", Username: "user@work.com", UserEmail: "test@example.com", UserName: "Worker", Type: "jmap",
 	})
 
 	opts := cli.SendOptions{

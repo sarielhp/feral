@@ -85,7 +85,7 @@ func attZone(i int, rendered string) string { return zone.Mark("att:"+strconv.It
 const composeSendZone = "send"
 
 // composeKeyZones are the keys the review screen and its dialogs mark.
-var composeKeyZones = []string{"t", "c", "b", "s", "e", "a", "d", "v", "f3", "f5", "q", "x", "y", "n", composeSendZone}
+var composeKeyZones = []string{"t", "c", "b", "s", "e", "a", "d", "v", "f3", "f5", "q", "x", "y", "ctrl+y", "ctrl+r", "n", composeSendZone}
 
 // handleMouse turns a mouse event into what it stands for: the wheel scrolls,
 // a left click on marked text acts. Clicks act on release, as buttons do.
@@ -145,6 +145,11 @@ func (m *tuiModel) click(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m.clickTree(msg)
 	case frameBase:
 		return m.clickBase(msg)
+	case frameTriage:
+		if link := linkAt(m.lastFrame, msg.X, msg.Y); link != "" {
+			return m.openLink(link)
+		}
+		return m, nil
 	}
 	return m.clickOverlay(m.frameKind, msg)
 }
@@ -194,7 +199,7 @@ func (m *tuiModel) clickAttachment(i int) (tea.Model, tea.Cmd) {
 // own dialogs, is what is on screen: nothing drawn over it, so a click lands
 // on what the user sees.
 func (m *tuiModel) composeScreenShowing() bool {
-	return m.mode == modeCompose && m.compose != nil && !m.compose.sending && !m.compose.suggestingSubject &&
+	return m.mode == modeCompose && m.compose != nil && !m.inSendLaterPrompt && !m.compose.sending && !m.compose.suggestingSubject &&
 		!m.showHelp && !m.fileBrowserOpen && !m.attModalOpen &&
 		m.contactPick == nil && m.aliasView == nil && !m.accountOverlayOpen
 }
@@ -204,14 +209,15 @@ func (m *tuiModel) composeScreenShowing() bool {
 // hints. The keys whose handlers branch on a KeyType get their real type;
 // everything else travels as runes.
 var keyMsgTypes = map[string]tea.KeyType{
-	"f1":    tea.KeyF1,
-	"f3":    tea.KeyF3,
-	"f4":    tea.KeyF4,
-	"f5":    tea.KeyF5,
-	"f6":    tea.KeyF6,
-	"esc":   tea.KeyEsc,
-	"enter": tea.KeyEnter,
-	"tab":   tea.KeyTab,
+	"f1":     tea.KeyF1,
+	"f3":     tea.KeyF3,
+	"f4":     tea.KeyF4,
+	"f5":     tea.KeyF5,
+	"f6":     tea.KeyF6,
+	"esc":    tea.KeyEsc,
+	"ctrl+y": tea.KeyCtrlY,
+	"enter":  tea.KeyEnter,
+	"tab":    tea.KeyTab,
 }
 
 func keyMsg(k string) tea.KeyMsg {

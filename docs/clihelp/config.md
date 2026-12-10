@@ -25,6 +25,8 @@ feral config [subcommand]
 | [emails](config-emails.md) | List the addresses that count as yours. |
 | [unset (reset)](config-unset.md) | Reset a configuration parameter to default. |
 | [check (validate)](config-check.md) | Validate config, DNS, and Bogofilter. |
+| [pull](config-pull.md) | Add settings missing here from another host. |
+| [sync](config-sync.md) | Sync settings through a shared directory. |
 | [llm](config-llm.md) | Test the configured LLM endpoint. |
 
 ## Flags

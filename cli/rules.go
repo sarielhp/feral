@@ -86,17 +86,43 @@ func newRuleAddByTitleCmd(session *Session) clihelp.Command {
 	}
 }
 
+func newRuleAddListCmd(session *Session) clihelp.Command {
+	return clihelp.Command{
+		Name:            "add-list",
+		Title:           "rule add-list <list-id|message_id> <lbl>",
+		Description:     "Add rule matching a mailing list.",
+		LongDescription: "Add a local rule filing every message from a mailing list, named by its List-Id or by a cached message from it. List rules are applied by feral itself; they are not exported to the server.",
+		UsageLine:       "feral rule add-list <list-id|message_id> <lbl>",
+		Parameters: []clihelp.Param{
+			{Name: "<list-id|message_id>", Description: "Mailing list ID or cached message ID."},
+			{Name: "<lbl>", Description: "The target label/folder hierarchy.", Complete: CompleteLabelRefs},
+		},
+		Args: clihelp.ExactArgs(2),
+		Run: func(ctx *clihelp.Context) error {
+			label, err := ruleLabelArg(session, ctx.Args, 1)
+			if err != nil {
+				return err
+			}
+			return addListRuleToConfig(session, ctx.Args[0], label)
+		},
+		Examples: []clihelp.Example{
+			{Line: `feral rule add-list dev.lists.example.org %Lists/Dev`},
+			{Line: `feral rule add-list 12345 %Lists/Dev`},
+		},
+	}
+}
+
 func newRuleDelCmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:            "rm",
 		NoAbbrev:        true,
 		Aliases:         []string{"del"},
-		Title:           "rule del <email|title>",
-		Description:     "Remove rule by sender or subject.",
-		LongDescription: "Remove an auto-labeling rule by sender email address or subject title.",
-		UsageLine:       "feral rule rm <email|title>",
+		Title:           "rule del <email|title|list:<id>>",
+		Description:     "Remove rule by sender, subject or list.",
+		LongDescription: "Remove an auto-labeling rule by sender email address, subject title, or list:<id> for a mailing-list rule.",
+		UsageLine:       "feral rule rm <email|title|list:<id>>",
 		Parameters: []clihelp.Param{
-			{Name: "<email|title>", Description: "The sender email or subject title to remove rule for."},
+			{Name: "<email|title|list:<id>>", Description: "Sender, title or list:<id> to remove."},
 		},
 		Args: clihelp.ExactArgs(1),
 		Run: func(ctx *clihelp.Context) error {
@@ -104,6 +130,7 @@ func newRuleDelCmd(session *Session) clihelp.Command {
 		},
 		Examples: []clihelp.Example{
 			{Line: "feral rule rm notifications@github.com"},
+			{Line: "feral rule rm list:dev.lists.example.org"},
 		},
 	}
 }
@@ -162,7 +189,7 @@ func newRuleTidyCmd(session *Session) clihelp.Command {
 		name:        "tidy",
 		title:       "rule tidy",
 		description: "Remove duplicate routing rules.",
-		longDesc:    "Remove duplicate routing rules, keeping the last rule for each sender or subject.",
+		longDesc:    "Remove duplicate routing rules, keeping the last rule for each sender, subject or list.",
 		usageLine:   "feral rule tidy",
 		action:      tidyRules,
 	})
@@ -267,6 +294,7 @@ func RuleCmd(session *Session) clihelp.Command {
 		Subcommands: []clihelp.Command{
 			newRuleAddCmd(session),
 			newRuleAddByTitleCmd(session),
+			newRuleAddListCmd(session),
 			ruleAddDomainCmd(session),
 			newRuleDelCmd(session),
 			newRuleListCmd(session),
@@ -278,7 +306,7 @@ func RuleCmd(session *Session) clihelp.Command {
 			hiddenRuleSubcommand(newRuleAddByTitleCmd(session), "add-by-title", "feral rule add-by-title <title> <lbl>"),
 			hiddenRuleSubcommand(newRuleDeleteAllCmd(session), "delete-all", "feral rule delete-all [--yes]"),
 			hiddenRuleSubcommand(newRuleDeleteAllCmd(session), "del-all", "feral rule del-all [--yes]"),
-			hiddenRuleSubcommand(newRuleDelCmd(session), "delete", "feral rule delete <email|title>"),
+			hiddenRuleSubcommand(newRuleDelCmd(session), "delete", "feral rule delete <email|title|list:<id>>"),
 		},
 		Run: func(ctx *clihelp.Context) error {
 			return runRuleRoot(ctx, session)
@@ -337,42 +365,103 @@ func addRuleToConfig(session *Session, emailAddr, label, title string) error {
 		if !email.IsValidEmailOrDomain(emailAddr) {
 			return fmt.Errorf("%q is not a valid email address or domain pattern (must contain '@' and valid domain)", emailAddr)
 		}
-		return upsertRule(session, resolved, cfg_acc.Rule{Sender: emailAddr, Label: label}, false)
+		return upsertRule(session, resolved, cfg_acc.Rule{Sender: emailAddr, Label: label}, cfg_g.RuleCriterionSender)
 	}
-	return upsertRule(session, resolved, cfg_acc.Rule{Subject: title, Label: label}, true)
+	return upsertRule(session, resolved, cfg_acc.Rule{Subject: title, Label: label}, cfg_g.RuleCriterionSubject)
 }
 
-// upsertRule updates the label of the existing rule that matches newRule's
-// sender or, when bySubject is set, its subject (marking it unexported), or
-// appends newRule; either way it saves the config and reports what it did.
-func upsertRule(session *Session, resolved cfg_g.Resolved, newRule cfg_acc.Rule, bySubject bool) error {
-	desc := newRule.Sender
-	if bySubject {
-		desc = "title " + newRule.Subject
-	}
-	for i, rule := range resolved.Account.Rules {
-		matches := strings.EqualFold(rule.Sender, newRule.Sender)
-		if bySubject {
-			matches = strings.EqualFold(rule.Subject, newRule.Subject)
-		}
-		if !matches {
-			continue
-		}
-		oldLabel := rule.Label
-		resolved.Account.Rules[i].Label = newRule.Label
-		resolved.Account.Rules[i].Exported = false
-		if err := cfg_g.SaveConfigFile(resolved.Path, resolved.File); err != nil {
-			return err
-		}
-		fmt.Fprintf(session.errOut(), "%s Updated existing rule for %s: %s -> %s (Account: %s)\n", app.PrefixSuccess, desc, oldLabel, newRule.Label, resolved.Account.Name)
-		return nil
-	}
-	resolved.Account.Rules = append(resolved.Account.Rules, newRule)
-	if err := cfg_g.SaveConfigFile(resolved.Path, resolved.File); err != nil {
+// addListRuleToConfig adds a rule matching a mailing list. The argument is a
+// List-Id (a phrase and brackets are allowed; UpsertRule stores it
+// normalized) or a cached message ID, resolved to that message's List-Id --
+// refused when the message has none, since there is then no list to match.
+func addListRuleToConfig(session *Session, arg, label string) error {
+	resolved, err := cfg_g.Resolve(session.Config)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(session.errOut(), "%s Added rule for %s -> %s (Account: %s)\n", app.PrefixSuccess, desc, newRule.Label, resolved.Account.Name)
+	if label == "" {
+		return fmt.Errorf("target label required when adding a rule by list: feral rule add-list %s <lbl>", arg)
+	}
+	listID, found, err := listIDForCachedMessage(session, resolved.Account, arg)
+	if err != nil {
+		return err
+	}
+	if found {
+		if listID == "" {
+			return fmt.Errorf("message %s has no List-Id to match", arg)
+		}
+		arg = listID
+	}
+	return upsertRule(session, resolved, cfg_acc.Rule{List: arg, Label: label}, cfg_g.RuleCriterionList)
+}
+
+// upsertRule adds newRule to the selected account's rules -- retargeting the
+// rule that already matches its sender, subject or list -- through
+// cfg_g.UpsertRule, the path the TUI's rule-from-message form shares, and
+// reports what it did.
+func upsertRule(session *Session, resolved cfg_g.Resolved, newRule cfg_acc.Rule, criterion cfg_g.RuleCriterion) error {
+	updated, stored, replaced, err := cfg_g.UpsertRule(resolved, newRule, criterion)
+	if err != nil {
+		return err
+	}
+	if updated {
+		fmt.Fprintf(session.errOut(), "%s Updated existing rule for %s: %s -> %s (Account: %s)\n", app.PrefixSuccess, cfg_g.RuleDesc(stored), replaced, stored.Label, resolved.Account.Name)
+		return nil
+	}
+	fmt.Fprintf(session.errOut(), "%s Added rule for %s -> %s (Account: %s)\n", app.PrefixSuccess, cfg_g.RuleDesc(stored), stored.Label, resolved.Account.Name)
 	return nil
+}
+
+// normalizedListID is a List-Id as cli compares and displays it:
+// email.ParseListID's normalized form, or the trimmed, lower-cased value
+// when that refuses it.
+func normalizedListID(value string) string {
+	if id := email.ParseListID(value); id != "" {
+		return id
+	}
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+// ruleIdent names a rule in a listing: its sender, its subject in brackets,
+// or "list <id>" for a mailing-list rule.
+func ruleIdent(r cfg_acc.Rule) string {
+	if r.Subject != "" {
+		return "[Subject: " + r.Subject + "]"
+	}
+	if r.List != "" {
+		return "list " + normalizedListID(r.List)
+	}
+	return r.Sender
+}
+
+// ruleIndexForTarget is the index of the rule target names: a list:<id>
+// target matches only a list rule, by its normalized List-Id; any other
+// target matches by sender (as written, or as the parsed address) or subject.
+// A rule is never matched on a field it does not have, so a list rule is not
+// the empty sender/subject rule.
+func ruleIndexForTarget(rules []cfg_acc.Rule, target string) int {
+	targetClean := strings.TrimSpace(target)
+	if len(targetClean) >= len("list:") && strings.EqualFold(targetClean[:len("list:")], "list:") {
+		want := normalizedListID(strings.TrimSpace(targetClean[len("list:"):]))
+		for i, r := range rules {
+			if want != "" && r.List != "" && normalizedListID(r.List) == want {
+				return i
+			}
+		}
+		return -1
+	}
+	targetAddr := strings.ToLower(email.ParseEmailAddress(targetClean))
+	for i, r := range rules {
+		senderClean := strings.TrimSpace(r.Sender)
+		senderAddr := strings.ToLower(email.ParseEmailAddress(senderClean))
+		matchSender := senderClean != "" && (strings.EqualFold(senderClean, targetClean) ||
+			(targetAddr != "" && (strings.EqualFold(senderAddr, targetAddr) || strings.EqualFold(senderClean, targetAddr))))
+		matchSubject := r.Subject != "" && strings.EqualFold(r.Subject, targetClean)
+		if matchSender || matchSubject {
+			return i
+		}
+	}
+	return -1
 }
 
 func deleteRuleFromConfig(session *Session, target string, stdin io.Reader) error {
@@ -395,22 +484,11 @@ func deleteRuleFromConfig(session *Session, target string, stdin io.Reader) erro
 		}
 	}
 
-	// If not matched as a valid index, search by sender or subject
+	// If not matched as a valid index, search by sender, subject or list:<id>
 	if targetRuleIndex == -1 {
-		targetClean := strings.TrimSpace(target)
-		targetAddr := strings.ToLower(email.ParseEmailAddress(targetClean))
-
-		for i, r := range resolved.Account.Rules {
-			senderClean := strings.TrimSpace(r.Sender)
-			senderAddr := strings.ToLower(email.ParseEmailAddress(senderClean))
-
-			if strings.EqualFold(senderClean, targetClean) ||
-				strings.EqualFold(r.Subject, targetClean) ||
-				(targetAddr != "" && (strings.EqualFold(senderAddr, targetAddr) || strings.EqualFold(senderClean, targetAddr))) {
-				targetRuleIndex = i
-				targetRule = r
-				break
-			}
+		if idx := ruleIndexForTarget(resolved.Account.Rules, target); idx >= 0 {
+			targetRuleIndex = idx
+			targetRule = resolved.Account.Rules[idx]
 		}
 	}
 
@@ -420,10 +498,7 @@ func deleteRuleFromConfig(session *Session, target string, stdin io.Reader) erro
 	}
 
 	// Show rule details
-	ident := targetRule.Sender
-	if targetRule.Subject != "" {
-		ident = "[Subject: " + targetRule.Subject + "]"
-	}
+	ident := ruleIdent(targetRule)
 	status := "pending"
 	if targetRule.Exported {
 		status = "exported"
@@ -476,8 +551,8 @@ func tidyRules(session *Session) error {
 }
 
 // dedupeRules returns the rules with earlier duplicates dropped (the last rule
-// for a given sender or subject wins) and the number removed. When report is
-// true each removal is printed. It never writes to disk.
+// for a given sender, subject or list wins) and the number removed. When
+// report is true each removal is printed. It never writes to disk.
 func dedupeRules(w io.Writer, rules []cfg_acc.Rule, report bool) ([]cfg_acc.Rule, int) {
 	seen := make(map[string]int)
 	keyOf := func(r cfg_acc.Rule) string {
@@ -486,6 +561,9 @@ func dedupeRules(w io.Writer, rules []cfg_acc.Rule, report bool) ([]cfg_acc.Rule
 		}
 		if r.Subject != "" {
 			return "subject:" + strings.ToLower(r.Subject)
+		}
+		if r.List != "" {
+			return "list:" + normalizedListID(r.List)
 		}
 		return ""
 	}
@@ -504,10 +582,7 @@ func dedupeRules(w io.Writer, rules []cfg_acc.Rule, report bool) ([]cfg_acc.Rule
 		}
 		removed++
 		if report {
-			ident := r.Sender
-			if r.Subject != "" {
-				ident = "[Subject: " + r.Subject + "]"
-			}
+			ident := ruleIdent(r)
 			fmt.Fprintf(w, "%s Duplicate rule for '%s' -> %q (superseded by %q).\n",
 				app.PrefixInfo, ident, r.Label, rules[seen[k]].Label)
 		}
@@ -549,10 +624,7 @@ func listRules(session *Session) error {
 		if r.Internal {
 			status = "internal"
 		}
-		ident := r.Sender
-		if r.Subject != "" {
-			ident = "[Subject: " + r.Subject + "]"
-		}
+		ident := ruleIdent(r)
 		fmt.Fprintf(session.out(), "  %d. %s -> %s [%s]\n", i+1, ident, r.Label, status)
 	}
 	return nil
@@ -588,7 +660,7 @@ func syncBlacklistToRules(session *Session) error {
 	for _, emailAddr := range resolved.Account.Blacklist {
 		found := false
 		for _, r := range resolved.Account.Rules {
-			if strings.EqualFold(r.Sender, emailAddr) {
+			if r.Sender != "" && strings.EqualFold(r.Sender, emailAddr) {
 				found = true
 				break
 			}
@@ -612,6 +684,7 @@ func syncBlacklistToRules(session *Session) error {
 type ruleJSON struct {
 	Sender   string `json:"sender,omitempty"`
 	Subject  string `json:"subject,omitempty"`
+	List     string `json:"list,omitempty"`
 	Label    string `json:"label"`
 	Exported bool   `json:"exported"`
 	Internal bool   `json:"internal"`
@@ -628,6 +701,7 @@ func ruleListing(rules []cfg_acc.Rule) []ruleJSON {
 		out = append(out, ruleJSON{
 			Sender:   r.Sender,
 			Subject:  r.Subject,
+			List:     r.List,
 			Label:    r.Label,
 			Exported: r.Exported,
 			Internal: r.Internal,

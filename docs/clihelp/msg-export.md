@@ -39,7 +39,7 @@ feral msg export [flags] <message-id>
 
 - `feral msg export 18fb1234abcd > thread.mbox` — Export full thread to mbox file via stdout
 - `feral msg export -o thread.mbox 18fb1234abcd` — Export full thread directly to mbox file
-- `feral msg export --format eml -o ./emails/ 18fb1234abcd` — Export each message in thread to individual .eml files
+- `feral msg export --format eml -o ./emails/ 18fb1234abcd` — One .eml per message: 001_<date>_<id>.eml
 - `feral msg export --single 18fb1234abcd | git am` — Pipe single message patch directly into git am
 - `feral msg export --dry-run 18fb1234abcd` — Preview thread messages and sizes without writing
 

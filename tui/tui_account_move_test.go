@@ -27,7 +27,8 @@ func accountMoveFixture(t *testing.T, refuse ...email.ID) (*tuiModel, *[]acrossC
 	t.Helper()
 	accounts := []cfg_acc.AccountConfig{{Name: "Local", Type: "mbox", Path: "/nonexistent"}, {Name: "Home", Type: "gmail"}}
 	src := &mailclient.MockMailClient{BackendTypeVal: "mbox", InboxFolderVal: "INBOX",
-		Cfg: &cfg_g.Config{SelectedAccount: "Local", Accounts: accounts, AccountCache: cachedir.At(t.TempDir())}}
+		CapabilitiesVal: mailclient.Capabilities{SingleFolder: true, RemoveByDelete: true},
+		Cfg:             &cfg_g.Config{SelectedAccount: "Local", Accounts: accounts, AccountCache: cachedir.At(t.TempDir())}}
 	home := &mailclient.MockMailClient{BackendTypeVal: "gmail", InboxFolderVal: "INBOX", Labels: []string{"INBOX", "receipts"},
 		Cfg: &cfg_g.Config{SelectedAccount: "Home", Accounts: accounts, AccountCache: cachedir.At(t.TempDir())}}
 	calls := new([]acrossCall)

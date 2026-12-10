@@ -22,6 +22,9 @@ import (
 // name, costs one or two os.Stat calls and nothing else.
 func MigrateSanitizedNames(account cachedir.Account, folderNames []string) (int, error) {
 	downloadDir := account.Path()
+	if downloadDir == "" {
+		return 0, nil
+	}
 	defer guard(downloadDir)()
 
 	moved := 0

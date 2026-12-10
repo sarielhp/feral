@@ -76,7 +76,16 @@ type Signature struct {
 	Trust              Trust
 	// UIDs are the addresses on the signing key, looked up after the check so
 	// the From header can be compared with something the signer controls.
-	UIDs []string
+	// ValidUIDs holds only the UIDs whose validity is full or ultimate ("f"/"u").
+	// UIDsLoaded distinguishes "gpg returned UIDs" from synthetic unit-test transcripts.
+	UIDs       []string
+	ValidUIDs  []string
+	UIDsLoaded bool
+	// UIDLookupFailed records that the --list-keys lookup after a good
+	// signature was attempted and failed. It is what separates that failure
+	// from a synthetic transcript, which also has UIDsLoaded false: a failed
+	// lookup means no verified UID, never a fallback to the GOODSIG user ID.
+	UIDLookupFailed bool
 }
 
 // validated reports whether a VALIDSIG named the key the GOODSIG did.

@@ -78,7 +78,6 @@ func parseMessageData(downloadDir cachedir.Account, id email.ID, _ *mime.WordDec
 	if err != nil {
 		return ui.PlaceholderEmail(id)
 	}
-	em.Subject = email.ReverseHebrewRuns(em.Subject)
 	em.IsAuthored = authored
 	return *em
 }

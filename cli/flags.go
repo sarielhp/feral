@@ -44,6 +44,10 @@ var (
 	flagSnoozeWake   bool
 	flagSnoozeForget bool
 
+	flagFollowupBy     string
+	flagFollowupList   bool
+	flagFollowupForget bool
+
 	flagComposeSubject       string
 	flagComposeCc            string
 	flagComposeBcc           string

@@ -10,6 +10,7 @@ import (
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/followup"
 	"github.com/sarielhp/feral/mailops"
 	"github.com/sarielhp/feral/outbox"
 	"github.com/sarielhp/feral/snooze"
@@ -59,11 +60,13 @@ func RenameAccount(config *cfg_g.Config, ident, to string) (AccountRename, error
 	if config.DryRun {
 		return plan, nil
 	}
-	release, err := watcher.HoldWatchLock(config.CacheRoot)
-	if err != nil {
-		return plan, fmt.Errorf("cannot rename an account while a watcher runs (stop `feral watch` and close the TUI): %w", err)
+	if config.CacheRoot != "" {
+		release, lockErr := watcher.HoldWatchLock(config.CacheRoot)
+		if lockErr != nil {
+			return plan, fmt.Errorf("cannot rename an account while a watcher runs (stop `feral watch` and close the TUI): %w", lockErr)
+		}
+		defer release()
 	}
-	defer release()
 	if err = cfg_g.BeginRename(configDir, plan.From, to); err != nil {
 		return plan, err
 	}
@@ -161,6 +164,9 @@ func applyRename(cacheRoot string, plan AccountRename) (int, error) {
 	}
 	if err := snooze.Relabel(cacheRoot, plan.From, plan.To); err != nil {
 		return 0, fmt.Errorf("snooze record: %w", err)
+	}
+	if err := followup.Relabel(cacheRoot, plan.From, plan.To); err != nil {
+		return 0, fmt.Errorf("follow-up record: %w", err)
 	}
 	n, err := outbox.Relabel(outbox.Dir(cacheRoot), plan.From, plan.To)
 	if err != nil {

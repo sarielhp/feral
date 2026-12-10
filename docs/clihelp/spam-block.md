@@ -20,7 +20,7 @@ feral spam block <subcommand> [args...]
 |---------|-------------|
 | [add](spam-block-add.md) | Add email addresses to blocklist. |
 | [rm (del)](spam-block-rm.md) | Remove email addresses from blocklist. |
-| [list](spam-block-list.md) | List blocked email addresses. |
+| [list (ls)](spam-block-list.md) | List blocked email addresses. |
 
 ## Flags
 

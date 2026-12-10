@@ -120,6 +120,68 @@ func TestTopBarShownInDetail(t *testing.T) {
 	}
 }
 
+// At narrow widths the title bar must not run into the help hint, and the
+// unread count must survive: the folder name is cut with an ellipsis ahead
+// of it, not the count cut off the end ("…Releaseh/?: help", "30 unread"
+// lost at 60 columns).
+func TestTopBar_NarrowKeepsUnreadAndHelpSeparated(t *testing.T) {
+	for _, width := range []int{60, 80} {
+		var emails []email.Email
+		for range 30 {
+			emails = append(emails, email.Email{Subject: "x"})
+		}
+		m := newDetailModel(t, width, 24, "%virtual:thread: Re: Release 0.9 checklist", emails)
+		m.rawEmails = emails
+		m.currentF = "%virtual:thread: Re: Release 0.9 checklist"
+		plain := email.StripEscapeSequences(renderTopBar(m))
+		if !strings.Contains(plain, "30 unread") {
+			t.Errorf("width %d: unread count lost: %q", width, plain)
+		}
+		if !strings.Contains(plain, "…") {
+			t.Errorf("width %d: folder not cut with an ellipsis: %q", width, plain)
+		}
+		i := strings.Index(plain, "h/?: help")
+		if i < 1 || plain[i-1] != ' ' {
+			t.Errorf("width %d: help hint not separated by a space: %q", width, plain)
+		}
+		if w := len([]rune(plain)); w > width {
+			t.Errorf("width %d: top bar is %d cells: %q", width, w, plain)
+		}
+	}
+}
+
+// The conversation fallback title keeps its words at narrow widths:
+// the read-only tag and the account prefix go first, then the address
+// is shortened, instead of the folder collapsing to "No thread -…".
+func TestTopBar_NoThreadTitleKeepsItsWordsAtNarrowWidths(t *testing.T) {
+	folder := "%virtual:No thread -- recent mail from ronit@example.org"
+	for _, width := range []int{60, 80} {
+		m := newDetailModel(t, width, 24, folder, []email.Email{{ID: "s", Subject: "x"}})
+		m.client.(*mailclient.MockMailClient).Cfg.ReadOnly = true
+		m.currentF = folder
+		m.rawEmails = []email.Email{{ID: "s", Subject: "x"}}
+		plain := email.StripEscapeSequences(renderTopBar(m))
+		if !strings.Contains(plain, "No thread") {
+			t.Errorf("width %d: title lost: %q", width, plain)
+		}
+		if strings.Contains(plain, "[READ-ONLY]") || strings.Contains(plain, "[RO]") {
+			t.Errorf("width %d: read-only tag kept over the title: %q", width, plain)
+		}
+		if strings.Contains(plain, "default") {
+			t.Errorf("width %d: account prefix kept over the title: %q", width, plain)
+		}
+		if !strings.Contains(plain, "unread") {
+			t.Errorf("width %d: unread count lost: %q", width, plain)
+		}
+		if w := len([]rune(plain)); w > width {
+			t.Errorf("width %d: top bar is %d cells: %q", width, w, plain)
+		}
+		if width == 80 && !strings.Contains(plain, "recent mail from ronit@") {
+			t.Errorf("width 80: title should keep the phrase and the address's start: %q", plain)
+		}
+	}
+}
+
 func TestEndOfMessageMarker(t *testing.T) {
 	line := render.EndOfMsgGreen(80, render.NewThemeManager().Theme())
 	if !strings.Contains(line, " < End of message > ") {

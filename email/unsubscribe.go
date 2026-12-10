@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/fileformat"
 )
 
@@ -30,24 +31,41 @@ type UnsubscriptionEntry struct {
 // ParseListUnsubscribe parses a List-Unsubscribe header and extracts mailto and HTTP links.
 func ParseListUnsubscribe(headerVal string) (string, string) {
 	var mailtoLink, httpLink string
-	parts := strings.Split(headerVal, ",")
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if !strings.HasPrefix(part, "<") || !strings.HasSuffix(part, ">") {
-			continue
-		}
-		link := strings.TrimSpace(part[1 : len(part)-1])
+	for _, link := range ListUnsubscribeURIs(headerVal) {
+		lower := strings.ToLower(link)
 		switch {
-		case strings.HasPrefix(link, "mailto:"):
+		case strings.HasPrefix(lower, "mailto:"):
 			mailtoLink = link
-		case strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://"):
+		case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
 			httpLink = link
 		}
 	}
 	return mailtoLink, httpLink
 }
 
-// isBlockedIP reports whether ip is a loopback, private, link-local, or unspecified address.
+var blockedCIDRs = mustParseCIDRs(
+	"0.0.0.0/8",          // "this" network
+	"100.64.0.0/10",      // CGNAT / shared address space (RFC 6598)
+	"192.0.0.0/24",       // IETF protocol assignments
+	"198.18.0.0/15",      // benchmarking
+	"255.255.255.255/32", // limited broadcast
+	"64:ff9b::/96",       // NAT64 well-known prefix
+)
+
+func mustParseCIDRs(cidrs ...string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, s := range cidrs {
+		_, ipNet, err := net.ParseCIDR(s)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, ipNet)
+	}
+	return out
+}
+
+// isBlockedIP reports whether ip is a loopback, private, link-local, multicast,
+// CGNAT, NAT64, or unspecified address.
 func isBlockedIP(ip net.IP, allowLoopback bool) bool {
 	if ip == nil {
 		return true
@@ -58,7 +76,15 @@ func isBlockedIP(ip net.IP, allowLoopback bool) bool {
 	if !allowLoopback && ip.IsLoopback() {
 		return true
 	}
-	return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, cidr := range blockedCIDRs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // validateUnsubscribeURL validates that u uses http/https and does not target prohibited hosts or IPs.
@@ -171,6 +197,11 @@ func LogUnsubscription(configDir, sender, method, destination string, unsubErr e
 		return
 	}
 	logPath := filepath.Join(configDir, "unsubscriptions.json")
+	release, lockErr := dirlock.GuardFile(logPath)
+	defer release()
+	if lockErr != nil {
+		return
+	}
 
 	// A log that cannot be read, or that a newer build wrote, is left alone:
 	// it used to be read as empty and the one new entry written over it.
@@ -202,6 +233,6 @@ func LogUnsubscription(configDir, sender, method, destination string, unsubErr e
 	entries = append(entries, entry)
 
 	if bytes, err := json.MarshalIndent(entries, "", "  "); err == nil {
-		_ = os.WriteFile(logPath, bytes, 0600)
+		_ = dirlock.AtomicWrite(logPath, bytes, 0600)
 	}
 }

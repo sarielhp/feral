@@ -31,6 +31,11 @@ type uploadedEmailRecord struct {
 	TargetLabel string
 }
 
+type flaggedEmailRecord struct {
+	MessageIDs []email.ID
+	Flagged    bool
+}
+
 // MockMailClient is an in-memory MailClient for tests: it serves canned data and
 // records what it was asked to do so a test can assert on it. A method fails
 // when FailOn names it, falling back to Err; FailOnMessage rejects individual
@@ -52,6 +57,11 @@ type MockMailClient struct {
 	Err            error
 	InboxFolderVal string
 	BackendTypeVal string
+	// CapabilitiesVal is what Capabilities reports. The zero value is a
+	// conventional multi-folder backend, so a test that needs a capability
+	// (a single folder, well-known system names, IDs that change on a
+	// move) sets it explicitly instead of borrowing a backend's name.
+	CapabilitiesVal Capabilities
 
 	// FailOn makes one named method fail while the rest keep working, so a
 	// test can prove a command survives (or correctly aborts on) a single
@@ -86,6 +96,23 @@ type MockMailClient struct {
 	LastSearchQuery string
 	LastSearchLimit int
 
+	// ConversationRefs is what ConversationCandidates returns, RecentRefs
+	// what RecentWith returns (truncated to a positive limit). Both are
+	// nil -- no candidates, no error -- until a test sets them, which is
+	// the mbox shape. LastConversationID and the LastRecent* fields record
+	// the most recent calls, so a test can prove what was asked;
+	// PrefetchedIDs records every ID PrefetchMessages accepted.
+	ConversationRefs   []cfg_acc.MessageFolderRef
+	RecentRefs         []cfg_acc.MessageFolderRef
+	LastConversationID email.ID
+	LastRecentAddr     string
+	LastRecentOwn      []string
+	LastRecentSince    time.Time
+	LastRecentLimit    int
+	PrefetchedIDs      []email.ID
+	ConversationCalls  int
+	RecentWithCalls    int
+
 	// PoliticalSpamActed records the argument the last ShowPoliticalSpam call
 	// was given: false audits, true acts.
 	PoliticalSpamActed bool
@@ -106,6 +133,19 @@ type MockMailClient struct {
 	MovedToInbox  []email.ID
 	MarkedUnread  []email.ID
 	EnsuredLabels []string
+
+	// FlaggedEmails records each SetFlagged call's accepted IDs with the
+	// state asked for; FlaggedIDs and UnflaggedIDs are the same accepted
+	// IDs split by direction, cumulative. SetFlaggedCalls counts calls,
+	// accepted or not, so a test can prove a refusal never asked.
+	FlaggedEmails   []flaggedEmailRecord
+	FlaggedIDs      []email.ID
+	UnflaggedIDs    []email.ID
+	SetFlaggedCalls int
+
+	// flaggedState is the flag state SetFlagged last had accepted, per
+	// ID, so GetMessageSummary reports what the server would.
+	flaggedState map[email.ID]bool
 }
 
 // failure resolves the error for a method: its FailOn entry if present,
@@ -335,13 +375,31 @@ func (m *MockMailClient) RenameLabel(_, _ label.Folder) error { return m.failure
 // FixLabels returns the failure configured for it and repairs nothing.
 func (m *MockMailClient) FixLabels() error { return m.failure("FixLabels") }
 
-// DeleteMessages records the IDs in DeletedMessages before returning any
-// configured failure.
+// DeleteMessages records only the accepted IDs in DeletedMessages and
+// returns a PartialMoveError naming the refused ones, as a batch backend
+// does: a caller reconciling from that answer must not purge a message the
+// server still holds.
 func (m *MockMailClient) DeleteMessages(messageIDs []email.ID, _ label.Folder) error {
 	if err := m.failure("DeleteMessages"); err != nil {
 		return err
 	}
-	m.DeletedMessages = append(m.DeletedMessages, messageIDs...)
+	var accepted, failed []email.ID
+	var firstErr error
+	for _, id := range messageIDs {
+		err, rejected := m.FailOnMessage[id]
+		if !rejected {
+			accepted = append(accepted, id)
+			continue
+		}
+		failed = append(failed, id)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	m.DeletedMessages = append(m.DeletedMessages, accepted...)
+	if len(failed) > 0 {
+		return &PartialMoveError{Failed: failed, Err: firstErr}
+	}
 	return nil
 }
 
@@ -403,13 +461,64 @@ func (m *MockMailClient) MarkAsRead(messageIDs []email.ID) error {
 	return err
 }
 
+// SetFlagged records only the accepted IDs -- in FlaggedEmails with
+// the direction asked for, and in FlaggedIDs or UnflaggedIDs -- and
+// returns a PartialMoveError naming the refused ones, as a batch
+// backend does. The accepted state is what GetMessageSummary then
+// reports for those IDs.
+func (m *MockMailClient) SetFlagged(messageIDs []email.ID, flagged bool) error {
+	m.SetFlaggedCalls++
+	if err := m.failure("SetFlagged"); err != nil {
+		return err
+	}
+	accepted, firstErr := m.partition(messageIDs)
+	if len(accepted) > 0 {
+		m.FlaggedEmails = append(m.FlaggedEmails, flaggedEmailRecord{MessageIDs: accepted, Flagged: flagged})
+		if m.flaggedState == nil {
+			m.flaggedState = make(map[email.ID]bool)
+		}
+		for _, id := range accepted {
+			m.flaggedState[id] = flagged
+		}
+		if flagged {
+			m.FlaggedIDs = append(m.FlaggedIDs, accepted...)
+		} else {
+			m.UnflaggedIDs = append(m.UnflaggedIDs, accepted...)
+		}
+	}
+	if firstErr == nil {
+		return nil
+	}
+	acceptedSet := make(map[email.ID]bool, len(accepted))
+	for _, id := range accepted {
+		acceptedSet[id] = true
+	}
+	var failed []email.ID
+	for _, id := range messageIDs {
+		if !acceptedSet[id] {
+			failed = append(failed, id)
+		}
+	}
+	what := "unflagged"
+	if flagged {
+		what = "flagged"
+	}
+	return &PartialMoveError{Failed: failed, Err: firstErr, What: what}
+}
+
 // MarkAsUnread returns the first per-message failure from FailOnMessage, or nil.
 func (m *MockMailClient) MarkAsUnread(messageIDs []email.ID) error {
-	if err := m.failure("MarkAsUnread"); err != nil {
+	return m.recordAccepted("MarkAsUnread", messageIDs, &m.MarkedUnread)
+}
+
+// recordAccepted partitions messageIDs, appends the accepted ones to
+// *into, and returns the first per-message failure.
+func (m *MockMailClient) recordAccepted(method string, messageIDs []email.ID, into *[]email.ID) error {
+	if err := m.failure(method); err != nil {
 		return err
 	}
 	accepted, err := m.partition(messageIDs)
-	m.MarkedUnread = append(m.MarkedUnread, accepted...)
+	*into = append(*into, accepted...)
 	return err
 }
 
@@ -455,6 +564,9 @@ func (m *MockMailClient) InboxFolder() label.Folder {
 	}
 	return label.FromServer("Inbox")
 }
+
+// Capabilities returns CapabilitiesVal.
+func (m *MockMailClient) Capabilities() Capabilities { return m.CapabilitiesVal }
 
 // BackendType returns BackendTypeVal, or "mock" when it is unset.
 func (m *MockMailClient) BackendType() string {
@@ -515,6 +627,9 @@ func (m *MockMailClient) GetRawMessagesBatch(msgIDs []email.ID) ([][]byte, error
 
 // GetMessageSummary parses the message body and returns its header metadata.
 func (m *MockMailClient) GetMessageSummary(msgID email.ID) (*email.Email, error) {
+	if err := m.failure("GetMessageSummary"); err != nil {
+		return nil, err
+	}
 	raw, err := m.GetRawMessage(msgID)
 	if err != nil {
 		return nil, err
@@ -523,6 +638,7 @@ func (m *MockMailClient) GetMessageSummary(msgID email.ID) (*email.Email, error)
 	if parsed == nil {
 		return nil, fmt.Errorf("mock: message %q does not parse", msgID)
 	}
+	parsed.Flagged = m.flaggedState[msgID]
 	return parsed, nil
 }
 
@@ -567,14 +683,45 @@ func (m *MockMailClient) SearchEmails(query string, limit int) ([]email.ID, erro
 	return ids, nil
 }
 
+// ConversationCandidates records the asked ID, then returns
+// ConversationRefs, or the failure configured for it.
+func (m *MockMailClient) ConversationCandidates(ctx context.Context, id email.ID) ([]cfg_acc.MessageFolderRef, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.ConversationCalls++
+	m.LastConversationID = id
+	if err := m.failure("ConversationCandidates"); err != nil {
+		return nil, err
+	}
+	return m.ConversationRefs, nil
+}
+
+// RecentWith records the asked window, then returns RecentRefs truncated
+// to a positive limit, or the failure configured for it.
+func (m *MockMailClient) RecentWith(ctx context.Context, addr string, own []string, since time.Time, limit int) ([]cfg_acc.MessageFolderRef, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.RecentWithCalls++
+	m.LastRecentAddr = addr
+	m.LastRecentOwn = append([]string(nil), own...)
+	m.LastRecentSince = since
+	m.LastRecentLimit = limit
+	if err := m.failure("RecentWith"); err != nil {
+		return nil, err
+	}
+	refs := m.RecentRefs
+	if limit > 0 && len(refs) > limit {
+		refs = refs[:limit]
+	}
+	return refs, nil
+}
+
 // PrefetchMessages fails only for IDs listed in FailOnMessage; nothing is
 // downloaded because the bodies already live in RawMessages.
 func (m *MockMailClient) PrefetchMessages(msgIDs []email.ID) error {
-	if err := m.failure("PrefetchMessages"); err != nil {
-		return err
-	}
-	_, err := m.partition(msgIDs)
-	return err
+	return m.recordAccepted("PrefetchMessages", msgIDs, &m.PrefetchedIDs)
 }
 
 // GetRawMessageContext returns ctx's error if it is already done, then delegates

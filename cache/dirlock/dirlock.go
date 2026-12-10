@@ -39,6 +39,9 @@ type dirLock struct {
 var locks sync.Map // downloadDir -> *dirLock
 
 func lockFor(dir string) *dirLock {
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
 	l, _ := locks.LoadOrStore(dir, &dirLock{})
 	return l.(*dirLock)
 }

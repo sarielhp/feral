@@ -39,7 +39,9 @@ func TestEmailRowStyled_SubjectStartsAtHeaderWidth(t *testing.T) {
 	icons.HasICS, icons.HasAttachment, icons.IsReplied = true, true, true
 	unsized := base
 	unsized.Size = 0
-	rows := map[string]email.Email{"plain": base, "collapsed": collapsed, "icons": icons, "unsized": unsized}
+	flagged := base
+	flagged.Flagged = true
+	rows := map[string]email.Email{"plain": base, "collapsed": collapsed, "icons": icons, "unsized": unsized, "flagged": flagged}
 	for name, e := range rows {
 		for _, st := range []RowStyle{{}, {Highlight: true}, {Tagged: true}} {
 			plain := EmailRowStyled(e, 120, 40, 1, st).Plain()
@@ -71,7 +73,7 @@ func TestEmailRowStyled_MuttColumnOrder(t *testing.T) {
 		IsReplied: true,
 	}
 	plain := EmailRowStyled(e, 120, 40, 7, RowStyle{Tagged: true}).Plain()
-	want := "   7  4 Nr*      11/19/26  Alice                  (34K)  SUBJ"
+	want := "   7  4 Nr*       11/19/26  Alice                  (34K)  SUBJ"
 	if !strings.HasPrefix(plain, want) {
 		t.Errorf("row\n got %q\nwant %q", plain, want)
 	}
@@ -89,12 +91,14 @@ func TestRenderFlags_EachFlagVisible(t *testing.T) {
 		tagged bool
 		want   string
 	}{
-		{"read", email.Email{IsRead: true}, false, "   "},
-		{"unread", email.Email{}, false, "N  "},
-		{"unread replied tagged", email.Email{IsReplied: true}, true, "Nr*"},
-		{"hidden unread", email.Email{IsRead: true, ThreadHiddenUnread: true}, false, "n  "},
-		{"own unread wins over hidden", email.Email{ThreadHiddenUnread: true}, false, "N  "},
-		{"hidden unread replied", email.Email{IsRead: true, IsReplied: true, ThreadHiddenUnread: true}, false, "nr "},
+		{"read", email.Email{IsRead: true}, false, "    "},
+		{"unread", email.Email{}, false, "N   "},
+		{"unread replied tagged", email.Email{IsReplied: true}, true, "Nr* "},
+		{"hidden unread", email.Email{IsRead: true, ThreadHiddenUnread: true}, false, "n   "},
+		{"own unread wins over hidden", email.Email{ThreadHiddenUnread: true}, false, "N   "},
+		{"hidden unread replied", email.Email{IsRead: true, IsReplied: true, ThreadHiddenUnread: true}, false, "nr  "},
+		{"flagged", email.Email{IsRead: true, Flagged: true}, false, "   ★"},
+		{"flagged tagged unread", email.Email{Flagged: true}, true, "N *★"},
 	}
 	for _, c := range cases {
 		if got := renderFlags(c.e, false, c.tagged).Plain(); got != c.want {
@@ -160,5 +164,20 @@ func TestRenderHidden_CountsTheWholeThread(t *testing.T) {
 		if got := renderHidden(e, false).Plain(); got != want {
 			t.Errorf("%d replies: count %q, want %q", replies, got, want)
 		}
+	}
+}
+
+func TestRenderIcons_ThreadDetachedPuzzleAndSubjectColumn(t *testing.T) {
+	e := email.Email{
+		ID: "m1", Subject: "SUBJ", FromRaw: "Alice <alice@example.com>",
+		FormattedDate: "11/19/26", ThreadDetached: true,
+	}
+	row := EmailRowStyled(e, 100, 100-IndexHeaderWidth(100), 1, RowStyle{})
+	plain := row.Plain()
+	if !strings.Contains(plain, "🧩") {
+		t.Fatalf("expected puzzle icon in %q", plain)
+	}
+	if got, want := runeWidthBefore(plain, "SUBJ"), IndexHeaderWidth(100); got != want {
+		t.Errorf("subject at cell %d, want %d: %q", got, want, plain)
 	}
 }

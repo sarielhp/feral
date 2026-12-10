@@ -85,6 +85,9 @@ func fuzzyMatchEmailRunes(qRunes []rune, e email.Email) int {
 	if score == 0 {
 		score = fuzzyScoreRunes(qRunes, e.ThreadCCSummary)
 	}
+	if score == 0 && e.ListID != "" {
+		score = fuzzyScoreRunes(qRunes, "["+email.ListBadge(e.ListID)+"]")
+	}
 	if score == 0 {
 		score = fuzzyScoreRunes(qRunes, string(e.ID))
 	}

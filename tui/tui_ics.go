@@ -71,7 +71,7 @@ func (m *tuiModel) openICSViewer(att email.Attachment) (tea.Model, tea.Cmd) {
 		m.icsEvents = events
 		m.icsEvent = events[0]
 		if m.icsEvent.Description != "" {
-			m.icsVp.SetContent(email.WrapText(m.icsEvent.Description, contentW))
+			m.icsVp.SetContent(icsDescriptionText(m.icsEvent.Description, contentW))
 		} else {
 			m.icsVp.SetContent("")
 		}
@@ -111,7 +111,7 @@ func (m *tuiModel) updateICSEventSelection(newIdx int) {
 	}
 	contentW := max(16, boxW-6)
 	if m.icsEvent.Description != "" {
-		m.icsVp.SetContent(email.WrapText(m.icsEvent.Description, contentW))
+		m.icsVp.SetContent(icsDescriptionText(m.icsEvent.Description, contentW))
 	} else {
 		m.icsVp.SetContent("")
 	}
@@ -211,11 +211,15 @@ func (m *tuiModel) saveICSAttachment() {
 		m.icsAddStatus = "Error resolving path: " + err.Error()
 		return
 	}
+	destPath := filepath.Join(destDir, att.Filename)
+	if m.isDryRun() {
+		m.icsAddStatus = "Dry-run: would save to " + destPath
+		return
+	}
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		m.icsAddStatus = "Error creating dir: " + err.Error()
 		return
 	}
-	destPath := filepath.Join(destDir, att.Filename)
 	if err := os.WriteFile(destPath, att.Data, 0644); err != nil {
 		m.icsAddStatus = "Error saving: " + err.Error()
 		return
@@ -305,13 +309,33 @@ func (m *tuiModel) handleICSModalKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// icsLineText is one sender-controlled ICS field as one terminal
+// line: sanitized, then reordered for display. The parser strips
+// escapes only, so a bidi control, a tab or an unreordered Hebrew
+// summary would otherwise reach the terminal as written.
+func icsLineText(s string) string {
+	return email.BidiDisplay(email.SanitizeLine(s))
+}
+
+// icsDescriptionText is a sender-controlled ICS description sanitized
+// as text, wrapped to width, each wrapped line reordered for display.
+func icsDescriptionText(desc string, width int) string {
+	var out []string
+	for _, line := range strings.Split(email.SanitizeText(desc), "\n") {
+		for _, w := range strings.Split(email.WrapText(line, width), "\n") {
+			out = append(out, email.BidiDisplay(w))
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func renderICSEventFields(ev *calendar.ICSEvent, labelStyle, valStyle lipgloss.Style, bg lipgloss.Color) []string {
 	var lines []string
 	summary := ev.Summary
 	if summary == "" {
 		summary = "(Untitled Event)"
 	}
-	lines = append(lines, labelStyle.Render("  Title:      ")+valStyle.Bold(true).Render(summary))
+	lines = append(lines, labelStyle.Render("  Title:      ")+valStyle.Bold(true).Render(icsLineText(summary)))
 
 	dateStr := formatICSEventTime(ev)
 	lines = append(lines, labelStyle.Render("  When:       ")+valStyle.Render(dateStr))
@@ -319,39 +343,39 @@ func renderICSEventFields(ev *calendar.ICSEvent, labelStyle, valStyle lipgloss.S
 	if ev.RRule != "" {
 		rruleText := formatHumanRRule(ev.RRule)
 		recurStyle := lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color("#79c0ff")).Bold(true)
-		lines = append(lines, labelStyle.Render("  Repeats:    ")+recurStyle.Render(rruleText))
+		lines = append(lines, labelStyle.Render("  Repeats:    ")+recurStyle.Render(icsLineText(rruleText)))
 		if nextOccs := formatNextOccurrences(ev, 2); len(nextOccs) > 0 {
-			lines = append(lines, labelStyle.Render("  Next Sched: ")+valStyle.Render(strings.Join(nextOccs, " | ")))
+			lines = append(lines, labelStyle.Render("  Next Sched: ")+valStyle.Render(icsLineText(strings.Join(nextOccs, " | "))))
 		}
 	}
 
 	if len(ev.RDates) > 0 {
-		lines = append(lines, labelStyle.Render("  Extra Dates: ")+valStyle.Render(strings.Join(ev.RDates, ", ")))
+		lines = append(lines, labelStyle.Render("  Extra Dates: ")+valStyle.Render(icsLineText(strings.Join(ev.RDates, ", "))))
 	}
 	if len(ev.ExDates) > 0 {
-		lines = append(lines, labelStyle.Render("  Except:     ")+valStyle.Render(strings.Join(ev.ExDates, ", ")))
+		lines = append(lines, labelStyle.Render("  Except:     ")+valStyle.Render(icsLineText(strings.Join(ev.ExDates, ", "))))
 	}
 
 	switch {
 	case ev.ConferenceURL != "":
-		lines = append(lines, labelStyle.Render("  Join:       ")+valStyle.Render(ev.ConferenceURL))
+		lines = append(lines, labelStyle.Render("  Join:       ")+valStyle.Render(icsLineText(ev.ConferenceURL)))
 	case strings.HasPrefix(ev.Location, "http://") || strings.HasPrefix(ev.Location, "https://"):
-		lines = append(lines, labelStyle.Render("  Join:       ")+valStyle.Render(ev.Location))
+		lines = append(lines, labelStyle.Render("  Join:       ")+valStyle.Render(icsLineText(ev.Location)))
 	case ev.Location != "":
-		lines = append(lines, labelStyle.Render("  Location:   ")+valStyle.Render(ev.Location))
+		lines = append(lines, labelStyle.Render("  Location:   ")+valStyle.Render(icsLineText(ev.Location)))
 	}
 	if ev.Organizer != "" {
-		lines = append(lines, labelStyle.Render("  Organizer:  ")+valStyle.Render(ev.Organizer))
+		lines = append(lines, labelStyle.Render("  Organizer:  ")+valStyle.Render(icsLineText(ev.Organizer)))
 	}
 	if ev.Status != "" {
-		lines = append(lines, labelStyle.Render("  Status:     ")+valStyle.Render(ev.Status))
+		lines = append(lines, labelStyle.Render("  Status:     ")+valStyle.Render(icsLineText(ev.Status)))
 	}
 	if len(ev.Attendees) > 0 {
 		attStr := strings.Join(ev.Attendees, ", ")
 		if len(ev.Attendees) > 3 {
 			attStr = fmt.Sprintf("%s (+%d more)", strings.Join(ev.Attendees[:3], ", "), len(ev.Attendees)-3)
 		}
-		lines = append(lines, labelStyle.Render("  Attendees:  ")+valStyle.Render(attStr))
+		lines = append(lines, labelStyle.Render("  Attendees:  ")+valStyle.Render(icsLineText(attStr)))
 	}
 	return lines
 }
@@ -365,7 +389,7 @@ func (m *tuiModel) syncIcsViewport() {
 	if m.icsVp.Width != contentW {
 		m.icsVp.Width = contentW
 		if m.icsEvent != nil && m.icsEvent.Description != "" {
-			m.icsVp.SetContent(email.WrapText(m.icsEvent.Description, contentW))
+			m.icsVp.SetContent(icsDescriptionText(m.icsEvent.Description, contentW))
 		}
 	}
 }
@@ -453,11 +477,12 @@ func renderICSModalOverlay(m *tuiModel) string {
 				marker = "▶ "
 				itemStyle = itemStyle.Bold(true).Foreground(lipgloss.Color("#ffd700"))
 			}
-			timeBrief := e.StartParsed.Format("2006-01-02 15:04")
+			shownStart, _ := icsShownTimes(e)
+			timeBrief := shownStart.Format("2006-01-02 15:04")
 			if e.IsAllDay {
 				timeBrief = e.StartParsed.Format("2006-01-02") + " (All Day)"
 			}
-			lines = append(lines, rowZone(frameICS, i, 0, itemStyle.Render(fmt.Sprintf("    %s%d. %s — %s", marker, i+1, timeBrief, e.Summary))))
+			lines = append(lines, rowZone(frameICS, i, 0, itemStyle.Render(fmt.Sprintf("    %s%d. %s — %s", marker, i+1, timeBrief, icsLineText(e.Summary)))))
 		}
 	}
 

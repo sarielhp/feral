@@ -1,7 +1,7 @@
 package gmail
 
 import (
-	"errors"
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -12,7 +12,7 @@ func fakeLabelIDs(known map[string]string) func(string) (string, error) {
 		if id, ok := known[name]; ok {
 			return id, nil
 		}
-		return "", errors.New("label not found")
+		return "", fmt.Errorf("label %q: %w", name, errLabelNotFound)
 	}
 }
 

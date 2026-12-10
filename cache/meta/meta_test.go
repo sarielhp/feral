@@ -34,6 +34,7 @@ func TestOpenInfersEveryBackend(t *testing.T) {
 		{"gmail", "gmail", []string{"message_info.bin"}, SchemeGmail},
 		{"jmap", "JMAP", []string{"message_info.bin"}, SchemeJMAP},
 		{"mbox view", "mbox", nil, SchemeMbox},
+		{"imap", "imap", []string{"message_info.bin"}, SchemeIMAPUID},
 		{"outlook with messages", "outlook", []string{"message_info.bin"}, SchemeGraphDefault},
 		{"outlook with only a ledger", "outlook", []string{"trained_uids_ham.json"}, SchemeGraphDefault},
 		{"outlook migrated before the manifest", "outlook", []string{"message_info.bin", legacyImmutableMarker}, SchemeGraphImmutable},

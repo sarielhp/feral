@@ -5,7 +5,8 @@ import (
 	"net/mail"
 	"net/url"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/sarielhp/feral/terminal"
 )
 
 // Mailing-list headers. List-Id (RFC 2919) names the list a message was
@@ -70,13 +71,11 @@ func cleanListID(id string) string {
 
 // ListBadge is the short tag a listing shows for a list: the list-label, the
 // part of the identifier before its first dot, capped at listBadgeWidth
-// characters. "linux-kernel.vger.kernel.org" shows as "linux-kernel".
+// cells. "linux-kernel.vger.kernel.org" shows as "linux-kernel".
 func ListBadge(listID string) string {
 	label, _, _ := strings.Cut(listID, ".")
-	if utf8.RuneCountInString(label) <= listBadgeWidth {
-		return label
-	}
-	return string([]rune(label)[:listBadgeWidth])
+	head, _ := terminal.Cut(label, listBadgeWidth)
+	return head
 }
 
 // ListReplyAddress is the address a reply to the list goes to, taken from the

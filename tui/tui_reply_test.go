@@ -31,7 +31,7 @@ func TestReplyRecipients(t *testing.T) {
 		t.Fatalf("parsing received message: %v", err)
 	}
 
-	to, cc := replyRecipients(authored, true, false, email.OwnSet("me@example.com"))
+	to, cc := email.ReplyRecipients(authored, email.OwnSet("me@example.com"), false, true)
 	if to != "Bob <bob@example.com>, Cara <cara@example.com>" {
 		t.Errorf("authored single reply To = %q; want the original recipients", to)
 	}
@@ -39,15 +39,15 @@ func TestReplyRecipients(t *testing.T) {
 		t.Errorf("authored single reply Cc = %v; want none", cc)
 	}
 
-	to, cc = replyRecipients(authored, true, true, email.OwnSet("me@example.com"))
+	to, cc = email.ReplyRecipients(authored, email.OwnSet("me@example.com"), true, true)
 	if to != "Bob <bob@example.com>, Cara <cara@example.com>" {
 		t.Errorf("authored group reply To = %q", to)
 	}
-	if len(cc) != 1 || cc[0] != `"Dave" <dave@example.com>` {
+	if len(cc) != 1 || cc[0] != "Dave <dave@example.com>" {
 		t.Errorf("authored group reply Cc = %v; want the original Cc minus our own address", cc)
 	}
 
-	to, cc = replyRecipients(received, false, false, email.OwnSet("me@example.com"))
+	to, cc = email.ReplyRecipients(received, email.OwnSet("me@example.com"), false, false)
 	if to != "Alice <alice@example.com>" {
 		t.Errorf("received single reply To = %q; want the sender", to)
 	}
@@ -55,11 +55,11 @@ func TestReplyRecipients(t *testing.T) {
 		t.Errorf("received single reply Cc = %v; want none", cc)
 	}
 
-	to, cc = replyRecipients(received, false, true, email.OwnSet("me@example.com"))
+	to, cc = email.ReplyRecipients(received, email.OwnSet("me@example.com"), true, false)
 	if to != "Alice <alice@example.com>" {
 		t.Errorf("received group reply To = %q", to)
 	}
-	if len(cc) != 2 || cc[0] != `"Bob" <bob@example.com>` || cc[1] != `"Carol" <carol@example.com>` {
+	if len(cc) != 2 || cc[0] != "Bob <bob@example.com>" || cc[1] != "Carol <carol@example.com>" {
 		t.Errorf("received group reply Cc = %v; want the original's other recipients", cc)
 	}
 }

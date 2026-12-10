@@ -92,20 +92,30 @@ func (m *tuiModel) cmdOpenInBrowser(id email.ID, plan actionPlan) tea.Cmd {
 // desktop's opener. HTML attachments -- a message's own HTML body among
 // them -- used to go to the desktop opener too, so with a browser configured
 // the same page opened in one browser from w and another from the list.
-func (m *tuiModel) openAttachmentFile(att email.Attachment, path string) {
+//
+// An HTML file is rewritten in place through email.ForBrowser before the
+// browser sees it, and a failure to read or rewrite it is returned without
+// launching anything: the file still holds the sender's raw HTML, so
+// opening it would run its scripts and load its remote images.
+func (m *tuiModel) openAttachmentFile(att email.Attachment, path string) error {
 	if !isHTMLAttachment(att) {
 		go openSystemFile(path)
-		return
+		return nil
 	}
 	// The page loads nothing remote, as w opens a message (email.ForBrowser).
-	if data, err := os.ReadFile(path); err == nil {
-		_ = os.WriteFile(path, []byte(email.ForBrowser(string(data))), 0o600)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("rewriting %s for browser: %w", att.Filename, err)
+	}
+	if err := os.WriteFile(path, []byte(email.ForBrowser(string(data))), 0o600); err != nil {
+		return fmt.Errorf("rewriting %s for browser: %w", att.Filename, err)
 	}
 	preferred := ""
 	if cfg := m.Config(); cfg != nil {
 		preferred = cfg.Browser
 	}
 	go func() { _ = openBrowserFile(path, preferred) }()
+	return nil
 }
 
 func isHTMLAttachment(att email.Attachment) bool {

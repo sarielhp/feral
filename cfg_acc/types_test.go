@@ -3,6 +3,7 @@ package cfg_acc
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -33,7 +34,7 @@ func TestMatchRulesBySender(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := MatchRules(rules, tc.sender, "")
+			got := MatchRules(rules, RuleInput{Sender: tc.sender})
 			if tc.want == "" {
 				if got != nil {
 					t.Errorf("matched %q, want no match", got.Label)
@@ -56,7 +57,7 @@ func TestMatchRulesDomainDoesNotMatchASuffixOfAnotherDomain(t *testing.T) {
 		"bob@notexample.net",
 		"bob@myexample.net",
 	} {
-		if got := MatchRules(rules, sender, ""); got != nil {
+		if got := MatchRules(rules, RuleInput{Sender: sender}); got != nil {
 			t.Errorf("%q matched the example.net rule; a domain must match on a boundary", sender)
 		}
 	}
@@ -79,7 +80,7 @@ func TestMatchRulesBySubjectPrefix(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := MatchRules(rules, "anyone@example.com", tc.subject)
+			got := MatchRules(rules, RuleInput{Sender: "anyone@example.com", Subject: tc.subject})
 			if (got != nil) != tc.want {
 				t.Errorf("MatchRules(subject=%q) = %v, want match=%v", tc.subject, got, tc.want)
 			}
@@ -94,7 +95,7 @@ func TestMatchRulesOrderAndPrecedence(t *testing.T) {
 		{Subject: "Invoice", Label: "First"},
 		{Subject: "Invoice", Label: "Second"},
 	}
-	if got := MatchRules(rules, "", "Invoice 1"); got == nil || got.Label != "First" {
+	if got := MatchRules(rules, RuleInput{Subject: "Invoice 1"}); got == nil || got.Label != "First" {
 		t.Errorf("got %v, want the first matching rule", got)
 	}
 
@@ -102,21 +103,21 @@ func TestMatchRulesOrderAndPrecedence(t *testing.T) {
 		{Subject: "Report", Label: "BySubject"},
 		{Sender: "alice@example.com", Label: "BySender"},
 	}
-	if got := MatchRules(subjectThenSender, "alice@example.com", "Report Q3"); got == nil || got.Label != "BySubject" {
+	if got := MatchRules(subjectThenSender, RuleInput{Sender: "alice@example.com", Subject: "Report Q3"}); got == nil || got.Label != "BySubject" {
 		t.Errorf("got %v, want the subject rule that appears first", got)
 	}
-	if got := MatchRules(subjectThenSender, "alice@example.com", "Something else"); got == nil || got.Label != "BySender" {
+	if got := MatchRules(subjectThenSender, RuleInput{Sender: "alice@example.com", Subject: "Something else"}); got == nil || got.Label != "BySender" {
 		t.Errorf("got %v, want the sender rule when the subject does not match", got)
 	}
 }
 
 func TestMatchRulesEmptyInputs(t *testing.T) {
-	if got := MatchRules(nil, "a@b.c", "subject"); got != nil {
+	if got := MatchRules(nil, RuleInput{Sender: "a@b.c", Subject: "subject"}); got != nil {
 		t.Errorf("got %v, want no match against no rules", got)
 	}
 	// A rule with neither criterion can never match, or it would swallow
 	// everything that reached it.
-	if got := MatchRules([]Rule{{Label: "Catchall"}}, "a@b.c", "subject"); got != nil {
+	if got := MatchRules([]Rule{{Label: "Catchall"}}, RuleInput{Sender: "a@b.c", Subject: "subject", ListID: "dev.lists.example.org"}); got != nil {
 		t.Errorf("a rule with no criteria matched %v", got)
 	}
 }
@@ -176,6 +177,38 @@ func TestGetSendAddress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.acc.GetSendAddress(); got != tc.want {
 				t.Errorf("GetSendAddress = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// An account with no user_email and a username that is not an address has
+// no From a server will accept: it is refused where the address is
+// resolved, naming the command that sets one, not after Graph's 403.
+func TestCheckSendAddress(t *testing.T) {
+	tests := []struct {
+		name    string
+		acc     AccountConfig
+		wantErr bool
+	}{
+		{name: "user email covers a login that is not an address", acc: AccountConfig{Name: "work", Username: "work-login", UserEmail: "me@work.example"}},
+		{name: "username is an address", acc: AccountConfig{Name: "work", Username: "me@work.example"}},
+		{name: "username is not an address", acc: AccountConfig{Name: "work", Username: "work-login"}, wantErr: true},
+		{name: "nothing set", acc: AccountConfig{Name: "work"}, wantErr: true},
+		{name: "user email is not an address", acc: AccountConfig{Name: "work", Username: "me@work.example", UserEmail: "not-an-address"}, wantErr: true},
+		{name: "a decorated address is not the address", acc: AccountConfig{Name: "work", Username: "Me <me@work.example>"}, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.acc.CheckSendAddress()
+			if tc.wantErr && err == nil {
+				t.Fatalf("CheckSendAddress = nil, want a refusal (send address %q)", tc.acc.GetSendAddress())
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("CheckSendAddress = %v, want nil", err)
+			}
+			if tc.wantErr && !strings.Contains(err.Error(), "feral account user-email work <addr>") {
+				t.Errorf("refusal %q does not name the fix", err)
 			}
 		})
 	}
@@ -243,6 +276,29 @@ func TestIsFolderReadOnly(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.folder, func(t *testing.T) {
 			assertBoolCase(t, tc.folder, tc.want, accWithFolders.IsFolderReadOnly)
+		})
+	}
+}
+
+// RefusesChanges is the one definition of "this account refuses changes":
+// its own read_only, or a type that is read-only by construction (imap).
+func TestRefusesChanges(t *testing.T) {
+	tests := []struct {
+		name string
+		acc  AccountConfig
+		want bool
+	}{
+		{name: "writable gmail", acc: AccountConfig{Name: "a", Type: "gmail"}},
+		{name: "writable jmap", acc: AccountConfig{Name: "a", Type: "jmap"}},
+		{name: "account read_only", acc: AccountConfig{Name: "a", Type: "gmail", ReadOnly: true}, want: true},
+		{name: "imap is read-only by construction", acc: AccountConfig{Name: "a", Type: "imap"}, want: true},
+		{name: "imap type is case-insensitive", acc: AccountConfig{Name: "a", Type: "IMAP"}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.acc.RefusesChanges(); got != tc.want {
+				t.Errorf("RefusesChanges() = %v, want %v", got, tc.want)
+			}
 		})
 	}
 }

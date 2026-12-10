@@ -1,15 +1,18 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
-	"github.com/sarielhp/feral/label"
 	"strings"
 
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cache"
+	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cache/msg"
+	"github.com/sarielhp/feral/cache/virtual"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/spam"
 
@@ -45,8 +48,11 @@ func MsgCmd(session *Session) clihelp.Command {
 			PipeCmd(session),
 			OutboxCmd(session),
 			msgArchiveCmd(session),
+			msgFlagCmd(session),
+			msgUnflagCmd(session),
 			msgBlockCmd(session),
 			msgSnoozeCmd(session),
+			msgFollowupCmd(session),
 			msgUnsubCmd(session),
 			msgMuteCmd(session),
 			msgUnmuteCmd(session),
@@ -189,6 +195,16 @@ func blockByIDs(session *Session, ids []string, toTrash, push bool) error {
 	if err != nil {
 		return err
 	}
+	if mailclient.Refuses(client) {
+		account := ""
+		if cfg := client.Config(); cfg != nil {
+			account = string(cfg.SelectedAccount)
+		}
+		if account == "" && session.Config != nil {
+			account = string(session.Config.SelectedAccount)
+		}
+		return fmt.Errorf("msg block refused: account %q is read-only; the server change is simulated and its local records would describe a change that did not happen", account)
+	}
 	resolved, err := cfg_g.Resolve(session.Config)
 	if err != nil {
 		return err
@@ -213,6 +229,26 @@ func blockByIDs(session *Session, ids []string, toTrash, push bool) error {
 	return nil
 }
 
+// blockSource is the folder holding msgID as the server spells it. key is the
+// folder-index key the cache lookup found it under -- lowercased and escaped,
+// so "lists~2f~foo" for Lists/foo -- which no backend accepts as a move's
+// source; a message found only in a saved set (msg last, a search) is placed
+// by the folder that set recorded for it.
+func blockSource(client mailclient.MailClient, msgID email.ID, key string) (label.Folder, error) {
+	folders, err := client.GetMatchingLabels("")
+	if err != nil {
+		return label.Folder{}, fmt.Errorf("list folders: %w", err)
+	}
+	name := folderindex.ServerName(folders, key)
+	if name == "" {
+		name = folderindex.ServerName(folders, virtual.FindMessageFolder(client.Config().AccountCache, msgID))
+	}
+	if name == "" {
+		return label.Folder{}, errors.New("the cache does not say which folder holds it; open the folder first")
+	}
+	return label.FromServer(name), nil
+}
+
 func blockSingleMessage(session *Session, client mailclient.MailClient, resolved cfg_g.Resolved, id string, toTrash bool) error {
 	dir := client.Config().AccountCache
 	msgID, folder, err := cache.FindCachedEmailByID(dir, id)
@@ -232,6 +268,12 @@ func blockSingleMessage(session *Session, client mailclient.MailClient, resolved
 	}
 
 	if toTrash {
+		// The source is resolved before the lists change, so a message
+		// whose folder cannot be named leaves no half-applied block.
+		source, srcErr := blockSource(client, msgID, folder)
+		if srcErr != nil {
+			return fmt.Errorf("message %s: %w", id, srcErr)
+		}
 		ensureRuleForTrash(session.out(), resolved.Account, sender)
 		RemoveFromList(session.out(), resolved.Account, "blacklist", sender)
 		trashFolder := label.FromServer("Trash")
@@ -243,7 +285,7 @@ func blockSingleMessage(session *Session, client mailclient.MailClient, resolved
 		// *mailclient.CheckingMailClient, whose own MoveEmail already
 		// reindexes via reindexMoved -- correctly gated on its own
 		// Config().ReadOnly.
-		if err := client.MoveEmail([]email.ID{msgID}, label.FromServer(folder), trashFolder); err != nil {
+		if err := client.MoveEmail([]email.ID{msgID}, source, trashFolder); err != nil {
 			return fmt.Errorf("moving message %s to %s failed: %w", id, trashFolder, err)
 		}
 		fmt.Fprintf(session.out(), "%s Blocked %s -> moved %s to %s\n", app.PrefixSuccess, sender, id, trashFolder)

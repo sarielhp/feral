@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -69,6 +70,20 @@ func (m *tuiModel) renderComposeScreen() string {
 	lines = append(lines, renderComposeAttachments(m)...)
 	lines = append(lines, "")
 
+	if m.inSendLaterPrompt {
+		lines = append(lines, renderSendLaterPromptLines(m, boxW)...)
+		lines = append(lines, "")
+	}
+
+	if m.inReplyDraftPrompt {
+		lines = append(lines, renderReplyDraftPromptLines(m, boxW)...)
+		lines = append(lines, "")
+	}
+
+	if m.compose.draftingReply {
+		lines = append(lines, renderReplyDraftingLine(boxW), "")
+	}
+
 	// 4. Body Viewport
 	divStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#445588"))
 	divider := divStyle.Render(strings.Repeat("─", max(10, boxW-2)))
@@ -98,9 +113,37 @@ func (m *tuiModel) renderComposeScreen() string {
 		Render(content)
 }
 
+// sendLaterPromptText is the prompt Ctrl+Y asks with. One text, styled
+// whole below, so the words a person reads are the words a search finds.
+const sendLaterPromptText = "Send when? (e.g. +2h, tomorrow 8am, 2026-12-20 08:00): "
+
+// renderSendLaterPromptLines draws the one-line prompt and, under it, the
+// error of the last unreadable time. The typed text is what must stay
+// visible at a narrow width, so it is the label that gives way: at 60
+// columns the label and "+2h" together are wider than the screen.
+func renderSendLaterPromptLines(m *tuiModel, boxW int) []string {
+	inner := max(10, boxW-2)
+	query := m.sendLaterQuery + "█"
+	label := " " + sendLaterPromptText
+	if room := inner - terminal.Cells(query); room < len(label) {
+		label = terminal.Truncate(label, max(1, room))
+	}
+	line := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffd700")).
+		Background(lipgloss.Color("#331133")).Render(label + query)
+	lines := []string{line}
+	if m.sendLaterErr != "" {
+		errLine := terminal.Truncate(" "+m.sendLaterErr, inner)
+		lines = append(lines, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ff5555")).Render(errLine))
+	}
+	return lines
+}
+
 func renderComposeHeaderFields(m *tuiModel) []string {
 	var lines []string
 	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffdd44"))
+	// Fit the plain label to its column, then style it: %-9s on the
+	// styled string counts the escapes as runes and pads nothing.
+	label := func(text string) string { return labelStyle.Render(terminal.Fit(text, 9)) }
 	valStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#ffffff"))
 	editStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#55ffff")).Background(lipgloss.Color("#333366"))
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888"))
@@ -110,7 +153,7 @@ func renderComposeHeaderFields(m *tuiModel) []string {
 	if fromVal == "" {
 		fromVal = "(none)"
 	}
-	lines = append(lines, fmt.Sprintf(" %-9s %s %s", labelStyle.Render("From:"), valStyle.Render(fromVal), dimStyle.Render("(F3 to change)")))
+	lines = append(lines, fmt.Sprintf(" %s %s %s", label("From:"), valStyle.Render(fromVal), dimStyle.Render("(F3 to change)")))
 
 	// To, Cc and Bcc are the same row behind a different field.
 	addrRows := []struct {
@@ -125,7 +168,7 @@ func renderComposeHeaderFields(m *tuiModel) []string {
 	}
 	for _, row := range addrRows {
 		if m.compose.FieldEditing == row.field {
-			lines = append(lines, fmt.Sprintf(" %-9s %s %s", labelStyle.Render(row.label), editStyle.Render(m.compose.FieldInput+"█"), dimStyle.Render("[Enter: Save, Tab: Complete, F5: Contacts, Esc: Cancel]")))
+			lines = append(lines, fmt.Sprintf(" %s %s %s", label(row.label), renderField(m.compose.FieldInput, m.compose.FieldCursor, editStyle), dimStyle.Render("[Enter: Save, Tab: Complete, F5: Contacts, Esc: Cancel]")))
 			continue
 		}
 		val := row.value
@@ -134,12 +177,12 @@ func renderComposeHeaderFields(m *tuiModel) []string {
 		} else {
 			val = valStyle.Render(val)
 		}
-		lines = append(lines, fmt.Sprintf(" %-9s %s", labelStyle.Render(row.label), val))
+		lines = append(lines, fmt.Sprintf(" %s %s", label(row.label), val))
 	}
 
 	// Subject
 	if m.compose.FieldEditing == fieldSubject {
-		lines = append(lines, fmt.Sprintf(" %-9s %s %s", labelStyle.Render("Subject:"), editStyle.Render(m.compose.FieldInput+"█"), dimStyle.Render("[Enter: Save, Esc: Cancel]")))
+		lines = append(lines, fmt.Sprintf(" %s %s %s", label("Subject:"), renderField(m.compose.FieldInput, m.compose.FieldCursor, editStyle), dimStyle.Render("[Enter: Save, Esc: Cancel]")))
 	} else {
 		subjVal := m.compose.Subject
 		if subjVal == "" {
@@ -151,7 +194,7 @@ func renderComposeHeaderFields(m *tuiModel) []string {
 		} else {
 			subjVal = valStyle.Bold(true).Render(subjVal)
 		}
-		lines = append(lines, fmt.Sprintf(" %-9s %s", labelStyle.Render("Subject:"), subjVal))
+		lines = append(lines, fmt.Sprintf(" %s %s", label("Subject:"), subjVal))
 	}
 
 	// Each row is clickable as the key that edits it.
@@ -167,11 +210,11 @@ func renderComposeAttachments(m *tuiModel) []string {
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888"))
 
 	if len(m.compose.Attachments) == 0 {
-		lines = append(lines, keyZone("a", zoneRow, fmt.Sprintf(" %-9s %s", labelStyle.Render("Attach:"), dimStyle.Render("(none — press 'a' to attach a file)"))))
+		lines = append(lines, keyZone("a", zoneRow, fmt.Sprintf(" %s %s", labelStyle.Render(terminal.Fit("Attach:", 9)), dimStyle.Render("(none — press 'a' to attach a file)"))))
 		return lines
 	}
 
-	lines = append(lines, keyZone("a", zoneRow, fmt.Sprintf(" %-9s %s", labelStyle.Render("Attach:"), lipgloss.NewStyle().Foreground(lipgloss.Color("#55ffff")).Render(fmt.Sprintf("%d file(s)", len(m.compose.Attachments))))))
+	lines = append(lines, keyZone("a", zoneRow, fmt.Sprintf(" %s %s", labelStyle.Render(terminal.Fit("Attach:", 9)), lipgloss.NewStyle().Foreground(lipgloss.Color("#55ffff")).Render(fmt.Sprintf("%d file(s)", len(m.compose.Attachments))))))
 
 	for i, att := range m.compose.Attachments {
 		isSel := (i == m.compose.AttCursor)
@@ -212,6 +255,8 @@ func renderComposeFooter(width ...int) string {
 		item("f5", keyStyle, "[F5]", "Contacts"),
 	}
 	items2 := []string{
+		item("ctrl+y", keyStyle, "[Ctrl+Y]", "Send Later"),
+		item("ctrl+r", keyStyle, "[Ctrl+R]", "Draft Reply"),
 		item("a", keyStyle, "[a]", "Add Att"),
 		item("d", keyStyle, "[d]", "Del Att"),
 		item("v", keyStyle, "[v]", "View Att"),
@@ -225,7 +270,7 @@ func renderComposeFooter(width ...int) string {
 	if len(width) > 0 {
 		w = width[0]
 	}
-	if w > 0 && w < 100 {
+	if w > 0 && w <= 120 {
 		return fitHints(w, "  ", append(items1, items2...))
 	}
 	row1 := " " + strings.Join(items1, "  ")
@@ -323,10 +368,13 @@ func sendConfirmSubjectLine(c *composeState) string {
 	if subject == "" {
 		return "Subject: (none)"
 	}
+	// Cut in reading order, then reorder: reordered first, a long
+	// right-to-left subject kept its visual end -- its logical end -- and
+	// dropped the words it starts with.
 	if c.SubjectGenerated {
-		return "Subject (LLM): " + truncateTo(email.BidiDisplay(subject), 36)
+		return "Subject (LLM): " + email.BidiDisplay(truncateTo(subject, 36))
 	}
-	return "Subject: " + truncateTo(email.BidiDisplay(subject), 42)
+	return "Subject: " + email.BidiDisplay(truncateTo(subject, 42))
 }
 
 // renderSendConfirmDialog asks before a clicked Send goes out, naming where it

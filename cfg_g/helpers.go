@@ -115,6 +115,13 @@ func loadAccountFromDisk(configDir string, acc *cfg_acc.AccountConfig, reads dis
 			acc.Rules = []cfg_acc.Rule{}
 		}
 	}
+	if len(acc.ApprovedSenders) == 0 {
+		approved, err := loadApprovedSendersFile(filepath.Join(accountsDir, ApprovedSendersFile), reads)
+		if err != nil {
+			return err
+		}
+		acc.ApprovedSenders = approved
+	}
 	return nil
 }
 
@@ -140,17 +147,21 @@ func loadAccountJSON(path string, acc *cfg_acc.AccountConfig, reads diskReads) e
 	}
 	name := acc.Name
 	whitelist, blacklist, rules := acc.Whitelist, acc.Blacklist, acc.Rules
+	approved := acc.ApprovedSenders
 	*acc = diskAcc
 	acc.Name = name
 	acc.Whitelist = whitelist
 	acc.Blacklist = blacklist
 	acc.Rules = rules
+	acc.ApprovedSenders = approved
 	return nil
 }
 
 // damagedFile is the refusal for a configuration file that does not parse.
+// It wraps err (%w), as every other wrap in this package does, so a caller
+// can errors.As the result back to the parse error.
 func damagedFile(path string, err error) error {
-	return fmt.Errorf("%s is damaged (%v): fix it or move it aside; feral will not overwrite it", path, err)
+	return fmt.Errorf("%s is damaged (%w): fix it or move it aside; feral will not overwrite it", path, err)
 }
 
 // readListFile reads the newer of primaryPath and the legacy legacyPath, as
@@ -243,7 +254,8 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 var ErrConfigWriteForbidden = errors.New("config.json not written: --dry-run changes nothing")
 
 // configWritesForbidden is the process's --dry-run promise as it bears on
-// config.json. It is a switch rather than an argument because some thirty
+// config.json and, through LocalWritesForbidden, on local writes beyond it.
+// It is a switch rather than an argument because some thirty
 // commands save the configuration, and a guard each had to remember is how
 // rule, account and config edits came to be written under --dry-run.
 var configWritesForbidden atomic.Bool
@@ -251,6 +263,17 @@ var configWritesForbidden atomic.Bool
 // ForbidConfigWrites sets whether SaveConfigFile refuses. The CLI sets it on
 // every run, from --dry-run.
 func ForbidConfigWrites(forbid bool) { configWritesForbidden.Store(forbid) }
+
+// ErrLocalWriteForbidden is the refusal a local write returns while writes
+// are forbidden: --dry-run promises no writes at all, not only config.json.
+var ErrLocalWriteForbidden = errors.New("local write refused: --dry-run changes nothing")
+
+// LocalWritesForbidden reports the process-wide --dry-run promise for local
+// writes beyond config.json. It is the same switch ForbidConfigWrites sets
+// (the CLI sets it on every run from --dry-run in cliBeforeRun), because
+// --dry-run making SaveConfigFile refuse while a contacts book, a draft or
+// a saved search was still deleted or rewritten was exactly the leak.
+func LocalWritesForbidden() bool { return configWritesForbidden.Load() }
 
 // Resolved is the config file, the account a command is acting on, and where
 // that file lives.
@@ -335,6 +358,14 @@ func ValidateAccountParams(acc cfg_acc.AccountConfig) error {
 		}
 	case strings.EqualFold(acc.Type, "outlook"):
 		// Outlook only needs Username (email) and OAuth token (stored on disk).
+	case strings.EqualFold(acc.Type, "imap"):
+		if acc.IMAPHost == "" {
+			return fmt.Errorf("imap_host is missing")
+		}
+		// An IMAP account needs no configured folders: they are discovered
+		// from the server's listing, and this backend writes nothing, so
+		// there is no spam or received folder to name.
+		return nil
 	default:
 		return fmt.Errorf("unsupported account type %q", acc.Type)
 	}
@@ -449,7 +480,7 @@ func AutoBlacklistInternal(config *Config, senderEmail string) error {
 
 	// 3. Check if a rule for this sender already exists
 	for _, r := range targetAcc.Rules {
-		if strings.EqualFold(r.Sender, senderEmail) {
+		if r.Sender != "" && strings.EqualFold(r.Sender, senderEmail) {
 			return nil
 		}
 	}

@@ -17,14 +17,16 @@ feral contacts [subcommand]
 
 | Command | Description |
 |---------|-------------|
-| [list](contacts-list.md) | List stored contacts and aliases. |
+| [list (ls)](contacts-list.md) | List stored contacts and aliases. |
 | [tui](contacts-tui.md) | Manage contacts full screen. |
-| [pick](contacts-pick.md) | Choose contacts full screen; print them on stdout. |
+| [pick](contacts-pick.md) | Pick contacts full screen; print to stdout. |
+| [lookup (who)](contacts-lookup.md) | Show the contacts matching a name. |
 | [search](contacts-search.md) | Search contacts by name, email, or note. |
 | [suggest](contacts-suggest.md) | Suggest ranked recipients from history. |
 | [harvest](contacts-harvest.md) | Build suggestion index from cached mail. |
 | [import-mutt](contacts-import-mutt.md) | Import contacts from a Mutt alias file. |
 | [sync](contacts-sync.md) | Sync contacts from Google People API. |
+| [check](contacts-check.md) | Find and repair malformed contacts. |
 | [path](contacts-path.md) | Print the file path to local contacts store. |
 
 ## Flags

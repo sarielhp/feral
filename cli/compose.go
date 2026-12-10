@@ -6,6 +6,8 @@ import (
 
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/contacts"
+	"github.com/sarielhp/feral/contactsui"
+	"github.com/sarielhp/feral/email"
 
 	"github.com/sarielhp/clihelp"
 )
@@ -17,6 +19,11 @@ func ComposeCmd(session *Session) clihelp.Command {
 		Group:       "Messages",
 		Description: "Write a message in your editor, then review.",
 		UsageLine:   "feral write [flags] [recipient...]",
+		LongDescription: "Each recipient, here and in -c and -b, is completed as Tab completes it in the " +
+			"To field: a name or an alias becomes the best match from the contact book and the addresses " +
+			"seen in mail, so `feral write bogi` opens addressed to Bogi. A whole address is kept, and " +
+			"gains its contact's name only when it is exactly theirs; a word with no match is kept as " +
+			"typed. The review screen shows the result before anything is sent.",
 		Parameters: []clihelp.Param{
 			{Name: "[recipient...]", Description: "Optional recipient email addresses or contact aliases.", Variadic: true, Complete: completeRecipients(session)},
 		},
@@ -70,10 +77,13 @@ func runCompose(session *Session, recipients []string) error {
 		selectedAcc = string(session.Config.SelectedAccount)
 	}
 
+	// Each recipient is completed as Tab completes one in the To field, so
+	// `feral write bogi` opens addressed to Bogi rather than to "bogi".
+	complete := writeCompleter(session, book)
 	opts := ComposeOptions{
-		To:          recipients,
-		Cc:          splitCommaList(flagComposeCc),
-		Bcc:         splitCommaList(flagComposeBcc),
+		To:          complete.ExpandAll(recipients),
+		Cc:          complete.ExpandAll(email.SplitAddressList(flagComposeCc)),
+		Bcc:         complete.ExpandAll(email.SplitAddressList(flagComposeBcc)),
 		Subject:     flagComposeSubject,
 		Body:        body,
 		Attachments: attachments,
@@ -88,6 +98,18 @@ func runCompose(session *Session, recipients []string) error {
 	}
 
 	return session.tui().Compose(session.Config, opts)
+}
+
+// writeCompleter is what the compose screen's To field completes from: book,
+// the addresses seen in mail and the account's blacklist.
+func writeCompleter(session *Session, book *contacts.Book) contactsui.Completer {
+	cfg := sessionCfg(session)
+	history, _ := contacts.LoadHistory(contacts.DefaultHistoryPath(cfg))
+	c := contactsui.Completer{Book: book, History: history}
+	if cfg != nil {
+		c.Blacklist = cfg.Policy.Blacklist
+	}
+	return c
 }
 
 // composeContentGiven reports whether the command line supplied any part of

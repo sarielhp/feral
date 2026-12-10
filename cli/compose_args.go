@@ -9,6 +9,7 @@ import (
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
+	"github.com/sarielhp/feral/email"
 
 	"github.com/sarielhp/clihelp"
 )
@@ -69,7 +70,7 @@ func expandHome(path string) string {
 // "b.pdf" would fail late, at sending, and say nothing about why.
 func checkRecipientsAreNotFiles(book *contacts.Book, recipients []string) error {
 	for _, item := range recipients {
-		for _, part := range strings.Split(item, ",") {
+		for _, part := range email.SplitAddressList(item) {
 			part = strings.TrimSpace(part)
 			if part == "" || strings.Contains(part, "@") || isContactName(book, part) {
 				continue

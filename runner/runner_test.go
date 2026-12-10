@@ -36,10 +36,10 @@ func TestShowByMessageIDDoesNotInspectTheArgument(t *testing.T) {
 
 	// "short" is five characters -- the old heuristic required twelve and would
 	// never have tried it.
-	if !showByMessageID(show.Options{}, io.Discard, mock, "short") {
-		t.Error("expected a retrievable ID to be shown regardless of its shape")
+	if shown, err := showByMessageID(show.Options{}, io.Discard, mock, "short"); err != nil || !shown {
+		t.Errorf("expected a retrievable ID to be shown regardless of its shape (shown=%v, err=%v)", shown, err)
 	}
-	if showByMessageID(show.Options{}, io.Discard, mock, "absent") {
-		t.Error("expected an unretrievable ID to report failure")
+	if shown, err := showByMessageID(show.Options{}, io.Discard, mock, "absent"); err != nil || shown {
+		t.Errorf("expected an unretrievable ID to report not-shown without an error (shown=%v, err=%v)", shown, err)
 	}
 }

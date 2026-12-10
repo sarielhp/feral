@@ -2,7 +2,6 @@ package tui
 
 import (
 	"errors"
-	"github.com/sarielhp/feral/cache/cachedir"
 	"strings"
 	"testing"
 	"time"
@@ -10,9 +9,13 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/terminal"
 )
 
 func setupTestSpamMenuModel(t *testing.T, readOnly bool) (*tuiModel, *mailclient.MockMailClient) {
@@ -70,7 +73,7 @@ func TestSpamMenu_NavigationWraps(t *testing.T) {
 	press(m, "f5")
 
 	press(m, "k") // up from first wraps to last
-	if m.spamMenuCursor != len(spamMenuItems())-1 {
+	if m.spamMenuCursor != len(m.spamMenuItems())-1 {
 		t.Errorf("up from first should wrap to last, got %d", m.spamMenuCursor)
 	}
 	press(m, "j") // down from last wraps to first
@@ -194,53 +197,49 @@ func TestSpamMenu_ReadOnlyRefusesSpamCurrent(t *testing.T) {
 	press(m, "f5")
 	press(m, "enter")
 
-	if !m.showError || m.err == nil || !strings.Contains(m.err.Error(), "Read-Only Mode") {
-		t.Fatalf("expected read-only refusal, got err=%v showError=%v", m.err, m.showError)
-	}
+	assertReadOnlyNotice(t, m, "Simulated: would mark as spam 1 message — nothing changed")
 	if emailIsSpam(m, "msg-1") {
 		t.Error("read-only must not mark the message as spam")
 	}
 }
 
-// Help page: every description must start at one column per layout column,
-// computed from display width, not byte length. The arrow glyphs (↓/↑/←/→) in
-// the keys are three bytes each, so a byte-length column would leave the rows
-// that carry them with less padding and the descriptions ragged.
+// Help screen: every description starts at one column, computed from
+// display width, not byte length. The arrow glyphs (↓/↑/←/→) in the keys
+// are three bytes each, so a byte-length column would leave the rows that
+// carry them with less padding and the descriptions ragged.
 func TestRenderHelp_DescsAlignByDisplayWidth(t *testing.T) {
 	m := newTuiModel(nil, "", nil)
-	m.width = 100
-	m.height = 40
+	m.width, m.height = 100, 200
 
 	lines := strings.Split(renderHelp(m), "\n")
-	sec := helpSections[sectionIndex("Messages")]
 
-	// Literal columns, not the layout formula restated: at 100 columns the
-	// Messages page is two columns, its widest key 12 cells wide, and the
-	// descriptions start 4 cells past the key column inside a 3-cell frame
-	// edge: 3+4+12 on the left, and 3+46+4+12 on the right, after a 46-cell
-	// column. If the layout changes, these numbers are the thing to re-derive.
-	two := true
-	wantLeft, wantRight := 19, 65
+	// Literal column, not the layout formula restated: inside the frame's
+	// 3-cell edge (border and padding), a 2-cell cursor prefix, the widest
+	// key cell on the screen, and 2 spaces. If the layout changes, re-derive.
+	keyW := 0
+	var descs []string
+	for _, e := range m.helpEntries() {
+		if e.screen == "Messages" {
+			keyW = max(keyW, terminal.Cells(e.keyText))
+			descs = append(descs, e.desc)
+		}
+	}
+	want := 3 + 2 + keyW + 2
 
-	half := (len(sec.rows) + 1) / 2
-	for i, row := range sec.rows {
+	for _, desc := range descs {
 		got := -1
 		for _, line := range lines {
-			if col := displayColumn(stripANSI(line), row.desc); col >= 0 {
+			if col := displayColumn(stripANSI(line), desc); col >= 0 {
 				got = col
 				break
 			}
 		}
 		if got < 0 {
-			t.Errorf("%q missing from the help page", row.desc)
+			t.Errorf("%q missing from the help screen", desc)
 			continue
 		}
-		want := wantLeft
-		if two && i >= half {
-			want = wantRight
-		}
 		if got != want {
-			t.Errorf("%q starts at display column %d, want %d (left %d, right %d)", row.desc, got, want, wantLeft, wantRight)
+			t.Errorf("%q starts at display column %d, want %d", desc, got, want)
 		}
 	}
 }
@@ -265,46 +264,25 @@ func stripANSI(s string) string {
 }
 
 // helpColumnsAlign reports whether every description on the rendered help
-// page starts at one display column per layout column. Rows whose keys carry
-// a multibyte arrow are the ones a byte-length column broke.
+// starts at the one display column the key column sets. Rows whose keys
+// carry a multibyte arrow are the ones a byte-length column broke.
 func helpColumnsAlign(m *tuiModel) bool {
 	lines := strings.Split(renderHelp(m), "\n")
-	sec := helpSections[sectionIndex("Messages")]
-
 	keyW := 0
-	for _, row := range sec.rows {
-		keyW = max(keyW, runewidth.StringWidth(row.keys))
+	var descs []string
+	for _, e := range m.helpEntries() {
+		if e.screen == "Messages" {
+			keyW = max(keyW, terminal.Cells(e.keyText))
+			descs = append(descs, e.desc)
+		}
 	}
-	inner := helpInnerWidth(m)
-	two := inner >= 80 && len(sec.rows) >= 12
-	colW := inner
-	if two {
-		colW = inner/2 - 1
-	}
-	pad := 3 // the frame's border and its side padding
-	wantLeft, wantRight := pad+4+keyW, pad+4+keyW
-	if two {
-		wantRight = pad + colW + 4 + keyW
-	}
-	half := (len(sec.rows) + 1) / 2
-
-	for i, row := range sec.rows {
-		got := -1
-		for _, line := range lines {
-			if idx := displayColumn(stripANSI(line), row.desc); idx >= 0 {
-				got = idx
-				break
+	want := 3 + 2 + keyW + 2 // frame edge, cursor prefix, key column, spaces
+	for _, line := range lines {
+		plain := stripANSI(line)
+		for _, desc := range descs {
+			if col := displayColumn(plain, desc); col >= 0 && col != want {
+				return false
 			}
-		}
-		if got < 0 {
-			return false // the page did not show every row
-		}
-		want := wantLeft
-		if two && i >= half {
-			want = wantRight
-		}
-		if got != want {
-			return false
 		}
 	}
 	return true
@@ -345,4 +323,204 @@ func TestHandleMarkedSpamDoneKeepsFailedMessages(t *testing.T) {
 	if !strings.Contains(m.saveStatus, "1 of 2") || !m.showError {
 		t.Fatalf("partial failure not reported: %q err=%v", m.saveStatus, m.err)
 	}
+}
+
+func setupCopyMenuFixture(t *testing.T, accounts []cfg_acc.AccountConfig, selected string) (*tuiModel, *[]acrossCall) {
+	t.Helper()
+	src := &mailclient.MockMailClient{
+		BackendTypeVal: "gmail", InboxFolderVal: "INBOX",
+		Cfg: &cfg_g.Config{SelectedAccount: cfg_g.AccountName(selected), Accounts: accounts, AccountCache: cachedir.At(t.TempDir())},
+	}
+	work := &mailclient.MockMailClient{
+		BackendTypeVal: "gmail", InboxFolderVal: "INBOX",
+		Cfg: &cfg_g.Config{SelectedAccount: "Work", Accounts: accounts, AccountCache: cachedir.At(t.TempDir())},
+	}
+	personal := &mailclient.MockMailClient{
+		BackendTypeVal: "jmap", InboxFolderVal: "Inbox",
+		Cfg: &cfg_g.Config{SelectedAccount: "Personal", Accounts: accounts, AccountCache: cachedir.At(t.TempDir())},
+	}
+	calls := new([]acrossCall)
+	bk := &Backend{
+		Clients: stubClients{ForAccountFn: func(_ *cfg_g.Config, acc cfg_acc.AccountConfig) (mailclient.MailClient, error) {
+			switch acc.Name {
+			case "Work":
+				return work, nil
+			case "Personal":
+				return personal, nil
+			default:
+				return nil, errors.New("unexpected account " + acc.Name)
+			}
+		}},
+		Transfer: stubTransfer{CopyAcrossFn: func(s, d mailclient.MailClient, ids []email.ID, dest label.Folder) ([]email.ID, int, error) {
+			*calls = append(*calls, acrossCall{
+				src: string(s.Config().SelectedAccount), dst: string(d.Config().SelectedAccount),
+				dest: dest.String(), ids: ids,
+			})
+			return ids, 0, nil
+		}},
+	}
+	m := newTuiModel(src, "INBOX", bk)
+	m.cfg = src.Cfg
+	m.width, m.height = 100, 30
+	m.rawEmails = []email.Email{{ID: "msg-1", Subject: "Hello", Account: selected, EmailDate: time.Now()}}
+	m.rebuildVisibleEmails()
+	m.eIdx = 0
+	m.selectedID = "msg-1"
+	return m, calls
+}
+
+func TestSpamMenu_ListsOtherWritableInboxesOnly(t *testing.T) {
+	accounts := []cfg_acc.AccountConfig{
+		{Name: "Main", Type: "gmail"},
+		{Name: "Work", Type: "gmail", DisplayName: "Work Mail"},
+		{Name: "ArchiveMbox", Type: "mbox", Path: "/nonexistent"},
+		{Name: "Locked", Type: "gmail", ReadOnly: true},
+		{Name: "Personal", Type: "jmap"},
+	}
+	m, _ := setupCopyMenuFixture(t, accounts, "Main")
+	targets := func() string {
+		var got []string
+		for _, it := range m.copyTargetItems() {
+			got = append(got, it.label)
+		}
+		return strings.Join(got, "|")
+	}
+	if got, want := targets(), "Work Mail Inbox|Personal Inbox"; got != want {
+		t.Fatalf("copy targets = %v, want %v", got, want)
+	}
+	// The first page holds one entry for them all, never one per account.
+	var chooser int
+	for _, it := range m.spamMenuItems() {
+		switch it.kind {
+		case spamMenuKindCopyChooser:
+			chooser++
+		case spamMenuKindCopyToInbox, spamMenuKindCopyToOwnInbox:
+			t.Errorf("first page lists a target: %q", it.label)
+		}
+	}
+	if chooser != 1 {
+		t.Errorf("first page has %d copy entries, want 1", chooser)
+	}
+
+	// Unified inbox uses the selected message's own account.
+	m.currentF = UnifiedInboxFolder
+	m.rawEmails[0].Account = "Work"
+	m.rebuildVisibleEmails()
+	if got, want := targets(), "Main Inbox|Personal Inbox"; got != want {
+		t.Fatalf("unified copy targets = %v, want %v", got, want)
+	}
+}
+
+// Enter on the copy entry opens the inboxes; Esc there goes back to the
+// actions with the copy entry selected, and Esc again closes.
+func TestSpamMenu_CopyPageOpensAndGoesBack(t *testing.T) {
+	accounts := []cfg_acc.AccountConfig{{Name: "Main", Type: "gmail"}, {Name: "Personal", Type: "jmap"}}
+	m, _ := setupCopyMenuFixture(t, accounts, "Main")
+	press(m, "f5")
+	for range 3 {
+		press(m, "j")
+	}
+	press(m, "enter")
+	if !m.spamMenuOpen || !m.spamMenuCopying || m.spamMenuCursor != 0 {
+		t.Fatalf("open %v copying %v cursor %d", m.spamMenuOpen, m.spamMenuCopying, m.spamMenuCursor)
+	}
+	if screen := ansi.Strip(m.View()); !strings.Contains(screen, "COPY MESSAGE TO INBOX") || !strings.Contains(screen, "Personal Inbox") {
+		t.Errorf("copy page not drawn:\n%s", screen)
+	}
+	press(m, "esc")
+	if !m.spamMenuOpen || m.spamMenuCopying {
+		t.Fatalf("Esc on the copy page: open %v copying %v", m.spamMenuOpen, m.spamMenuCopying)
+	}
+	if it := m.spamMenuItems()[m.spamMenuCursor]; it.kind != spamMenuKindCopyChooser {
+		t.Errorf("back on %q, want the copy entry", it.label)
+	}
+	press(m, "esc")
+	if m.spamMenuOpen {
+		t.Error("second Esc left the menu open")
+	}
+	press(m, "f5")
+	if m.spamMenuCopying {
+		t.Error("reopening F5 showed the copy page")
+	}
+}
+
+func TestSpamMenu_CopyToAccountInbox(t *testing.T) {
+	accounts := []cfg_acc.AccountConfig{
+		{Name: "Main", Type: "gmail"},
+		{Name: "Personal", Type: "jmap", DisplayName: "Personal"},
+	}
+	m, calls := setupCopyMenuFixture(t, accounts, "Main")
+	press(m, "f5")
+	for range 3 {
+		press(m, "j")
+	}
+	press(m, "enter") // the copy entry opens the inboxes; Personal is first
+	cmd := press(m, "enter")
+	if m.showLoad != loadCopyingAccount || !m.loadIsMutation() {
+		t.Fatalf("busy = %q; want loadCopyingAccount", m.showLoad)
+	}
+	if cmd == nil {
+		t.Fatal("expected copy command")
+	}
+	_, _ = m.Update(cmd())
+	if len(*calls) != 1 {
+		t.Fatalf("CopyAcross calls = %+v; want 1", *calls)
+	}
+	c := (*calls)[0]
+	if c.src != "Main" || c.dst != "Personal" || c.dest != "Inbox" || len(c.ids) != 1 || c.ids[0] != "msg-1" {
+		t.Errorf("CopyAcross(%+v) unexpected", c)
+	}
+	if m.showLoad != "" || m.showError || len(m.emails) != 1 {
+		t.Fatalf("after copy: load=%q err=%v emails=%d", m.showLoad, m.err, len(m.emails))
+	}
+	// The outcome must be on screen: it used to go to saveStatus, which the
+	// list never draws, so a copy that landed looked like nothing happened.
+	if screen := ansi.Strip(m.View()); !strings.Contains(screen, "Copied message to Personal Inbox") {
+		t.Errorf("copy confirmation not drawn; screen:\n%s", screen)
+	}
+
+	m.handleAccountCopyDone(accountCopyDoneMsg{dest: "Personal Inbox", existed: 1})
+	if screen := ansi.Strip(m.View()); !strings.Contains(screen, "Already in Personal Inbox; nothing copied") {
+		t.Errorf("duplicate notice not drawn; screen:\n%s", screen)
+	}
+}
+
+func TestSpamMenu_CopyFromMboxAndRefusals(t *testing.T) {
+	accounts := []cfg_acc.AccountConfig{
+		{Name: "Local", Type: "mbox", Path: "/nonexistent", ReadOnly: true},
+		{Name: "Work", Type: "gmail"},
+	}
+	m, calls := setupCopyMenuFixture(t, accounts, "Local")
+	m.client.(*mailclient.MockMailClient).BackendTypeVal = "mbox"
+
+	press(m, "f5")
+	for range 3 {
+		press(m, "j")
+	}
+	press(m, "enter") // the copy entry opens the inboxes; Work is first
+	cmd := press(m, "enter")
+	if cmd == nil {
+		t.Fatal("copying from a read-only mbox source to a writable account must succeed")
+	}
+	_, _ = m.Update(cmd())
+	if len(*calls) != 1 || m.showError {
+		t.Fatalf("copy from mbox: calls=%+v err=%v", *calls, m.err)
+	}
+
+	m.cfg.ReadOnly = true
+	_, _ = m.copyCurrentToAccountInbox("Work")
+	if len(*calls) != 1 {
+		t.Errorf("global --read-only: calls=%d", len(*calls))
+	}
+	assertReadOnlyNotice(t, m, "Simulated: would copy 1 to Work Inbox — nothing changed")
+
+	m.cfg.ReadOnly = false
+	m.cfg.DryRun = true
+	m.showError = false
+	m.notice = ""
+	_, _ = m.copyCurrentToAccountInbox("Work")
+	if len(*calls) != 1 {
+		t.Errorf("--dry-run: calls=%d", len(*calls))
+	}
+	assertReadOnlyNotice(t, m, "Simulated: would copy 1 to Work Inbox — nothing changed")
 }

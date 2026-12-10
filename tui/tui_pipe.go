@@ -24,8 +24,15 @@ type pipeFinishedMsg struct {
 }
 
 func (m *tuiModel) kPipePrompt(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if cmdStr, ok := m.kPromptLine(k, &m.pipeCommand, &m.inPipePrompt); ok {
-		return m.startPipeAction(cmdStr)
+	return m.kLinePromptSubmit(k, &m.pipeCommand, &m.inPipePrompt, m.startPipeAction)
+}
+
+// kLinePromptSubmit gives k to a one-line prompt and, when it is
+// submitted, runs onSubmit with its text: the shape every prompt that
+// acts on Enter shares.
+func (m *tuiModel) kLinePromptSubmit(k tea.KeyMsg, query *string, active *bool, onSubmit func(string) (tea.Model, tea.Cmd)) (tea.Model, tea.Cmd) {
+	if text, ok := m.kPromptLine(k, query, active); ok {
+		return onSubmit(text)
 	}
 	return m, nil
 }
@@ -49,7 +56,7 @@ func (m *tuiModel) kPromptLine(k tea.KeyMsg, query *string, active *bool) (strin
 		return q, true
 	case k.Type == tea.KeyBackspace || s == "backspace" || s == "ctrl+h":
 		if len(*query) > 0 {
-			*query = (*query)[:len(*query)-1]
+			*query = dropLastRune(*query)
 		}
 	case k.Type == tea.KeySpace:
 		*query += " "

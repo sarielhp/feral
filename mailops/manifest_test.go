@@ -32,7 +32,7 @@ func manifestFixture(t *testing.T, typ string) (cfg_acc.AccountConfig, *cfg_g.Co
 // account's type and what the cache holds.
 func TestNewMailClientRecordsManifest(t *testing.T) {
 	for typ, want := range map[string]meta.IDScheme{
-		"gmail": meta.SchemeGmail, "jmap": meta.SchemeJMAP, "Outlook": meta.SchemeGraphDefault,
+		"gmail": meta.SchemeGmail, "jmap": meta.SchemeJMAP, "Outlook": meta.SchemeGraphDefault, "imap": meta.SchemeIMAPUID,
 	} {
 		acc, cfg, acct := manifestFixture(t, typ)
 		if _, err := NewMailClient(acc, cfg, report.Discard()); err != nil {
@@ -48,9 +48,9 @@ func TestNewMailClientRecordsManifest(t *testing.T) {
 // The forward guard, at the one place every client is built: a cache a newer
 // build reshaped is refused, under --read-only too.
 func TestNewMailClientRefusesNewerCache(t *testing.T) {
-	for _, typ := range []string{"gmail", "jmap", "outlook"} {
+	for _, typ := range []string{"gmail", "jmap", "outlook", "imap"} {
 		acc, cfg, acct := manifestFixture(t, typ)
-		scheme := map[string]meta.IDScheme{"gmail": meta.SchemeGmail, "jmap": meta.SchemeJMAP, "outlook": meta.SchemeGraphImmutable}[typ]
+		scheme := map[string]meta.IDScheme{"gmail": meta.SchemeGmail, "jmap": meta.SchemeJMAP, "outlook": meta.SchemeGraphImmutable, "imap": meta.SchemeIMAPUID}[typ]
 		if err := meta.Write(acct, meta.Manifest{Version: meta.CurrentVersion + 1, Backend: typ, IDScheme: scheme, WrittenBy: "9.9.9"}); err != nil {
 			t.Fatal(err)
 		}

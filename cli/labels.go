@@ -188,8 +188,9 @@ func labelsRenameCmd(session *Session) clihelp.Command {
 			updateRuleLabels(session.out(), targetAcc, oldName, newName)
 			// Under --read-only the rename above was simulated, so the rules
 			// keep pointing at the label as it is. Saving them used to leave
-			// every rule aimed at a label that did not exist.
-			if session.Config.ReadOnly {
+			// every rule aimed at a label that did not exist. An account's
+			// own read_only counts the same way: its rename is simulated too.
+			if session.Config.ReadOnly || mailclient.Refuses(client) {
 				fmt.Fprintln(session.out(), "[DRY-RUN] rules not saved: the label was not renamed")
 				return nil
 			}
@@ -428,6 +429,10 @@ func labelsCreateCmd(session *Session) clihelp.Command {
 
 			if err := client.EnsureLabelExists(folder); err != nil {
 				return err
+			}
+			if mailclient.Refuses(client) {
+				fmt.Fprintf(session.errOut(), "%s Would create label %q\n", app.PrefixInfo, targetLabel)
+				return nil
 			}
 			fmt.Fprintf(session.errOut(), "%s Successfully created label %q\n", app.PrefixSuccess, targetLabel)
 			return nil

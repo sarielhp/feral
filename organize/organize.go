@@ -49,7 +49,7 @@ func All(rep report.Reporter, config *cfg_g.Config, client interface {
 			rep.Infof("No messages found in label %s.\n", matchedLabel)
 			continue
 		}
-		if config.ReadOnly {
+		if config.ReadOnly || mailclient.ClientRefuses(client) {
 			rep.Printf("[DRY-RUN] Would archive %d message(s) to %s\n", len(messageIDs), target)
 			continue
 		}
@@ -71,8 +71,8 @@ func archiveTargetName(client interface {
 	mailclient.BackendInfo
 	mailclient.ConfigProvider
 }) (string, error) {
-	if client.BackendType() == "gmail" {
-		return "Archive", nil
+	if name := client.Capabilities().WellKnownFolders.Archive; name != "" {
+		return name, nil
 	}
 	labels, err := client.GetMatchingLabels("")
 	if err != nil {
@@ -152,21 +152,22 @@ func draftsTargetName(client interface {
 	mailclient.LabelReader
 	mailclient.BackendInfo
 }) (string, error) {
-	if client.BackendType() == "gmail" {
-		return "DRAFTS", nil
+	if name := client.Capabilities().WellKnownFolders.Drafts; name != "" {
+		return name, nil
 	}
 	labels, err := client.GetMatchingLabels("")
-	if err == nil {
-		for _, l := range labels {
-			if strings.EqualFold(l, "drafts") || strings.EqualFold(l, "draft") {
-				return l, nil
-			}
+	if err != nil {
+		return "", err
+	}
+	for _, l := range labels {
+		if strings.EqualFold(l, "drafts") || strings.EqualFold(l, "draft") {
+			return l, nil
 		}
-		for _, l := range labels {
-			lower := strings.ToLower(l)
-			if strings.HasSuffix(lower, "/drafts") || strings.HasSuffix(lower, "/draft") {
-				return l, nil
-			}
+	}
+	for _, l := range labels {
+		lower := strings.ToLower(l)
+		if strings.HasSuffix(lower, "/drafts") || strings.HasSuffix(lower, "/draft") {
+			return l, nil
 		}
 	}
 	return "Drafts", nil
@@ -176,21 +177,22 @@ func sentTargetName(client interface {
 	mailclient.LabelReader
 	mailclient.BackendInfo
 }) (string, error) {
-	if client.BackendType() == "gmail" {
-		return "SENT", nil
+	if name := client.Capabilities().WellKnownFolders.Sent; name != "" {
+		return name, nil
 	}
 	labels, err := client.GetMatchingLabels("")
-	if err == nil {
-		for _, l := range labels {
-			if strings.EqualFold(l, "sent") || strings.EqualFold(l, "sent items") || strings.EqualFold(l, "sent messages") {
-				return l, nil
-			}
+	if err != nil {
+		return "", err
+	}
+	for _, l := range labels {
+		if strings.EqualFold(l, "sent") || strings.EqualFold(l, "sent items") || strings.EqualFold(l, "sent messages") {
+			return l, nil
 		}
-		for _, l := range labels {
-			lower := strings.ToLower(l)
-			if strings.HasSuffix(lower, "/sent") || strings.HasSuffix(lower, "/sent items") || strings.HasSuffix(lower, "/sent messages") {
-				return l, nil
-			}
+	}
+	for _, l := range labels {
+		lower := strings.ToLower(l)
+		if strings.HasSuffix(lower, "/sent") || strings.HasSuffix(lower, "/sent items") || strings.HasSuffix(lower, "/sent messages") {
+			return l, nil
 		}
 	}
 	return "Sent", nil
@@ -209,11 +211,14 @@ func ArchiveByID(rep report.Reporter, config *cfg_g.Config, client interface {
 		return err
 	}
 
-	if config.ReadOnly {
+	if config.ReadOnly || mailclient.ClientRefuses(client) {
 		rep.Printf("[DRY-RUN] Would archive message %s to %s\n", targetID, target)
 		return nil
 	}
 
+	// The cache found the message under its folder-index key; the server
+	// knows the folder by its own spelling.
+	folderName = folderindex.SourceName(client, folderName)
 	rep.Infof("Moving message %s (%s) to %s on server...\n", targetID, msgID, target)
 	if err := client.MoveEmail([]email.ID{msgID}, label.FromServer(folderName), target); err != nil {
 		return fmt.Errorf("failed to move message: %w", err)
@@ -264,21 +269,22 @@ func ResolveDraftsTarget(client interface {
 }
 
 // ResolveSpamTarget names the folder ReportSpam files a message into, as each
-// backend's ReportSpam names it: Gmail's SPAM label (the configured
+// backend's ReportSpam names it. A backend that fixes that folder declares
+// it as a well-known name -- Gmail's SPAM label (the configured
 // "[Gmail]/Spam" is not a label the API resolves), Outlook's "Junk Email",
-// which its ReportSpam uses whatever is configured, and otherwise the
-// account's spam folder or "Spam". An mbox account has none.
+// which its ReportSpam uses whatever is configured -- and otherwise the
+// account's spam folder or "Spam" is used. An account with a single folder
+// has none.
 func ResolveSpamTarget(client interface {
 	mailclient.BackendInfo
 	mailclient.ConfigProvider
 }) (label.Folder, error) {
-	switch client.BackendType() {
-	case "gmail":
-		return label.FromServer("SPAM"), nil
-	case "outlook":
-		return label.FromServer("Junk Email"), nil
-	case "mbox":
+	caps := client.Capabilities()
+	if caps.SingleFolder {
 		return label.Folder{}, errors.New("an mbox account has no spam folder")
+	}
+	if name := caps.WellKnownFolders.Spam; name != "" {
+		return label.FromServer(name), nil
 	}
 	if cfg := client.Config(); cfg != nil && cfg.SpamFolder != "" {
 		return label.FromServer(cfg.SpamFolder), nil
@@ -299,22 +305,6 @@ func ResolveSentTarget(client interface {
 	return label.FromServer(name), nil
 }
 
-// isGmailAuthoredName reports whether a Gmail folder name is Sent or Drafts.
-// The API calls them SENT and DRAFT, but a cached index or a typed reference
-// can carry the IMAP spellings the backend also resolves: "Sent Mail",
-// "[Gmail]/Sent Mail", "[Google Mail]/Drafts".
-func isGmailAuthoredName(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	for _, prefix := range []string{"[gmail]/", "[google mail]/"} {
-		lower = strings.TrimPrefix(lower, prefix)
-	}
-	switch lower {
-	case "sent", "sent mail", "draft", "drafts":
-		return true
-	}
-	return false
-}
-
 // IsAuthoredFolder reports whether folder holds mail the account's owner wrote
 // -- its Sent or Drafts folder -- which no spam or political verdict applies
 // to. Deciding by folder rather than by sender is deliberate: spam routinely
@@ -328,8 +318,12 @@ func IsAuthoredFolder(client interface {
 	if strings.EqualFold(name, "inbox") || strings.EqualFold(name, "trash") || strings.EqualFold(name, "spam") {
 		return false
 	}
-	if client.BackendType() == "gmail" {
-		return isGmailAuthoredName(name)
+	// A backend that recognises its Sent/Drafts spellings from the name
+	// alone declares them all; the answer is then name-only, with no
+	// listing to consult. Others are found by their resolved targets.
+	caps := client.Capabilities()
+	if len(caps.AuthoredFolderNames) > 0 {
+		return caps.IsAuthoredFolderName(name)
 	}
 	if sent, err := sentTargetName(client); err == nil && strings.EqualFold(sent, name) {
 		return true

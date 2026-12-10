@@ -130,6 +130,9 @@ func (c *client) FetchLatestAccountEmails(limit int) ([]cfg_acc.MessageFolderRef
 	if err := c.newMessageStore().Prefetch(idStrings); err != nil {
 		slog.Warn("some recent messages could not be downloaded", slog.Any("error", err))
 	}
+	if err := syncJMAPFlaggedState(cacheDir, emailList); err != nil {
+		slog.Warn("flagged state not synced after JMAP account listing", slog.Any("error", err))
+	}
 
 	return buildAccountFolderRefs(emailList, idToName), nil
 }

@@ -106,14 +106,18 @@ func TestReadToggleRefusedInReadOnlyMode(t *testing.T) {
 	m := readToggleFixture(t)
 	m.client.Config().ReadOnly = true
 
-	for _, key := range []rune{'N', 'x'} {
-		mMod, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+	for _, tc := range []struct {
+		key  rune
+		want string
+	}{
+		{'N', "Simulated: would mark read 1 message — nothing changed"},
+		{'x', "Simulated: would mark read 2 messages — nothing changed"},
+	} {
+		mMod, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.key}})
 		tm := mMod.(*tuiModel)
 		if cmd != nil {
-			t.Errorf("%q must not dispatch in read-only mode", key)
+			t.Errorf("%q must not dispatch in read-only mode", tc.key)
 		}
-		if tm.err == nil || !strings.Contains(tm.err.Error(), "Read-Only Mode") {
-			t.Errorf("%q must report the read-only refusal, got %v", key, tm.err)
-		}
+		assertReadOnlyNotice(t, tm, tc.want)
 	}
 }

@@ -83,6 +83,7 @@ func Repair(account cachedir.Account, fix bool) (RepairReport, error) {
 	dc.m = repaired
 	dc.path = binP
 	dc.loaded = true
+	dc.loadErr = nil
 	dc.entries = int64(len(repaired))
 	if fi, err := os.Stat(binP); err == nil {
 		dc.lastMod = fi.ModTime()

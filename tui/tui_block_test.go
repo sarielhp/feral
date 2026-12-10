@@ -116,9 +116,7 @@ func TestBlockModal_ReadOnly(t *testing.T) {
 	if m.blockModalOpen {
 		t.Errorf("block modal must not open in read-only mode")
 	}
-	if !m.showError {
-		t.Errorf("expected showError=true in read-only mode")
-	}
+	assertReadOnlyNotice(t, m, "Simulated: would block the sender of 1 message — nothing changed")
 }
 
 func TestRenderBlockDialog(t *testing.T) {

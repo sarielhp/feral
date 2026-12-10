@@ -89,10 +89,13 @@ func (f failure) Error() string {
 		email.ComputeShortID(f.entry.ID), f.entry.Account, f.entry.Subject, f.err)
 }
 
+func (f failure) Unwrap() error { return f.err }
+
 func (w *Waker) wake(ctx context.Context, entries []Entry) ([]Entry, []failure, error) {
 	clients := map[string]WakeClient{}
 	var woken []Entry
 	var failures []failure
+	var removeErrs []error
 	for _, e := range entries {
 		if ctx.Err() != nil {
 			break
@@ -104,13 +107,13 @@ func (w *Waker) wake(ctx context.Context, entries []Entry) ([]Entry, []failure, 
 		// The message is back. A record that cannot be updated would wake
 		// it again next time, which marks it unread once more and moves it
 		// to where it already is: harmless, but worth saying.
-		if err := Remove(w.Root, e.Account, e.ID); err != nil {
-			return woken, failures, fmt.Errorf("woke %s but could not update the snooze record: %w",
-				email.ComputeShortID(e.ID), err)
+		if err := RemoveIfUntil(w.Root, e.Account, e.ID, e.Until); err != nil {
+			removeErrs = append(removeErrs, fmt.Errorf("woke %s but could not update the snooze record: %w",
+				email.ComputeShortID(e.ID), err))
 		}
 		woken = append(woken, e)
 	}
-	return woken, failures, nil
+	return woken, failures, errors.Join(append(removeErrs, ctx.Err())...)
 }
 
 // wakeOne marks the message unread and moves it to the inbox -- in that
@@ -122,7 +125,7 @@ func (w *Waker) wakeOne(e Entry, clients map[string]WakeClient) error {
 		return err
 	}
 	cfg := client.Config()
-	if cfg != nil && (cfg.ReadOnly || cfg.DryRun) {
+	if (cfg != nil && (cfg.ReadOnly || cfg.DryRun)) || mailclient.ClientRefuses(client) {
 		return errors.New("the account is read-only")
 	}
 	ids := []email.ID{e.ID}

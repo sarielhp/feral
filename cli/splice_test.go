@@ -307,7 +307,10 @@ func TestSpliceAccountIndexed(t *testing.T) {
 	if mockClient2.DownloadedIDs == nil {
 		mockClient2.DownloadedIDs = make(map[string][]email.ID)
 	}
-	mockClient2.DownloadedIDs["keep/2026/01/wuna-2026-01"] = []email.ID{"msg101"}
+	if storeErr := msg.Store(cachedir.At(acc2Dir), "dest101", []byte("Date: Mon, 2 Jan 2026 15:04:05 -0700\nFrom: test@example.com\nSubject: Test Email\n\nbody"), time.Date(2026, 1, 2, 15, 4, 5, 0, time.UTC)); storeErr != nil {
+		t.Fatalf("failed to store dest101: %v", storeErr)
+	}
+	mockClient2.DownloadedIDs["keep/2026/01/wuna-2026-01"] = []email.ID{"dest101"}
 
 	err = cliApp.Execute([]string{"label", "sort", "%acc1:wuna", "-F", "%acc2:wuna", "--move"})
 	if err != nil {

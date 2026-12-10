@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/report"
 )
@@ -29,6 +30,22 @@ func TestDoctorRefusesToMutateUnderReadOnlyAndDryRun(t *testing.T) {
 			name:     "dry-run implies read-only, and is the name reported",
 			config:   &cfg_g.Config{ReadOnly: true, DryRun: true},
 			wantFlag: "--dry-run",
+		},
+		{
+			name: "selected account is read-only",
+			config: &cfg_g.Config{
+				SelectedAccount: "work",
+				Accounts:        []cfg_acc.AccountConfig{{Name: "work", Type: "gmail", ReadOnly: true}},
+			},
+			wantFlag: "read-only",
+		},
+		{
+			name: "selected imap account refuses changes by construction",
+			config: &cfg_g.Config{
+				SelectedAccount: "work",
+				Accounts:        []cfg_acc.AccountConfig{{Name: "work", Type: "imap"}},
+			},
+			wantFlag: "read-only",
 		},
 	}
 

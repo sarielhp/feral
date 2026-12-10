@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -56,6 +57,10 @@ type bgCheckDoneMsg struct {
 
 type errMsg struct {
 	err error
+	// id is the message whose single-message action failed, when the
+	// failure belongs to one: its row was ghosted pending at the key, so
+	// the handler clears the mark and reloads the folder it stayed in.
+	id email.ID
 }
 
 type foldersLoadedMsg struct {
@@ -83,7 +88,11 @@ type emailsLoadedMsg struct {
 }
 
 type detailMsg struct {
+	// id is the message this load was asked for: a reply that lands
+	// after the cursor has moved on names another message and is dropped.
+	id          email.ID
 	headers     string
+	fields      []email.HeaderField
 	body        string
 	attachments []email.Attachment
 	crypto      *email.CryptoStatus
@@ -159,46 +168,62 @@ func (m *tuiModel) removePending(id email.ID) {
 	delete(m.pendingEmails, id)
 }
 
+// clearPending drops the pending marks of a finished bulk action: every id
+// it attempted, accepted or refused, is no longer in flight.
+func (m *tuiModel) clearPending(ids []email.ID) {
+	for _, id := range ids {
+		m.removePending(id)
+	}
+}
+
 type tuiModel struct {
-	mode             int
-	folders          []label.Item
-	emails           []email.Email
-	rawEmails        []email.Email
-	expandedThreads  map[threadKey]bool
-	lastSaveDir      string // where the last save dialog of this session saved, offered as a jump
-	eIdx             int
-	tree             []*label.TreeNode
-	entries          []label.TreeEntry
-	cursor           int
-	currentF         string
-	treeOpen         bool
-	showHelp         bool
-	showLoad         string
-	loadEscNoted     bool // Esc was pressed over a load that cannot be canceled
-	vp               viewport.Model
-	done             bool
-	width            int
-	height           int
-	lpr              string
-	selectedID       email.ID
-	client           mailclient.MailClient
-	pendingEmails    map[email.ID]pendingOpType
-	detailH          string
-	detail           string
-	detailCrypto     *email.CryptoStatus
-	selectedRow      render.ColoredString
-	detailVpDirty    bool
-	theme            *render.ThemeManager
-	lastTime         time.Time
-	lastCheckTime    time.Time
-	lastActivityTime time.Time
-	bgCheckingMail   bool
+	mode               int
+	folders            []label.Item
+	emails             []email.Email
+	rawEmails          []email.Email
+	expandedThreads    map[threadKey]bool
+	detachedIDs        map[email.ID]bool
+	attachedIDs        map[email.ID]bool
+	detachedThreadRoot map[email.ID]threadKey
+	lastSaveDir        string // where the last save dialog of this session saved, offered as a jump
+	eIdx               int
+	tree               []*label.TreeNode
+	entries            []label.TreeEntry
+	cursor             int
+	currentF           string
+	treeOpen           bool
+	showHelp           bool
+	showLoad           string
+	loadEscNoted       bool // Esc was pressed over a load that cannot be canceled
+	vp                 viewport.Model
+	done               bool
+	width              int
+	height             int
+	lpr                string
+	selectedID         email.ID
+	client             mailclient.MailClient
+	pendingEmails      map[email.ID]pendingOpType
+	detailH            string
+	detailFields       []email.HeaderField // the open message's headers in order; nil when detailH says why it could not be read
+	headerLevel        headerLevel
+	detail             string
+	detailCrypto       *email.CryptoStatus
+	selectedRow        render.ColoredString
+	detailVpDirty      bool
+	theme              *render.ThemeManager
+	lastTime           time.Time
+	lastCheckTime      time.Time
+	lastActivityTime   time.Time
+	bgCheckingMail     bool
 	// relay is the state of the relay-account check; see tui_relay.go.
-	relay              relayState
-	folderSearch       string
-	inFolderSearch     bool
-	inSearch           bool
-	searchQuery        string
+	relay          relayState
+	folderSearch   string
+	inFolderSearch bool
+	inSearch       bool
+	searchQuery    string
+	// rowsBeforeFilter is how many rows the list filter was applied to:
+	// the header's "X of Y shown" denominator while a filter is active.
+	rowsBeforeFilter   int
 	fuzzySearch        bool
 	fuzzyGlobal        bool
 	savedRawEmails     []email.Email
@@ -216,26 +241,35 @@ type tuiModel struct {
 	remoteSearchQuery  string
 	remoteSearchLimit  int  // limit the search view was fetched with
 	remoteSearchMore   bool // the search view filled its limit
-	splitPreview       bool
-	indexStart         int
-	err                error
-	globalFolders      []label.Item
-	globalTree         []*label.TreeNode
-	showGlobalTree     bool
-	folderJustChanged  bool
-	isRead             map[email.ID]bool
-	isReplied          map[email.ID]bool
-	flagGen            uint64                // counts the read and replied marks made here
-	flagEdits          map[email.ID]flagEdit // marks a load in flight may not have seen
-	bk                 *Backend
-	rep                report.Reporter
-	showError          bool
-	showDiag           bool
-	diagVp             viewport.Model
-	attachments        []email.Attachment
-	attachmentDrawer   bool
-	attCursor          int
-	saveStatus         string
+	// convCancel cancels the conversation build in flight (V), and
+	// convGen counts builds so a reply landing after Esc -- which bumps
+	// the generation -- is told apart from the build on screen.
+	convCancel context.CancelFunc
+	convGen    uint64
+	// convWarning is a finished conversation's server warning, carried
+	// across the async open of its saved set so the loaded view's
+	// status line shows it instead of the plain message count.
+	convWarning       string
+	splitPreview      bool
+	indexStart        int
+	err               error
+	globalFolders     []label.Item
+	globalTree        []*label.TreeNode
+	showGlobalTree    bool
+	folderJustChanged bool
+	isRead            map[email.ID]bool
+	isReplied         map[email.ID]bool
+	flagGen           uint64                // counts the read and replied marks made here
+	flagEdits         map[email.ID]flagEdit // marks a load in flight may not have seen
+	bk                *Backend
+	rep               report.Reporter
+	showError         bool
+	showDiag          bool
+	diagVp            viewport.Model
+	attachments       []email.Attachment
+	attachmentDrawer  bool
+	attCursor         int
+	saveStatus        string
 	// exitNotice is printed once the program has exited, for an exit that
 	// saved a draft: where the local copy is and whether the upload landed.
 	exitNotice string
@@ -249,13 +283,26 @@ type tuiModel struct {
 	contactPick *contactPicker
 	// aliasView is the open aliases browser (F6), over any screen.
 	aliasView *aliasBrowser
-	// The help tree's state: helpSection indexes helpSections, with -1 the
-	// section menu; helpCursor is the menu's row, helpScroll the page's first
-	// body line, and helpDirect marks a page its screen opened (Esc closes).
-	helpSection int
-	helpCursor  int
-	helpScroll  int
-	helpDirect  bool
+	// The help tree's state: helpSection indexes helpScreens, with -1 the
+	// topics menu; helpCursor is the menu's row or, on a screen, the
+	// selected line of the hierarchy (a group header or an entry);
+	// helpScroll is the first body line shown, helpDirect marks a screen
+	// its own screen opened, helpOrigin is the screen help was opened on
+	// (the only one whose actions run from help), helpFolded holds the
+	// folded groups by screen|group, and helpNotice says why the last
+	// Enter could not run what it pointed at.
+	helpSection   int
+	helpCursor    int
+	helpScroll    int
+	helpDirect    bool
+	helpOrigin    int
+	helpOriginSet bool
+	helpFolded    map[string]bool
+	helpNotice    string
+	// helpConfirm is a pending run-from-help confirmation (see
+	// tui_help_confirm.go): set between Enter on a message action
+	// in help and the `y` that runs it, cleared by any other key.
+	helpConfirm *helpConfirmState
 	// helpFind is the search typed into whichever help screen is open.
 	helpFind helpQuery
 	// keyMap is the keys of the list and the message view, from keys.json;
@@ -268,12 +315,14 @@ type tuiModel struct {
 	notice     string
 	noticeTime time.Time
 	menuOpen   bool
+	menuIndex  int
 	menuCursor int
-	menuItems  []string
 	// spamMenuOpen is the F5 spam dialog in the index view; spamMenuCursor is
-	// its selection.
+	// its selection. spamMenuCopying shows its second page, the inboxes the
+	// message can be copied into, in place of the actions.
 	spamMenuOpen       bool
 	spamMenuCursor     int
+	spamMenuCopying    bool
 	accountOverlayOpen bool
 	accountCursor      int
 	// virtualBrowserOpen is the F7 dialog listing the account's saved result
@@ -317,9 +366,6 @@ type tuiModel struct {
 	fileBrowserOpen    bool
 	fileBrowser        filebrowser.Model
 	pendingSaveAtt     email.Attachment
-	// pendingSaveStem is set when the save dialog is saving a whole message
-	// (F2): its name is shortened against the directory finally chosen.
-	pendingSaveStem string
 	// pendingMbox is set between ;x's name prompt and the directory the save
 	// dialog chooses: the tagged set waiting to be written.
 	pendingMbox *pendingMboxExport
@@ -329,11 +375,46 @@ type tuiModel struct {
 	// inMovePrompt is ;a's "account:folder" prompt, moveQuery its text.
 	inMovePrompt bool
 	moveQuery    string
+	// moveCandidates, moveUnavailable, movePickerLoading and
+	// movePickerHighlight are the folder picker's state for the prompt's
+	// life only: loaded off the Update goroutine when it opens, cleared
+	// when it closes. The highlight is -1 for none, else an index into
+	// the filtered candidates. movePickerGen tells a load landing
+	// after the prompt closed (or reopened) from the current one.
+	moveCandidates      []moveCandidate
+	moveUnavailable     []string
+	movePickerLoading   bool
+	movePickerHighlight int
+	movePickerGen       uint64
 	// inSnoozePrompt is H's "until when" prompt, snoozeQuery its text and
 	// snoozeTarget the message it was opened on.
-	inSnoozePrompt            bool
-	snoozeQuery               string
-	snoozeTarget              *snoozeTarget
+	inSnoozePrompt bool
+	snoozeQuery    string
+	snoozeTarget   *snoozeTarget
+	// inFollowupPrompt is Q's "remind me if no reply by" prompt,
+	// followupQuery its text and followupTarget the sent message it was
+	// opened on.
+	inFollowupPrompt bool
+	followupQuery    string
+	followupTarget   *followupTarget
+	// threadCancel cancels the thread summary in flight (Ctrl+T), and
+	// threadGen counts requests so a reply landing after Esc -- which
+	// bumps the generation -- is told apart from the one on screen.
+	threadCancel context.CancelFunc
+	threadGen    uint64
+	// inReplyDraftPrompt is compose's Ctrl+R instruction prompt, its
+	// typed text, and the request in flight behind it: the cancel
+	// func and generation Esc and a late reply are told apart by.
+	inReplyDraftPrompt bool
+	replyDraftQuery    string
+	replyDraftCancel   context.CancelFunc
+	replyDraftGen      uint64
+	// inSendLaterPrompt is compose's Ctrl+Y "send when?" prompt, its typed
+	// text and the error of the last unreadable time, shown in the prompt
+	// itself while it stays open.
+	inSendLaterPrompt         bool
+	sendLaterQuery            string
+	sendLaterErr              string
 	saveNameKind              saveNameKind
 	saveNameQuery             string
 	lastSpammedID             email.ID
@@ -343,6 +424,7 @@ type tuiModel struct {
 	summaryInFlight           bool
 	currentSummarizingID      email.ID
 	waitingUserSummaryID      email.ID
+	meetingWaitID             email.ID
 	savingMessageToFolder     bool
 	savingMessageID           email.ID
 	savingMessageSourceFolder string
@@ -367,6 +449,7 @@ type tuiModel struct {
 	icsEventIdx               int
 	icsCheckStatus            icsCheckStatus
 	blockModalOpen            bool
+	removeConfirm             *removeConfirmation // d or S asking first
 	blockSenderName           string
 	blockSenderEmail          string
 	blockMessageID            email.ID
@@ -403,31 +486,63 @@ type tuiModel struct {
 	frameKind string
 	// summaryShown is the summary as last put in its viewport; see
 	// setupSummaryViewport.
-	summaryShown  string
-	composeOpts   ComposeOptions
-	lockedFolders map[string]bool
+	summaryShown    string
+	diagLastContent string
+	composeOpts     ComposeOptions
+	lockedFolders   map[string]bool
 	// undoStack is the session's undoable actions, the latest last; see
 	// tui_undo.go.
 	undoStack []undoEntry
+	// triageOpen is triage mode (I): the folder's messages one at a time,
+	// over the list whose cursor it shares. triageFolder is the folder it
+	// opened on, for its header; triagePendingID is the message whose
+	// decision is in flight, cleared by its done message. See
+	// tui_triage.go.
+	triageOpen      bool
+	triageFolder    string
+	triagePendingID email.ID
+	// triageAtEnd is set when triage is asked to move past its last
+	// message (or decided its last one away): the header then says
+	// the end of triage and how to leave it, instead of the move
+	// doing nothing. Moving back clears it.
+	triageAtEnd bool
+	// triageRestoreID is a message an undo restored into triage's folder,
+	// named by its done message and consumed by the reload that follows,
+	// which steps triage back onto it.
+	triageRestoreID email.ID
+	// ruleForm is the make-a-rule-from-this-message form (K), open while set;
+	// ruleFolderPicking is its folder tree, over the form, while set. See
+	// tui_rule_form.go.
+	ruleForm          *ruleFormState
+	ruleFolderPicking bool
+	// attFinder is the attachment finder (A), open while set; see
+	// tui_attachment_finder.go.
+	attFinder *attFinderState
+	// screener is the new-sender screener view (;n), open while set; see
+	// tui_screener.go.
+	screener *screenerState
 }
 
 func newTuiModel(cl mailclient.MailClient, lp string, bk *Backend) *tuiModel {
 	// rep is replaced with the program reporter once the TUI is running.
 	m := &tuiModel{
-		mode:             modeIndex,
-		client:           cl,
-		lpr:              lp,
-		theme:            render.NewThemeManager(),
-		expandedThreads:  make(map[threadKey]bool),
-		pendingEmails:    make(map[email.ID]pendingOpType),
-		lockedFolders:    make(map[string]bool),
-		showGlobalTree:   true,
-		bk:               bk,
-		menuItems:        []string{"Move to Spam", "Switch Account", "Exit"},
-		helpSection:      -1, // the section menu
-		lastTime:         time.Now(),
-		lastCheckTime:    time.Now(),
-		lastActivityTime: time.Now(),
+		mode:                modeIndex,
+		client:              cl,
+		lpr:                 lp,
+		theme:               render.NewThemeManager(),
+		expandedThreads:     make(map[threadKey]bool),
+		detachedIDs:         make(map[email.ID]bool),
+		attachedIDs:         make(map[email.ID]bool),
+		detachedThreadRoot:  make(map[email.ID]threadKey),
+		pendingEmails:       make(map[email.ID]pendingOpType),
+		lockedFolders:       make(map[string]bool),
+		showGlobalTree:      true,
+		movePickerHighlight: -1,
+		bk:                  bk,
+		helpSection:         -1, // the section menu
+		lastTime:            time.Now(),
+		lastCheckTime:       time.Now(),
+		lastActivityTime:    time.Now(),
 	}
 	if cl != nil && cl.Config() != nil {
 		m.isRead = cache.LoadReadState(cl.Config().AccountCache)

@@ -2,34 +2,46 @@ package cfg_acc
 
 import (
 	"fmt"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 )
 
 // AccountConfig stores configuration for an individual mail account.
 type AccountConfig struct {
 	// Format is account.json's file format (see fileformat); absent means 1.
-	Format          int      `json:"format,omitempty"`
-	Name            string   `json:"name"`
-	DisplayName     string   `json:"display_name,omitempty"`
-	UserName        string   `json:"user_name,omitempty"`
-	UserEmail       string   `json:"user_email,omitempty"`
-	Type            string   `json:"type"`
-	Username        string   `json:"username"`
-	Password        string   `json:"password"`
-	IMAPHost        string   `json:"imap_host,omitempty"`
-	SessionURL      string   `json:"jmap_session_url,omitempty"`
-	SpamFolder      string   `json:"spam_folder,omitempty"`
-	ReceivedFolder  string   `json:"received_folder,omitempty"`
-	SpamLearn       string   `json:"spam_learn,omitempty"`
-	UnspamLearn     string   `json:"unspam_learn,omitempty"`
-	Aliases         []string `json:"aliases,omitempty"`
-	Whitelist       []string `json:"whitelist,omitempty"`
-	Blacklist       []string `json:"blacklist,omitempty"`
-	Rules           []Rule   `json:"rules,omitempty"`
+	Format         int      `json:"format,omitempty"`
+	Name           string   `json:"name"`
+	DisplayName    string   `json:"display_name,omitempty"`
+	UserName       string   `json:"user_name,omitempty"`
+	UserEmail      string   `json:"user_email,omitempty"`
+	Type           string   `json:"type"`
+	Username       string   `json:"username"`
+	Password       string   `json:"password"`
+	IMAPHost       string   `json:"imap_host,omitempty"`
+	SessionURL     string   `json:"jmap_session_url,omitempty"`
+	SpamFolder     string   `json:"spam_folder,omitempty"`
+	ReceivedFolder string   `json:"received_folder,omitempty"`
+	SpamLearn      string   `json:"spam_learn,omitempty"`
+	UnspamLearn    string   `json:"unspam_learn,omitempty"`
+	Aliases        []string `json:"aliases,omitempty"`
+	Whitelist      []string `json:"whitelist,omitempty"`
+	Blacklist      []string `json:"blacklist,omitempty"`
+	Rules          []Rule   `json:"rules,omitempty"`
+	// ApprovedSenders are the senders the user has approved in the
+	// new-sender screener. Like the whitelist above they have a file of
+	// their own (approved_senders.json, which cfg_g loads, saves and
+	// syncs); unlike it they buy no bypass of the spam checks, and only
+	// the screener reads them.
+	ApprovedSenders []string `json:"approved_senders,omitempty"`
+	// Screener turns on the new-sender screener for this account: mail
+	// from a sender feral does not know waits in the Screener folder for
+	// review instead of landing in the inbox.
+	Screener        bool     `json:"screener,omitempty"`
 	CalendarManager bool     `json:"calendar_manager,omitempty"`
 	AccountType     string   `json:"account_type,omitempty"`
 	ReadOnly        bool     `json:"read_only,omitempty"`
@@ -63,6 +75,17 @@ type AccountConfig struct {
 // server.
 func (acc AccountConfig) IsMbox() bool {
 	return strings.EqualFold(acc.Type, "mbox")
+}
+
+// RefusesChanges reports whether this account refuses server changes: its
+// own read_only is set, or its type is read-only by construction (imap).
+// It is the one definition of that rule; the factory mirrors it into the
+// per-account config and the read-only decorator, and every config-side
+// refusal check -- a session that has no client to ask, a watcher that
+// must not archive, the doctor diagnostic that builds its own service --
+// asks it here instead of spelling the rule out again.
+func (acc AccountConfig) RefusesChanges() bool {
+	return acc.ReadOnly || strings.EqualFold(acc.Type, "imap")
 }
 
 // MboxPath is the account's mbox file as an absolute path, with a leading ~/
@@ -150,6 +173,23 @@ func (acc AccountConfig) GetSendAddress() string {
 	return acc.Username
 }
 
+// CheckSendAddress refuses an account whose send address is not an email
+// address: no user_email, and a username that is not an address (a login
+// such as "sarielhp", say). Such an account used to be sent from anyway
+// and refused by the server -- Graph answered 403 ErrorSendAsDenied --
+// after feral had made the request; refusing here, where the From address
+// is resolved for every backend, names the fix instead.
+func (acc AccountConfig) CheckSendAddress() error {
+	addr := strings.TrimSpace(acc.GetSendAddress())
+	if addr == "" {
+		return fmt.Errorf("account %s has no email address to send from: set one with `feral account user-email %s <addr>`", acc.Name, acc.Name)
+	}
+	if parsed, err := mail.ParseAddress(addr); err != nil || parsed.Address != addr {
+		return fmt.Errorf("account %s: send address %q is not an email address: set one with `feral account user-email %s <addr>`", acc.Name, addr, acc.Name)
+	}
+	return nil
+}
+
 // MatchesName returns true if name matches the account's Name, DisplayName, Type, or any of its Aliases (case-insensitive).
 func (acc AccountConfig) MatchesName(name string) bool {
 	if strings.EqualFold(acc.Name, name) {
@@ -175,29 +215,61 @@ type Item = label.Item
 // MessageFolderRef is an alias for label.MessageFolderRef.
 type MessageFolderRef = label.MessageFolderRef
 
-// Rule defines a custom labeling and routing rule.
+// Rule defines a custom labeling and routing rule. Exactly one criterion is
+// set: Sender, Subject, or List (a mailing list's List-Id, stored in the
+// normalized form email.ParseListID returns).
 type Rule struct {
 	Sender   string `json:"sender,omitempty"`
 	Subject  string `json:"subject,omitempty"`
+	List     string `json:"list,omitempty"`
 	Label    string `json:"label"`
 	Exported bool   `json:"exported"`
 	Internal bool   `json:"internal,omitempty"`
 }
 
-// MatchRules searches a slice of rules for a match against the given sender and subject,
-// returning a pointer to the matching rule or nil if none match.
-func MatchRules(rules []Rule, sender, subject string) *Rule {
-	cleanSender := strings.ToLower(strings.TrimSpace(sender))
-	cleanSubject := strings.ToLower(strings.TrimSpace(subject))
+// RuleInput is a message as MatchRules sees it: the three things a rule can
+// match on. ListID is the message's List-Id, as written or as already parsed.
+type RuleInput struct {
+	Sender, Subject, ListID string
+}
+
+// NormalizeListID is a List-Id as matching compares it: email.ParseListID of
+// the value (the bracketed identifier, lower-cased), so a phrase and brackets
+// and letter case never matter. A value ParseListID refuses -- one with no dot,
+// say, in a hand-edited rule -- falls back to its trimmed, lower-cased form,
+// so it can still match only itself, never everything.
+func NormalizeListID(value string) string {
+	if id := email.ParseListID(value); id != "" {
+		return id
+	}
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+// MatchRules searches a slice of rules for a match against the given message,
+// returning a pointer to the matching rule or nil if none match. Rules are
+// tried in order, first match wins. Within a rule the criterion is its
+// subject when it has one, else its list, else its sender: a list rule
+// matches only a message whose List-Id is exactly the rule's, and a message
+// with no List-Id never matches one.
+func MatchRules(rules []Rule, m RuleInput) *Rule {
+	cleanSender := strings.ToLower(strings.TrimSpace(m.Sender))
+	cleanSubject := strings.ToLower(strings.TrimSpace(m.Subject))
+	cleanList := NormalizeListID(m.ListID)
 
 	for i := range rules {
 		r := &rules[i]
-		if r.Subject != "" {
-			if strings.HasPrefix(cleanSubject, strings.ToLower(strings.TrimSpace(r.Subject))) {
+		ruleSubject := strings.ToLower(strings.TrimSpace(r.Subject))
+		ruleSender := strings.ToLower(strings.TrimSpace(r.Sender))
+		if ruleSubject != "" {
+			if strings.HasPrefix(cleanSubject, ruleSubject) {
 				return r
 			}
-		} else if r.Sender != "" {
-			cleanRuleSender := strings.ToLower(strings.TrimSpace(r.Sender))
+		} else if ruleList := NormalizeListID(r.List); ruleList != "" {
+			if cleanList != "" && cleanList == ruleList {
+				return r
+			}
+		} else if ruleSender != "" {
+			cleanRuleSender := ruleSender
 			if strings.EqualFold(cleanSender, cleanRuleSender) {
 				return r
 			}

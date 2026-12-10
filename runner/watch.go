@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
@@ -13,6 +15,7 @@ import (
 	"github.com/sarielhp/feral/mailops"
 	"github.com/sarielhp/feral/organize"
 	"github.com/sarielhp/feral/report"
+	"github.com/sarielhp/feral/screener"
 	"github.com/sarielhp/feral/watcher"
 )
 
@@ -52,6 +55,9 @@ func (s WatchService) Watch(ctx context.Context, config *cfg_g.Config, opts watc
 		return cfg_g.ErrNoAccounts
 	}
 	waker := SnoozeService{Rep: rep}.waker(config, watchedName(config, opts.Account))
+	// One checker for the run, like the waker: a reminder surfaced (or
+	// one whose check fails) is reported once, not on every poll.
+	checker := FollowupService{Rep: rep}.checker(config, watchedName(config, opts.Account))
 	return watcher.Run(ctx, watcher.Deps{
 		Config:   config,
 		Reporter: rep,
@@ -69,12 +75,34 @@ func (s WatchService) Watch(ctx context.Context, config *cfg_g.Config, opts watc
 			}
 			return err
 		},
+		FollowUp: func(ctx context.Context, now time.Time) error {
+			surfaced, err := checker.Due(ctx, now)
+			// One notification per account per poll, however many of
+			// its reminders came due together.
+			notified := map[string]bool{}
+			for _, e := range surfaced {
+				key := strings.ToLower(e.Account)
+				if notified[key] {
+					continue
+				}
+				notified[key] = true
+				rep.Infof("watch: %s: No reply yet: %s", e.Account, e.Subject)
+			}
+			return err
+		},
 		Archive: func(_ context.Context, acc cfg_acc.AccountConfig, ids []email.ID) error {
 			client, err := mailops.NewMailClient(acc, config, rep)
 			if err != nil {
 				return err
 			}
 			return archiveFromInbox(client, ids)
+		},
+		Screen: func(_ context.Context, acc cfg_acc.AccountConfig, ids []email.ID) error {
+			client, err := mailops.NewMailClient(acc, config, rep)
+			if err != nil {
+				return err
+			}
+			return screenFromInbox(client, ids)
 		},
 	}, opts)
 }
@@ -97,9 +125,43 @@ func watchedName(config *cfg_g.Config, ident string) string {
 // client is the factory's, so the read-only decorator and the cache's
 // reindexing see the move as they see any other.
 func archiveFromInbox(client mailclient.MailClient, ids []email.ID) error {
+	if mailclient.Refuses(client) {
+		account := ""
+		if cfg := client.Config(); cfg != nil {
+			account = string(cfg.SelectedAccount)
+		}
+		return fmt.Errorf("account %q is read-only; archiving muted mail would only be simulated", account)
+	}
 	target, err := organize.ResolveArchiveTarget(client)
 	if err != nil {
 		return fmt.Errorf("resolve the archive folder: %w", err)
 	}
 	return client.MoveEmail(ids, client.InboxFolder(), target)
+}
+
+// screenFromInbox files ids out of the client's inbox into its Screener
+// folder: what the watcher does with new mail from a sender feral does
+// not know. The client is the factory's, so the read-only decorator and
+// the cache's reindexing see the move as they see any other. The move is
+// MoveEmail only -- never MoveToInbox, the unspam path that also files a
+// training label -- so screening trains nothing and scores nothing.
+func screenFromInbox(client mailclient.MailClient, ids []email.ID) error {
+	if mailclient.Refuses(client) {
+		account := ""
+		if cfg := client.Config(); cfg != nil {
+			account = string(cfg.SelectedAccount)
+		}
+		return fmt.Errorf("account %q is read-only; screening new-sender mail would only be simulated", account)
+	}
+	if client.Capabilities().SingleFolder {
+		return fmt.Errorf("an mbox account has only its inbox; there is nowhere to screen a message to")
+	}
+	if cfg := client.Config(); cfg != nil && meta.IDsChangeOnMove(cfg.AccountCache) {
+		return fmt.Errorf("account %q's cache holds Outlook default IDs that change when a message moves; nothing was screened", cfg.SelectedAccount)
+	}
+	folder, err := screener.EnsureFolder(client)
+	if err != nil {
+		return fmt.Errorf("resolve the Screener folder: %w", err)
+	}
+	return client.MoveEmail(ids, client.InboxFolder(), folder)
 }

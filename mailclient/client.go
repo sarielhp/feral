@@ -10,6 +10,7 @@ import (
 
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/folderindex"
+	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
@@ -158,15 +159,53 @@ func (c *CheckingMailClient) InboxMessageBefore(ctx context.Context, cutoff time
 	return c.Delegate.InboxMessageBefore(ctx, cutoff)
 }
 
+// ConversationCandidates and RecentWith reach the backend through the
+// embedded MailClient, like SearchEmails: asking the server for thread
+// candidates changes nothing in the cache (the caller prefetches the
+// bodies, through the accessor below).
+
 // CheckAndApplyRules delegates unchanged; the decorator adds no cache
 // reconciliation for the rules a backend applies.
 func (c *CheckingMailClient) CheckAndApplyRules(messageIDs []email.ID, source label.Folder, cacheSubdir string) ([]email.ID, error) {
 	return c.Delegate.CheckAndApplyRules(messageIDs, source, cacheSubdir)
 }
 
+// SetFlagged delegates the flag change, then records it in the cache
+// index for exactly the IDs the server accepted -- all of them on
+// success, the ones a PartialMoveError does not name after a partial
+// failure, and none after any other failure. Recording a flag the
+// server refused would show a star that is not there.
+//
+// The cache write goes through reindexConfig, the gate every
+// reconciliation shares: under --read-only the delegate (the read-only
+// decorator, inside this one) refused the change, so AcceptedIDs is
+// already empty, and the gate keeps a hand-built stack honest too.
+func (c *CheckingMailClient) SetFlagged(messageIDs []email.ID, flagged bool) error {
+	messageIDs = email.DedupeIDs(messageIDs)
+	err := c.Delegate.SetFlagged(messageIDs, flagged)
+	accepted := AcceptedIDs(messageIDs, err)
+	if len(accepted) == 0 {
+		return err
+	}
+	cfg := c.reindexConfig()
+	if cfg == nil {
+		return err
+	}
+	byID := make(map[email.ID]bool, len(accepted))
+	for _, id := range accepted {
+		byID[id] = flagged
+	}
+	if cerr := msg.SetFlaggedBatch(cfg.AccountCache, byID); cerr != nil {
+		slog.Warn("cache flag update after server accepted a flag change failed",
+			slog.Int("count", len(accepted)), slog.Bool("flagged", flagged), slog.Any("error", cerr))
+	}
+	return err
+}
+
 // MoveToInbox delegates the move, then reconciles the local folder index,
 // including for messages the backend moved before it failed.
 func (c *CheckingMailClient) MoveToInbox(messageIDs []email.ID, source label.Folder) error {
+	messageIDs = email.DedupeIDs(messageIDs)
 	dest := c.Delegate.InboxFolder()
 	if err := c.Delegate.MoveToInbox(messageIDs, source); err != nil {
 		c.reindexMoved(movedDespite(messageIDs, err), source, dest)
@@ -184,6 +223,7 @@ func (c *CheckingMailClient) MoveToInbox(messageIDs []email.ID, source label.Fol
 // still returned -- the operation did not fully succeed -- but the cache now
 // describes what the server actually did.
 func (c *CheckingMailClient) MoveEmail(messageIDs []email.ID, source, dest label.Folder) error {
+	messageIDs = email.DedupeIDs(messageIDs)
 	if err := c.Delegate.MoveEmail(messageIDs, source, dest); err != nil {
 		c.reindexMoved(movedDespite(messageIDs, err), source, dest)
 		return err
@@ -192,26 +232,36 @@ func (c *CheckingMailClient) MoveEmail(messageIDs []email.ID, source, dest label
 	return nil
 }
 
-// DeleteMessages deletes on the server and then drops the messages from the
-// folder's index, so a listing does not keep offering what is gone.
+// DeleteMessages deletes on the server and then drops the messages from every
+// folder's index, so no listing keeps offering what is gone. A delete is
+// permanent on every backend -- Gmail's batchDelete and JMAP's destroy remove
+// the message from all its labels and mailboxes -- and dropping it from the
+// named folder alone left it listed under every other label it had.
 func (c *CheckingMailClient) DeleteMessages(messageIDs []email.ID, folder label.Folder) error {
-	if err := c.Delegate.DeleteMessages(messageIDs, folder); err != nil {
-		return err
+	messageIDs = email.DedupeIDs(messageIDs)
+	var deleted []email.ID
+	err := c.Delegate.DeleteMessages(messageIDs, folder)
+	if err != nil {
+		deleted = movedDespite(messageIDs, err)
+	} else {
+		deleted = messageIDs
 	}
 	cfg := c.Config()
-	if cfg == nil || cfg.AccountCache.IsZero() || cfg.ReadOnly {
-		return nil
-	}
-	for _, id := range messageIDs {
-		if err := folderindex.Remove(cfg.AccountCache, folder.String(), id); err != nil {
-			slog.Warn("cache reindex after delete failed", slog.String("id", string(id)), slog.Any("error", err))
+	if len(deleted) > 0 && cfg != nil && !cfg.AccountCache.IsZero() && !cfg.ReadOnly && !Refuses(c.Delegate) {
+		if rmErr := folderindex.PurgeIDs(cfg.AccountCache, deleted); rmErr != nil {
+			slog.Warn("cache reindex after delete failed", slog.Int("count", len(deleted)), slog.Any("error", rmErr))
 		}
 	}
-	return nil
+	return err
 }
 
-// CopyEmail reconciles copied messages into the destination folder index.
+// CopyEmail reconciles copied messages into the destination folder index,
+// unless the backend's copies have IDs of their own (CopyIndexer).
 func (c *CheckingMailClient) CopyEmail(messageIDs []email.ID, source, dest label.Folder) error {
+	messageIDs = email.DedupeIDs(messageIDs)
+	if IndexesCopies(c.Delegate) {
+		return c.Delegate.CopyEmail(messageIDs, source, dest)
+	}
 	if err := c.Delegate.CopyEmail(messageIDs, source, dest); err != nil {
 		c.reindexCopied(movedDespite(messageIDs, err), dest)
 		return err
@@ -220,12 +270,155 @@ func (c *CheckingMailClient) CopyEmail(messageIDs []email.ID, source, dest label
 	return nil
 }
 
+// spamFolder is where ReportSpam files a message on this backend: the
+// well-known spam folder when the backend declares one (authoritative over
+// configuration), else the configured spam folder, else "Spam".
+func (c *CheckingMailClient) spamFolder() label.Folder {
+	if name := c.Capabilities().WellKnownFolders.Spam; name != "" {
+		return label.FromServer(name)
+	}
+	if cfg := c.Config(); cfg != nil && cfg.SpamFolder != "" {
+		return label.FromServer(cfg.SpamFolder)
+	}
+	return label.FromServer("Spam")
+}
+
+// ReportSpam delegates, then reindexes what moved from source to the spam
+// folder, including the part of a batch the server accepted when another
+// message was refused. Outlook's ReportSpam calls its own MoveEmail
+// internally, inside the backend where this decorator cannot see it; that
+// is fine once the decorator reindexes here.
+func (c *CheckingMailClient) ReportSpam(messageIDs []email.ID, source label.Folder) error {
+	messageIDs = email.DedupeIDs(messageIDs)
+	dest := c.spamFolder()
+	if err := c.Delegate.ReportSpam(messageIDs, source); err != nil {
+		c.reindexMoved(movedDespite(messageIDs, err), source, dest)
+		return err
+	}
+	c.reindexMoved(messageIDs, source, dest)
+	return nil
+}
+
+// MoveAllSpam moves the whole spam folder to dest on the server. It never
+// lists a folder: listing Spam (and downloading its bodies) just to empty
+// it, or again after a failure, costs thousands of requests on a large
+// folder for messages about to leave it. It reads only the spam index
+// before the call; on success it moves those IDs to the destination index,
+// and on error only the IDs a PartialMoveError names as moved. It then
+// forgets the spam index -- and, on error, the destination index too, since
+// some unknown part may have arrived there -- so the next open of either
+// folder lists it afresh. When IDs change on move, the old IDs name nothing
+// at the destination, so they are dropped from Spam and the destination is
+// forgotten on success as well rather than listed to learn the new IDs.
+//
+// A message the server held in Spam that the spam index did not know is not
+// reconciled: it may be missing from the destination index, or stay listed
+// in another folder's index, until that folder is next listed.
+func (c *CheckingMailClient) MoveAllSpam(dest label.Folder) error {
+	spam := c.spamFolder()
+	before := c.indexedIDs(spam)
+	err := c.Delegate.MoveAllSpam(dest)
+	cfg := c.reindexConfig()
+	if cfg == nil {
+		return err
+	}
+	moved := before
+	if err != nil {
+		moved = movedDespite(before, err)
+	}
+	idsChangeOnMove := c.Capabilities().IDsChangeOnMove
+	if idsChangeOnMove {
+		c.removeFromIndex(cfg, spam, moved)
+	} else {
+		c.reindexMoved(moved, spam, dest)
+	}
+	forgetFolderIndex(cfg, spam)
+	if dest != spam && (err != nil || idsChangeOnMove) {
+		forgetFolderIndex(cfg, dest)
+	}
+	return err
+}
+
+// DeleteAllSpam permanently deletes the spam folder's contents on the
+// server. Like MoveAllSpam it never lists a folder: it reads only the spam
+// index before the call, purges those IDs from every folder index on
+// success (or only the IDs a PartialMoveError names as deleted on error),
+// then forgets the spam index so its next open lists it afresh.
+//
+// A message the server held in Spam that the spam index did not know is not
+// purged: it may stay listed in another folder's index until that folder is
+// next listed.
+func (c *CheckingMailClient) DeleteAllSpam() error {
+	spam := c.spamFolder()
+	before := c.indexedIDs(spam)
+	err := c.Delegate.DeleteAllSpam()
+	cfg := c.reindexConfig()
+	if cfg == nil {
+		return err
+	}
+	deleted := before
+	if err != nil {
+		deleted = movedDespite(before, err)
+	}
+	c.purgeFromIndexes(cfg, deleted)
+	forgetFolderIndex(cfg, spam)
+	return err
+}
+
+// removeFromIndex drops ids from folder's index, logging a failure rather
+// than failing the operation that already happened on the server.
+func (c *CheckingMailClient) removeFromIndex(cfg *cfg_g.Config, folder label.Folder, ids []email.ID) {
+	if len(ids) == 0 {
+		return
+	}
+	if err := folderindex.RemoveBatch(cfg.AccountCache, folder.String(), ids); err != nil {
+		slog.Warn("cache reindex after bulk spam move failed",
+			slog.Int("count", len(ids)), slog.String("from", folder.String()), slog.Any("error", err))
+	}
+}
+
+// purgeFromIndexes drops ids from every folder index, logging a failure
+// rather than failing the operation that already happened on the server.
+func (c *CheckingMailClient) purgeFromIndexes(cfg *cfg_g.Config, ids []email.ID) {
+	if len(ids) == 0 {
+		return
+	}
+	if err := folderindex.PurgeIDs(cfg.AccountCache, ids); err != nil {
+		slog.Warn("cache purge after spam delete failed", slog.Int("count", len(ids)), slog.Any("error", err))
+	}
+}
+
+// forgetFolderIndex drops folder's index after a bulk spam operation, so
+// its next open lists it afresh instead of trusting an index the operation
+// has just emptied (or partly emptied) without listing. Logging a failure
+// rather than failing the operation that already happened on the server.
+func forgetFolderIndex(cfg *cfg_g.Config, folder label.Folder) {
+	if err := folderindex.Forget(cfg.AccountCache, folder.String()); err != nil {
+		slog.Warn("forgetting folder index after bulk spam operation",
+			slog.String("folder", folder.String()), slog.Any("error", err))
+	}
+}
+
+// reindexConfig is the gate every cache reconciliation shares: a config
+// with a cache to write, neither read-only nor a dry run, over a delegate
+// that does not refuse changes. The read-only decorator sits *inside* this
+// one, so under --read-only (or a read-only account such as OpenMbox) the
+// delegate returned nil having changed nothing on the server; reconciling
+// would record a change that never happened. Nil means do not reindex.
+func (c *CheckingMailClient) reindexConfig() *cfg_g.Config {
+	cfg := c.Config()
+	if cfg == nil || cfg.AccountCache.IsZero() || cfg.ReadOnly || Refuses(c.Delegate) {
+		return nil
+	}
+	return cfg
+}
+
 func (c *CheckingMailClient) reindexCopied(messageIDs []email.ID, to label.Folder) {
 	if len(messageIDs) == 0 {
 		return
 	}
-	cfg := c.Config()
-	if cfg == nil || cfg.AccountCache.IsZero() || cfg.ReadOnly {
+	cfg := c.reindexConfig()
+	if cfg == nil {
 		return
 	}
 	if err := folderindex.AppendBatch(cfg.AccountCache, to.String(), messageIDs); err != nil {
@@ -249,14 +442,25 @@ func (c *CheckingMailClient) reindexMoved(messageIDs []email.ID, from, to label.
 	if from == to || len(messageIDs) == 0 {
 		return
 	}
-	cfg := c.Config()
-	if cfg == nil || cfg.AccountCache.IsZero() {
+	cfg := c.reindexConfig()
+	if cfg == nil {
 		return
 	}
-	// The read-only decorator sits *inside* this one, so under --read-only the
-	// delegate returned nil having changed nothing on the server. Reconciling
-	// here would record a move that never happened.
-	if cfg.ReadOnly {
+	if c.Capabilities().IDsChangeOnMove {
+		// The server renamed these messages in the move, so the old IDs
+		// name nothing anywhere: drop them from the source and never add
+		// them to the destination. The destination's new IDs are the
+		// server's to tell, so forget its index rather than listing (and
+		// downloading) the whole folder on every move; it lists afresh
+		// when next opened.
+		if err := folderindex.RemoveBatch(cfg.AccountCache, from.String(), messageIDs); err != nil {
+			slog.Warn("cache reindex after move failed",
+				slog.Int("count", len(messageIDs)), slog.String("from", from.String()), slog.Any("error", err))
+		}
+		if err := folderindex.Forget(cfg.AccountCache, to.String()); err != nil {
+			slog.Warn("cache reindex after move failed",
+				slog.Int("count", len(messageIDs)), slog.String("to", to.String()), slog.Any("error", err))
+		}
 		return
 	}
 	if err := folderindex.MoveBatch(cfg.AccountCache, messageIDs, from.String(), to.String()); err != nil {
@@ -264,6 +468,20 @@ func (c *CheckingMailClient) reindexMoved(messageIDs []email.ID, from, to label.
 			slog.Int("count", len(messageIDs)), slog.String("from", from.String()),
 			slog.String("to", to.String()), slog.Any("error", err))
 	}
+}
+
+// indexedIDs is folder's index as it stands, or nil when there is none or
+// no cache to read it from.
+func (c *CheckingMailClient) indexedIDs(folder label.Folder) []email.ID {
+	cfg := c.Config()
+	if cfg == nil || cfg.AccountCache.IsZero() {
+		return nil
+	}
+	ids, err := folderindex.IDs(cfg.AccountCache, folder.String())
+	if err != nil {
+		return nil
+	}
+	return ids
 }
 
 // EnsureLabelExists is likewise ungated. Skipping it for a non-selected account
@@ -278,13 +496,56 @@ func (c *CheckingMailClient) EnsureLabelExists(name label.Folder) error {
 // (create, rename, delete, repair) drops it: kept for up to a day, it made
 // `label create X` then `label rm %X` answer "no label matches", the lookup
 // reading a listing taken before X existed.
+//
+// On success it also forgets the old folder's index (and its children's)
+// and records the old index's IDs under the new name, so the new name lists
+// what the server holds there without waiting for a fresh listing. A failed
+// or read-only (simulated) rename changes no index, and a case-only rename
+// shares one index file with the old spelling, so it is left intact.
 func (c *CheckingMailClient) RenameLabel(oldName, newName label.Folder) error {
-	return c.forgetLabelsAfter(c.Delegate.RenameLabel(oldName, newName))
+	sameIndex := cfg_g.SanitizeLabelForCache(oldName.String()) == cfg_g.SanitizeLabelForCache(newName.String())
+	cfg := c.reindexConfig()
+	var oldIDs []email.ID
+	if cfg != nil && !sameIndex {
+		oldIDs = c.indexedIDs(oldName)
+	}
+	err := c.Delegate.RenameLabel(oldName, newName)
+	if err == nil && cfg != nil && !sameIndex {
+		c.forgetRenamedIndex(cfg, oldName, newName, oldIDs)
+	}
+	return c.forgetLabelsAfter(err)
 }
 
-// DeleteLabel deletes and forgets the cached listing; see RenameLabel.
+// forgetRenamedIndex drops oldName's index after a successful rename and
+// records oldIDs under newName.
+func (c *CheckingMailClient) forgetRenamedIndex(cfg *cfg_g.Config, oldName, newName label.Folder, oldIDs []email.ID) {
+	if err := folderindex.Forget(cfg.AccountCache, oldName.String()); err != nil {
+		slog.Warn("forgetting renamed folder index failed", slog.String("folder", oldName.String()), slog.Any("error", err))
+		return
+	}
+	if len(oldIDs) == 0 {
+		return
+	}
+	if err := folderindex.AppendBatch(cfg.AccountCache, newName.String(), oldIDs); err != nil {
+		slog.Warn("indexing renamed folder failed", slog.String("folder", newName.String()), slog.Any("error", err))
+	}
+}
+
+// DeleteLabel deletes and forgets the cached listing; see RenameLabel. On
+// success it also forgets the deleted folder's index (and its children's):
+// the server holds no such folder, so no index may list messages under it,
+// while the same messages under their other folders stay listed there. A
+// failed or read-only delete leaves every index intact.
 func (c *CheckingMailClient) DeleteLabel(name label.Folder) error {
-	return c.forgetLabelsAfter(c.Delegate.DeleteLabel(name))
+	err := c.Delegate.DeleteLabel(name)
+	if err == nil {
+		if cfg := c.reindexConfig(); cfg != nil {
+			if ferr := folderindex.Forget(cfg.AccountCache, name.String()); ferr != nil {
+				slog.Warn("forgetting deleted folder index failed", slog.String("folder", name.String()), slog.Any("error", ferr))
+			}
+		}
+	}
+	return c.forgetLabelsAfter(err)
 }
 
 // FixLabels repairs and forgets the cached listing; see RenameLabel.
@@ -376,6 +637,10 @@ func matchCachedLabels(store cache.Store, prefix string) []string {
 // BackendType reports the wrapped client's backend type -- "gmail", "jmap",
 // "outlook" or "mbox".
 func (c *CheckingMailClient) BackendType() string { return c.Delegate.BackendType() }
+
+// Capabilities reports the wrapped client's declared capabilities, through
+// the read-only decorator when there is one.
+func (c *CheckingMailClient) Capabilities() Capabilities { return c.Delegate.Capabilities() }
 
 // The message accessors delegate: the backend owns the store, so there is one
 // cache layer rather than one per decorator.

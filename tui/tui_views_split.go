@@ -6,12 +6,14 @@ import (
 
 	"github.com/sarielhp/feral/calendar"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 )
 
-func (m *tuiModel) buildDetailHeaders() string {
+func (m *tuiModel) buildDetailHeaders(vw int) string {
 	var hdrs strings.Builder
 	if m.eIdx >= 0 && m.eIdx < len(m.emails) {
 		em := m.emails[m.eIdx]
@@ -45,23 +47,18 @@ func (m *tuiModel) buildDetailHeaders() string {
 		if hasICS {
 			prefix = "⏰📎"
 		}
-		badge := fmt.Sprintf("%s Attachments (%d): %s (Press '%s' to manage)", prefix, len(m.attachments), strings.Join(names, ", "),
-			m.keyHint(m.screenGroup(), actAttachments))
+		head := fmt.Sprintf("%s Attachments (%d): ", prefix, len(m.attachments))
+		hint := fmt.Sprintf(" (Press '%s' to manage)", m.keyHint(m.screenGroup(), actAttachments))
+		// One line: the names give way to the hint, since the pane below
+		// lists every one of them in full.
+		room := vw - runewidth.StringWidth(head) - runewidth.StringWidth(hint)
+		badge := fitCells(head+fitCells(strings.Join(names, ", "), room)+hint, vw)
 		hdrs.WriteString(render.Plain(badge).WithFg(render.ColorDate).Render(m.theme.Theme()) + "\n")
 	}
-	for _, line := range strings.Split(m.detailH, "\n") {
-		if line == "" {
-			continue
-		}
-		idx := strings.Index(line, ": ")
-		if idx > 0 {
-			hdrs.WriteString(render.Plain(line[:idx+2]).WithFg(render.ColorHighlightFg).Render(m.theme.Theme()))
-			hdrs.WriteString(render.Plain(email.BidiDisplay(line[idx+2:])).WithFg(render.ColorFg).Render(m.theme.Theme()))
-		} else {
-			hdrs.WriteString(render.Plain(email.BidiDisplay(line)).WithFg(render.ColorFg).Render(m.theme.Theme()))
-		}
-		hdrs.WriteString("\n")
+	if note := m.headerLevelNote(); note != "" {
+		hdrs.WriteString(render.Plain(note).WithFg(render.ColorDate).Render(m.theme.Theme()) + "\n")
 	}
+	m.renderHeaderRows(&hdrs, m.detailHeaderRows(), vw)
 	return hdrs.String()
 }
 
@@ -152,7 +149,7 @@ func (m *tuiModel) buildDetailContent(vw int) string {
 	if vw <= 0 {
 		vw = 78
 	}
-	hdrs := m.buildDetailHeaders()
+	hdrs := m.buildDetailHeaders(vw)
 	icsHeader := m.buildDetailICSHeader(vw)
 
 	var bodyText string
@@ -173,6 +170,47 @@ func (m *tuiModel) buildDetailContent(vw int) string {
 	return hdrs + "\n" + icsHeader + bodyText + "\n\n" + endBar
 }
 
+// fitCells shortens s to at most width terminal cells, ending it with an
+// ellipsis when it was cut; a width too small for anything leaves "".
+func fitCells(s string, width int) string {
+	return terminal.Truncate(s, width)
+}
+
+// fitMiddle shortens s to width cells keeping its start and its file
+// extension: the start is cut with terminal.Truncate and the extension
+// follows the ellipsis. Splicing a tail of the name after the cut
+// ("wit…final) (2).pdf") read as a broken different name, where the
+// extension alone says what sort of file was cut.
+func fitMiddle(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if terminal.Cells(s) <= width {
+		return s
+	}
+	if ext := fileExtension(s); ext != "" && terminal.Cells(ext) < width {
+		base := s[:len(s)-len(ext)]
+		return terminal.Truncate(base, width-terminal.Cells(ext)) + ext
+	}
+	return terminal.Truncate(s, width)
+}
+
+// fileExtension is s's file extension (".pdf") when the part after the
+// last dot looks like one: in the final path element, short and
+// without a space. A leading dot (".pdf") is a hidden file's name, not
+// an extension with an empty start.
+func fileExtension(s string) string {
+	dot := strings.LastIndexByte(s, '.')
+	if dot <= 0 {
+		return ""
+	}
+	ext := s[dot:]
+	if strings.ContainsAny(ext, "/\\ ") || terminal.Cells(ext) > 10 {
+		return ""
+	}
+	return ext
+}
+
 func (m *tuiModel) renderInlineAttachments(vw int) string {
 	if len(m.attachments) == 0 {
 		return ""
@@ -186,7 +224,7 @@ func (m *tuiModel) renderInlineAttachments(vw int) string {
 		divLen = 60
 	}
 	topTitle := fmt.Sprintf("── Attachments (%d) ── [v/a: focus, Enter: open] ", len(m.attachments))
-	remLen := max(2, divLen-len([]rune(topTitle)))
+	remLen := max(2, divLen-terminal.Cells(topTitle))
 	topBar := yellowBold.Render(topTitle + strings.Repeat("─", remLen))
 	bottomBar := yellowBold.Render(strings.Repeat("─", divLen))
 
@@ -194,7 +232,10 @@ func (m *tuiModel) renderInlineAttachments(vw int) string {
 	lines = append(lines, "", topBar)
 	for i, att := range m.attachments {
 		icon := getAttachmentIcon(att)
-		itemStr := fmt.Sprintf(" %d. %s%s (%s)", i+1, icon, att.Filename, formatFileSize(len(att.Data)))
+		num, size := fmt.Sprintf(" %d. %s", i+1, icon), fmt.Sprintf(" (%s)", formatFileSize(len(att.Data)))
+		// The name gives way, never the size: two cells of marker, then the row.
+		name := fitMiddle(att.Filename, vw-2-runewidth.StringWidth(num)-runewidth.StringWidth(size))
+		itemStr := num + name + size
 		if m.attachmentDrawer && i == m.attCursor {
 			lines = append(lines, activeHighlight.Render(" >"+itemStr))
 		} else {
@@ -207,9 +248,6 @@ func (m *tuiModel) renderInlineAttachments(vw int) string {
 
 func renderSplitView(m *tuiModel) string {
 	width := m.width
-	if m.menuOpen {
-		width = m.width - 19
-	}
 	t := m.theme.Theme()
 
 	availH := m.height - 2 - m.bannerLines()
@@ -235,19 +273,21 @@ func renderSplitView(m *tuiModel) string {
 	}
 	topIndexStr := strings.Join(indexRows, "\n")
 
-	// Divider line: Neomutt style
+	// Divider line: Neomutt style. The subject is sender text: sanitize
+	// it, cut it to the room the fixed framing leaves in reading
+	// order, and only then reorder it for display.
+	const dividerHead, dividerTail = "── [Preview: ", "] ──"
 	var dividerTitle string
 	if m.eIdx >= 0 && m.eIdx < len(m.emails) {
 		em := m.emails[m.eIdx]
-		dividerTitle = fmt.Sprintf("── [Preview: %s] ──", em.Subject)
+		room := max(0, width-terminal.Cells(dividerHead)-terminal.Cells(dividerTail))
+		subject := email.BidiDisplay(terminal.Truncate(email.SanitizeLine(em.Subject), room))
+		dividerTitle = dividerHead + subject + dividerTail
 	} else {
 		dividerTitle = "── [Preview] ──"
 	}
-	if len([]rune(dividerTitle)) > width {
-		runes := []rune(dividerTitle)
-		dividerTitle = string(runes[:max(4, width-1)])
-	}
-	divPad := max(0, width-len([]rune(dividerTitle)))
+	dividerTitle = terminal.Truncate(dividerTitle, max(4, width))
+	divPad := max(0, width-terminal.Cells(dividerTitle))
 	fullDivider := dividerTitle + strings.Repeat("─", divPad)
 	dividerStr := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(t.Get(render.ColorBorder))).
@@ -274,38 +314,59 @@ func renderDetailICSEventCard(m *tuiModel, ev *calendar.ICSEvent, vw int) string
 
 	var lines []string
 	lines = append(lines, headerStyle.Render("📅 CALENDAR EVENT DETAILS"))
+	// Each value wraps beside its label, its later lines under its first,
+	// rather than under the label as the box's own wrapping put them.
+	valueRoom := boxW - 2 - len("Title:       ")
+	field := func(label string, st lipgloss.Style, value string) string {
+		// One sanitized line per value: the wrap and the BidiDisplay
+		// below cut and reorder, but a sender's newline or tab would
+		// otherwise survive into both.
+		value = email.SanitizeLine(value)
+		indent := strings.Repeat(" ", len(label))
+		var out []string
+		wrap := wrapWords
+		if label == "Attendees:   " {
+			wrap = wrapHeaderValue
+		}
+		for i, piece := range wrap(value, valueRoom) {
+			lead := indent
+			if i == 0 {
+				lead = labelStyle.Render(label)
+			}
+			out = append(out, lead+st.Render(email.BidiDisplay(piece)))
+		}
+		return strings.Join(out, "\n")
+	}
 
 	summary := ev.Summary
 	if summary == "" {
 		summary = "(Untitled Event)"
 	}
-	lines = append(lines, labelStyle.Render("Title:       ")+valStyle.Bold(true).Render(email.BidiDisplay(summary)))
-	lines = append(lines, labelStyle.Render("When:        ")+valStyle.Render(formatICSEventTime(ev)))
+	lines = append(lines, field("Title:       ", valStyle.Bold(true), summary))
+	lines = append(lines, field("When:        ", valStyle, formatICSEventTime(ev)))
 
 	if ev.RRule != "" {
 		recurStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#79c0ff")).Bold(true)
-		lines = append(lines, labelStyle.Render("Repeats:     ")+recurStyle.Render(formatHumanRRule(ev.RRule)))
+		lines = append(lines, field("Repeats:     ", recurStyle, formatHumanRRule(ev.RRule)))
 		if nextOccs := formatNextOccurrences(ev, 2); len(nextOccs) > 0 {
-			lines = append(lines, labelStyle.Render("Next Sched:  ")+valStyle.Render(strings.Join(nextOccs, " | ")))
+			lines = append(lines, field("Next Sched:  ", valStyle, strings.Join(nextOccs, " | ")))
 		}
 	}
 	if ev.ConferenceURL != "" {
-		lines = append(lines, labelStyle.Render("Join:        ")+valStyle.Render(ev.ConferenceURL))
+		lines = append(lines, field("Join:        ", valStyle, ev.ConferenceURL))
 	} else if strings.HasPrefix(ev.Location, "http://") || strings.HasPrefix(ev.Location, "https://") {
-		lines = append(lines, labelStyle.Render("Join:        ")+valStyle.Render(ev.Location))
+		lines = append(lines, field("Join:        ", valStyle, ev.Location))
 	}
 	if ev.Location != "" && !strings.HasPrefix(ev.Location, "http://") && !strings.HasPrefix(ev.Location, "https://") {
-		lines = append(lines, labelStyle.Render("Location:    ")+valStyle.Render(email.BidiDisplay(ev.Location)))
+		lines = append(lines, field("Location:    ", valStyle, ev.Location))
 	}
 	if ev.Organizer != "" {
-		lines = append(lines, labelStyle.Render("Organizer:   ")+valStyle.Render(email.BidiDisplay(ev.Organizer)))
+		lines = append(lines, field("Organizer:   ", valStyle, ev.Organizer))
 	}
 	if len(ev.Attendees) > 0 {
 		attStr := strings.Join(ev.Attendees, ", ")
-		if len(attStr) > 45 {
-			attStr = attStr[:45] + "..."
-		}
-		lines = append(lines, labelStyle.Render("Attendees:   ")+valStyle.Render(email.BidiDisplay(attStr)))
+		attStr = terminal.Truncate(email.SanitizeLine(attStr), 46)
+		lines = append(lines, field("Attendees:   ", valStyle, attStr))
 	}
 
 	// Calendar status display

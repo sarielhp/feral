@@ -40,6 +40,7 @@ const (
 	actHidePane    = "hide_pane"
 	actUnspam      = "unspam"
 	actAttachments = "attachments"
+	actHeaders     = "headers"
 	actLoadMore    = "load_more"
 )
 
@@ -70,6 +71,8 @@ func listActions() []actionDef {
 		act("fuzzy_all", (*tuiModel).startFuzzyAll, "~"),
 		act("fuzzy_folder", (*tuiModel).startFuzzyFolder, "!"),
 		act(actLoadMore, (*tuiModel).loadMoreKey, "+"),
+		act("triage", (*tuiModel).startTriage, "I"),
+		act("attachment_finder", (*tuiModel).openAttFinder, "A"),
 		act("refresh", (*tuiModel).refreshCurrentView, "R"),
 		act("reply", (*tuiModel).replyFromList, "r"),
 		act("reply_all", (*tuiModel).replyAllFromList, "g"),
@@ -109,13 +112,16 @@ func sharedActions() []actionDef {
 		act("archive", (*tuiModel).archiveCurrentEmail, "E"),
 		act("undo", (*tuiModel).undoLast, undoKey),
 		act("snooze", (*tuiModel).beginSnooze, "H"),
+		act("followup", (*tuiModel).beginFollowup, "Q"),
+		act(actHeaders, (*tuiModel).cycleHeaders, "i"),
 		act("unsubscribe", (*tuiModel).promptUnsubscribe, "X"),
 		act("mute", (*tuiModel).toggleMuteSelectedThread, "M"),
-		act("delete", (*tuiModel).deleteCurrentEmail, "d"),
-		act("spam", (*tuiModel).spamCurrentEmail, "S"),
+		act("delete", (*tuiModel).confirmDeleteCurrent, "d"),
+		act("spam", (*tuiModel).confirmSpamCurrent, "S"),
 		act(actUnspam, (*tuiModel).unspamCurrentEmail, "U", "u"),
 		act("block", (*tuiModel).promptBlockSender, "B"),
 		act("toggle_read", (*tuiModel).toggleReadCurrentEmail, "N"),
+		act("flag", (*tuiModel).toggleFlagCurrentEmail, "*"),
 		act("mark_all_read", (*tuiModel).markFolderRead, "x"),
 		act("save_to_folder", (*tuiModel).promptSaveMessageToFolder, "s"),
 		act("browser", (*tuiModel).openCurrentEmailInBrowser, "w", "W"),
@@ -123,12 +129,17 @@ func sharedActions() []actionDef {
 		act(actAttachments, (*tuiModel).openAttachmentList, "v"),
 		act("alias_sender", (*tuiModel).aliasCurrentSender, "a"),
 		act("lock_folder", (*tuiModel).toggleFolderLock, "L"),
+		act("help_search", (*tuiModel).openHelpSearch, "ctrl+p"),
 		act("menu", (*tuiModel).openMenu, "m"),
 		act("pipe", (*tuiModel).openPipePrompt, "|"),
 		act("server_search", (*tuiModel).openRemoteSearch, "ctrl+f"),
+		act("conversation", (*tuiModel).openConversation, "V"),
+		act("thread_summary", (*tuiModel).summarizeThread, "ctrl+t"),
+		act("rule_from_message", (*tuiModel).beginRuleFromMessage, "K"),
 		act("spam_menu", (*tuiModel).openSpamMenu, "f5"),
 		act("saved_searches", (*tuiModel).openSavedSearches, "f7"),
 		act("deadlines", (*tuiModel).openDeadlinesAgenda, "D"),
+		act("meeting_ics", (*tuiModel).meetingToICS, "C"),
 	}
 }
 

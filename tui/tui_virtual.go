@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/sarielhp/feral/cache/virtual"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 )
 
@@ -19,6 +21,18 @@ import (
 const virtualFolderPrefix = "%virtual:"
 
 func isVirtualView(folder string) bool { return strings.HasPrefix(folder, virtualFolderPrefix) }
+
+// folderDisplayName is how a folder is titled where a person reads
+// it: a saved set by its own name, without the "%virtual:" sigil a
+// folder reference needs internally -- a conversation fallback reads
+// "No thread -- recent mail from <address>", not
+// "%virtual:from:<address> (30 days)".
+func folderDisplayName(folder string) string {
+	if isVirtualView(folder) {
+		return strings.TrimPrefix(folder, virtualFolderPrefix)
+	}
+	return folder
+}
 
 // errNoSourceFolder refuses an action on a saved set's message that nothing
 // places in a folder. A move names one source folder, and naming the wrong one
@@ -33,7 +47,13 @@ var errNoSourceFolder = errors.New("this saved search does not record a folder f
 func (m *tuiModel) refreshCurrentView() (tea.Model, tea.Cmd) {
 	m.showError = false
 	m.err = nil
+	m.resetDetachedState()
 	switch {
+	case m.currentF == virtualFolderPrefix+flaggedViewName:
+		// The Flagged view is rebuilt from the cache, as a saved
+		// set is re-read -- its saved copy is only the snapshot the
+		// last open wrote, and a flag changed since must show.
+		return m.openFlaggedView()
 	case isVirtualView(m.currentF):
 		return m.openVirtualMailbox(strings.TrimPrefix(m.currentF, virtualFolderPrefix))
 	case isSearchView(m.currentF):
@@ -99,6 +119,13 @@ func (m *tuiModel) savedSetFolders(folder string, ids []email.ID) map[email.ID]s
 // sender. A saved set is the one view whose rows do not answer with the folder
 // on screen; an id the set does not place returns "", which the caller refuses.
 func (m *tuiModel) sourceFolderOf(id email.ID) string {
+	if m.screener != nil && m.screener.open {
+		for _, g := range m.screener.groups {
+			if slices.Contains(g.ids, id) {
+				return m.screener.folder
+			}
+		}
+	}
 	if !isVirtualView(m.currentF) {
 		return m.currentF
 	}
@@ -196,6 +223,9 @@ func (m *tuiModel) deleteVirtualMailbox() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	name := m.virtualMailboxes[m.virtualCursor].Name
+	if m.isDryRun() {
+		return m, m.showNotice(fmt.Sprintf("Dry-run: would delete saved search %q", name))
+	}
 	if err := virtual.Delete(m.client.Config().AccountCache, name); err != nil {
 		m.err = fmt.Errorf("cannot delete saved search %q: %w", name, err)
 		m.showError = true
@@ -214,11 +244,38 @@ type virtualMailboxLoadedMsg struct {
 	name   string
 	emails []*email.Email
 	err    error
+	// missing counts the set's IDs whose summaries could not be
+	// retrieved when the set opened with the rest: the batch contract
+	// is partial results, so those IDs open absent and are reported.
+	missing int
+	// newest asks for the set opened oldest first with the cursor on
+	// its newest message: a conversation (V), whose reading order is
+	// the thread's. Other saved sets keep opening on their first row.
+	newest bool
 }
 
 // openVirtualMailbox shows a saved result set as the message list. The set
 // already holds its message IDs, so only their summaries are needed.
 func (m *tuiModel) openVirtualMailbox(name string) (tea.Model, tea.Cmd) {
+	return m.openVirtualMailboxAt(name, false)
+}
+
+// openVirtualMailboxAt is openVirtualMailbox with the opening cursor
+// chosen: newest puts the cursor on the bottom (newest) row of a
+// date-ascending list, where a conversation opens. The Flagged set is
+// not opened from its saved snapshot: it is rebuilt from the cache
+// first, as openFlaggedView does, so a flag changed since the snapshot
+// was written shows.
+func (m *tuiModel) openVirtualMailboxAt(name string, newest bool) (tea.Model, tea.Cmd) {
+	if name == flaggedViewName {
+		return m.openFlaggedView()
+	}
+	return m.openSavedMailboxAt(name, newest)
+}
+
+// openSavedMailboxAt opens a saved result set by name, with the opening
+// cursor chosen as openVirtualMailboxAt describes.
+func (m *tuiModel) openSavedMailboxAt(name string, newest bool) (tea.Model, tea.Cmd) {
 	if m.client == nil || m.client.Config() == nil {
 		return m, nil
 	}
@@ -235,19 +292,34 @@ func (m *tuiModel) openVirtualMailbox(name string) (tea.Model, tea.Cmd) {
 	ids := mb.MessageIDs
 	return m, func() tea.Msg {
 		if len(ids) == 0 {
-			return virtualMailboxLoadedMsg{name: name, emails: []*email.Email{}}
+			return virtualMailboxLoadedMsg{name: name, emails: []*email.Email{}, newest: newest}
 		}
 		summaries, err := client.GetMessageSummariesBatch(ids)
 		if err != nil {
-			return virtualMailboxLoadedMsg{name: name, err: err}
+			// Partial results are still worth showing, as the CLI
+			// search shows them: one ID the server no longer holds
+			// (a flagged message deleted elsewhere) must not block
+			// the whole set. Only when nothing came back is it an
+			// error.
+			got := 0
+			for _, s := range summaries {
+				if s != nil {
+					got++
+				}
+			}
+			if got == 0 {
+				return virtualMailboxLoadedMsg{name: name, err: err, newest: newest}
+			}
+			return virtualMailboxLoadedMsg{name: name, emails: summaries, missing: len(ids) - got, newest: newest}
 		}
-		return virtualMailboxLoadedMsg{name: name, emails: summaries}
+		return virtualMailboxLoadedMsg{name: name, emails: summaries, newest: newest}
 	}
 }
 
 func (m *tuiModel) handleVirtualMailboxLoaded(msg virtualMailboxLoadedMsg) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
 	if msg.err != nil {
+		m.convWarning = ""
 		m.err = fmt.Errorf("cannot open saved search %q: %w", msg.name, msg.err)
 		m.showError = true
 		return m, nil
@@ -258,18 +330,41 @@ func (m *tuiModel) handleVirtualMailboxLoaded(msg virtualMailboxLoadedMsg) (tea.
 			rawList = append(rawList, *em)
 		}
 	}
+	if msg.newest {
+		// A conversation reads oldest first, newest at the bottom
+		// under the cursor -- the order every listing uses. This view
+		// opens by date whatever the list's sort was; the sort keys
+		// still apply inside it from here.
+		m.sortOption = SortDate
+		m.sortReverse = false
+	}
 	m.endListFilter()
 	m.pushHistory(virtualFolderPrefix + msg.name)
 	m.rawEmails = rawList
 	m.currentF = virtualFolderPrefix + msg.name
 	m.rebuildVisibleEmails()
 	m.eIdx = 0
+	if msg.newest && len(m.emails) > 0 {
+		m.eIdx = len(m.emails) - 1
+	}
 	if len(m.emails) > 0 {
-		m.selectedID = m.emails[0].ID
+		m.selectedID = m.emails[m.eIdx].ID
 	} else {
 		m.selectedID = ""
 	}
 	m.saveStatus = fmt.Sprintf("%s: %d message(s)", msg.name, len(rawList))
+	if msg.name == flaggedViewName && len(rawList) == 0 {
+		m.saveStatus = flaggedEmptyText
+	}
+	if m.convWarning != "" {
+		// A conversation whose server ask failed: the warning is the
+		// status, carried across this async open for exactly that.
+		m.saveStatus = m.convWarning
+		m.convWarning = ""
+	}
+	if msg.missing > 0 {
+		m.saveStatus += fmt.Sprintf("; %d could not be loaded", msg.missing)
+	}
 	m.saveStatusTime = time.Now()
 	return m, nil
 }
@@ -295,7 +390,7 @@ func renderVirtualBrowser(m *tuiModel) string {
 			if desc == "" {
 				desc = "saved result set"
 			}
-			row := fmt.Sprintf("%s%-28s %s (%d)", prefix, truncateTo(mb.Name, 28), desc, len(mb.MessageIDs))
+			row := fmt.Sprintf("%s%s %s (%d)", prefix, terminal.Fit(mb.Name, 28), desc, len(mb.MessageIDs))
 			lines = append(lines, rowZone(frameVirtual, i, 0, style.Render(row)))
 		}
 	}

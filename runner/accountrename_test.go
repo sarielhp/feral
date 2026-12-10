@@ -12,6 +12,7 @@ import (
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/followup"
 	"github.com/sarielhp/feral/mailops"
 	"github.com/sarielhp/feral/mute"
 	"github.com/sarielhp/feral/outbox"
@@ -72,6 +73,10 @@ func newRenameFixture(t *testing.T) renameFixture {
 	for _, acct := range []string{"default", "work"} {
 		if _, err := snooze.Put(f.cacheRoot, snooze.Entry{Account: acct, ID: email.ID("s-" + acct),
 			Until: time.Unix(200, 0).UTC(), Folder: snooze.FolderName}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := followup.Put(f.cacheRoot, followup.Entry{Account: acct, ID: email.ID("f-" + acct),
+			Due: time.Unix(200, 0).UTC()}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -146,6 +151,17 @@ func (f renameFixture) assertRenamed(t *testing.T, from, to string) {
 	}
 	if accounts["s-default"] != to || accounts["s-work"] != "work" || len(accounts) != 2 {
 		t.Errorf("snooze record not relabelled: %+v", snoozed.Entries)
+	}
+	followed, err := followup.Load(f.cacheRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	followAccounts := map[email.ID]string{}
+	for _, e := range followed.Entries {
+		followAccounts[e.ID] = e.Account
+	}
+	if followAccounts["f-default"] != to || followAccounts["f-work"] != "work" || len(followAccounts) != 2 {
+		t.Errorf("follow-up record not relabelled: %+v", followed.Entries)
 	}
 	if m, err := cfg_g.PendingRename(f.configDir); m != nil || err != nil {
 		t.Errorf("marker left behind: %+v, %v", m, err)

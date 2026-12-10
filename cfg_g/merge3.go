@@ -32,21 +32,26 @@ type absentValue struct{}
 
 var absent any = absentValue{}
 
-// mergeContext is where in which file a merge is.
+// mergeContext is where in which file a merge is, and -- for a sync, which
+// keeps a conflict open rather than deciding it -- how one is settled.
 type mergeContext struct {
 	file string
 	key  string
+	sync *syncMerge
 }
 
 func (c mergeContext) at(key string) mergeContext {
 	if c.key == "" {
-		return mergeContext{file: c.file, key: key}
+		return mergeContext{file: c.file, key: key, sync: c.sync}
 	}
-	return mergeContext{file: c.file, key: c.key + "." + key}
+	return mergeContext{file: c.file, key: c.key + "." + key, sync: c.sync}
 }
 
 // mergeValues is the three-way merge of one value.
 func mergeValues(c mergeContext, base, ours, theirs any) any {
+	if side, taken := c.sync.taken(c); taken {
+		return pick(side, base, ours, theirs)
+	}
 	switch {
 	case reflect.DeepEqual(ours, base):
 		return theirs
@@ -56,6 +61,9 @@ func mergeValues(c mergeContext, base, ours, theirs any) any {
 	if merged, ok := mergeStructured(c, base, ours, theirs); ok {
 		return merged
 	}
+	if c.sync != nil {
+		return c.sync.conflict(c, base, ours, theirs)
+	}
 	slog.Warn("config: this run and another both changed a setting; keeping this run's",
 		slog.String("file", c.file), slog.String("key", c.key))
 	return ours
@@ -64,6 +72,14 @@ func mergeValues(c mergeContext, base, ours, theirs any) any {
 // mergeStructured merges what has structure to merge by: two objects, two
 // sets, two account lists. ok is false for anything else.
 func mergeStructured(c mergeContext, base, ours, theirs any) (any, bool) {
+	if filepath.Base(c.file) == "config.json" && strings.HasPrefix(c.key, "links.") {
+		// A link is one preset: one side's account with the other's
+		// arguments is a command nobody wrote.
+		return nil, false
+	}
+	if c.file == SyncAliasesFile && c.key != "" {
+		return nil, false // an alias merges whole, as a link does
+	}
 	if isSet(c) {
 		if b, o, th, ok := stringLists(base, ours, theirs); ok {
 			return mergeSets(b, o, th), true
@@ -192,23 +208,26 @@ func objectLists(vals ...any) (base, ours, theirs []any, ok bool) {
 }
 
 // mergeByName merges config.json's accounts entry by entry, matched by
-// name. The order is theirs, with the accounts this run added after it:
+// name ignoring case (accountKey): "work" in the base and "Work" on disk
+// are the one account, so each side's change to it lands on the one merged
+// entry. The order is theirs, with the accounts this run added after it:
 // both sides changed the list, and only an account's addition, not a
-// reordering, is something a command does.
+// reordering, is something a command does. The name field itself merges
+// as a value, so a case-only rename by the one side that made it travels.
 func mergeByName(c mergeContext, base, ours, theirs []any) any {
 	b, o, th := byName(base), byName(ours), byName(theirs)
 	var order []string
 	for _, list := range [][]any{theirs, ours} {
 		for _, e := range list {
-			name := entryName(e)
-			if !slices.Contains(order, name) {
-				order = append(order, name)
+			key := accountKey(entryName(e))
+			if !slices.Contains(order, key) {
+				order = append(order, key)
 			}
 		}
 	}
 	out := []any{}
-	for _, name := range order {
-		merged := mergeValues(c.at(name), lookup(b, name), lookup(o, name), lookup(th, name))
+	for _, key := range order {
+		merged := mergeValues(c.at(key), lookup(b, key), lookup(o, key), lookup(th, key))
 		if merged != absent {
 			out = append(out, merged)
 		}
@@ -216,10 +235,12 @@ func mergeByName(c mergeContext, base, ours, theirs []any) any {
 	return out
 }
 
+// byName is list by accountKey(entryName): the map every account-name
+// lookup in the sync and merge code goes through.
 func byName(list []any) map[string]any {
 	m := map[string]any{}
 	for _, e := range list {
-		m[entryName(e)] = e
+		m[accountKey(entryName(e))] = e
 	}
 	return m
 }
@@ -266,7 +287,7 @@ func accountNames(configJSON []byte) map[string]bool {
 		return names
 	}
 	for _, a := range top.Accounts {
-		names[strings.ToLower(a.Name)] = true
+		names[accountKey(a.Name)] = true
 	}
 	return names
 }

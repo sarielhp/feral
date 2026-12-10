@@ -124,7 +124,10 @@ func runSplice(ctx *clihelp.Context, session *Session) error {
 // never happened. The file is also no destination, so the messages must go to
 // another account.
 func (p *splicePlan) keepLocalSource() error {
-	if p.src.BackendType() != "mbox" {
+	// A single-folder source (an mbox file) cannot be spliced within
+	// itself -- its keep/ destinations cannot exist there -- and nothing
+	// here removes from it, so its messages are copied out instead.
+	if !p.src.Capabilities().SingleFolder {
 		return nil
 	}
 	if transfer.SameAccount(p.src, p.dest) {

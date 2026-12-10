@@ -25,10 +25,11 @@ func GoogleCalendar(rep report.Reporter) *gcal.Service {
 // messages rather than being written over the display.
 func NewTuiBackend(_ *cfg_g.Config, rep report.Reporter) *tui.Backend {
 	return &tui.Backend{
-		Clients:  tuiClientService{ClientService: ClientService{Rep: rep}},
-		Folders:  OrganizeService{},
-		Calendar: CalendarService{Rep: rep},
-		Mbox:     MboxService{},
-		Transfer: TransferService{Rep: rep},
+		Clients:      tuiClientService{ClientService: ClientService{Rep: rep}},
+		Folders:      OrganizeService{},
+		Calendar:     CalendarService{Rep: rep},
+		Mbox:         MboxService{},
+		Transfer:     TransferService{Rep: rep},
+		Conversation: ConversationService{Rep: rep},
 	}
 }

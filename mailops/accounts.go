@@ -156,6 +156,18 @@ func GetClientForSending(config *cfg_g.Config, overrideAccount string, rep repor
 	if err != nil {
 		return nil, nil, err
 	}
+	// The one place every backend's sending account is resolved: refuse an
+	// account whose From would not be an email address here, before a
+	// client is built or any request made, instead of letting the server
+	// refuse it (Graph's 403 ErrorSendAsDenied). An account that cannot
+	// send anyway -- read-only or imap by construction, an mbox file --
+	// keeps its own refusal at SendEmail, and a read-only or dry run
+	// keeps its preview: neither makes a request.
+	if !acc.IsMbox() && !acc.RefusesChanges() && (config == nil || !(config.ReadOnly || config.DryRun)) {
+		if addrErr := acc.CheckSendAddress(); addrErr != nil {
+			return nil, nil, addrErr
+		}
+	}
 	client, err := NewMailClient(*acc, config, rep)
 	if err != nil {
 		return nil, nil, err

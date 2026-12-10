@@ -6,6 +6,7 @@ import (
 	"github.com/sarielhp/feral/email"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -425,5 +426,41 @@ func TestAppendBatch(t *testing.T) {
 	}
 	if err := AppendBatch(cachedir.At(""), "INBOX", []email.ID{"m5"}); err != nil {
 		t.Errorf("AppendBatch empty dir: %v", err)
+	}
+}
+
+// TestMoveBatch_BetweenSpellingsOfOneFolderKeepsTheMessages: "INBOX" and
+// "Inbox" are one index file. A move between them used to find the messages
+// already in the destination, then remove them from the source -- the same
+// file -- so they vanished from the index.
+func TestMoveBatch_BetweenSpellingsOfOneFolderKeepsTheMessages(t *testing.T) {
+	acct := cachedir.At(t.TempDir())
+	if err := ReplaceAll(acct, "INBOX", []email.ID{"m1", "m2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := MoveBatch(acct, []email.ID{"m1"}, "Inbox", "INBOX"); err != nil {
+		t.Fatalf("MoveBatch: %v", err)
+	}
+	ids, err := IDs(acct, "INBOX")
+	if err != nil || !slices.Equal(ids, []email.ID{"m1", "m2"}) {
+		t.Errorf("INBOX = %v, %v; want [m1 m2]", ids, err)
+	}
+}
+
+// TestIndex_ListsAMessageOnce: an append to a folder with no index yet, and a
+// listing, are written as given, so a batch naming a message twice used to
+// index it twice -- and a listing showed it twice.
+func TestIndex_ListsAMessageOnce(t *testing.T) {
+	acct := cachedir.At(t.TempDir())
+	if err := AppendBatch(acct, "Work", []email.ID{"m1", "m2", "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceAll(acct, "INBOX", []email.ID{"m3", "m3", "m4"}); err != nil {
+		t.Fatal(err)
+	}
+	for folder, want := range map[string][]email.ID{"Work": {"m1", "m2"}, "INBOX": {"m3", "m4"}} {
+		if ids, err := IDs(acct, folder); err != nil || !slices.Equal(ids, want) {
+			t.Errorf("%s = %v, %v; want %v", folder, ids, err, want)
+		}
 	}
 }

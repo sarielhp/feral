@@ -75,12 +75,11 @@ func (c *client) queryEmailPage(filter *jmapemail.FilterCondition, position, lim
 	if err != nil {
 		return nil, fmt.Errorf("jmap search: %w", err)
 	}
-	for _, inv := range resp.Responses {
-		if qr, ok := inv.Args.(*jmapemail.QueryResponse); ok {
-			return qr.IDs, nil
-		}
+	ids, err := queryResponseIDs(resp)
+	if err != nil {
+		return nil, fmt.Errorf("jmap search: %w", err)
 	}
-	return nil, nil
+	return ids, nil
 }
 
 // buildJMAPFilter turns a query string into a JMAP filter, lifting recognized

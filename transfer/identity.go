@@ -9,6 +9,7 @@ import (
 
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/msg"
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
@@ -109,6 +110,12 @@ func subjectDateKey(em *email.Email) string {
 // destination folder.
 type FolderIndex struct {
 	ids map[email.ID]bool
+	// complete reports whether this index was built from a successful
+	// listing of the folder. An index created only to record uploads made
+	// before any successful listing is incomplete: its absence of a
+	// message proves nothing, so the next lookup lists the folder again
+	// and merges what was recorded meanwhile.
+	complete bool
 	*IdentityIndex
 }
 
@@ -138,7 +145,7 @@ func (idx *FolderIndex) Contains(msgID email.ID, srcEmail *email.Email) bool {
 	if idx == nil {
 		return false
 	}
-	if idx.ids[msgID] {
+	if msgID != "" && idx.ids[msgID] {
 		return true
 	}
 	return idx.IdentityIndex.Contains(srcEmail)
@@ -156,10 +163,19 @@ func cacheSubdir(folder label.Folder) string {
 // it. A listing that fails gives an empty index, so the caller uploads rather
 // than wrongly skipping.
 func BuildFolderIndex(destClient mailclient.Reader, destFolder label.Folder) *FolderIndex {
+	idx, _ := buildFolderIndex(destClient, destFolder)
+	return idx
+}
+
+// buildFolderIndex is BuildFolderIndex plus whether the listing succeeded:
+// a failed listing's empty index must not be cached as the folder's index
+// for the rest of the run, or a message the server already holds there is
+// uploaded a second time once listing works again.
+func buildFolderIndex(destClient mailclient.Reader, destFolder label.Folder) (*FolderIndex, bool) {
 	targetIDs, err := destClient.FetchAndDownloadEmails(destFolder, cacheSubdir(destFolder))
 	if err != nil {
 		slog.Warn("transfer: failed to fetch destination folder", slog.String("folder", destFolder.String()), slog.Any("error", err))
-		return NewFolderIndex(0)
+		return NewFolderIndex(0), false
 	}
 
 	idx := NewFolderIndex(len(targetIDs))
@@ -175,29 +191,71 @@ func BuildFolderIndex(destClient mailclient.Reader, destFolder label.Folder) *Fo
 			idx.Add(eID, "", destEmail)
 		}
 	}
-	return idx
+	idx.complete = true
+	return idx, true
+}
+
+// merge folds other's IDs and identities into idx.
+func (idx *FolderIndex) merge(other *FolderIndex) {
+	if other == nil {
+		return
+	}
+	for id := range other.ids {
+		idx.ids[id] = true
+	}
+	for k := range other.messageIDs {
+		idx.messageIDs[k] = struct{}{}
+	}
+	for k := range other.subjectDatesWithID {
+		idx.subjectDatesWithID[k] = struct{}{}
+	}
+	for k := range other.subjectDatesWithoutID {
+		idx.subjectDatesWithoutID[k] = struct{}{}
+	}
 }
 
 // FolderCache holds one FolderIndex per destination folder, built on first use.
 type FolderCache map[label.Folder]*FolderIndex
 
+// folderCacheKey is the cache key of a destination folder: the folder index
+// key its index file is named by, not the spelling it was handed with. Two
+// spellings of one folder ("Archive", "archive") are one server folder and
+// one index file, so they must share one cached index within a run.
+func folderCacheKey(dest label.Folder) label.Folder {
+	return label.FromServer(cfg_g.SanitizeLabelForCache(dest.String()))
+}
+
 // For returns the index of dest, creating an empty one if there is none.
 func (c FolderCache) For(dest label.Folder) *FolderIndex {
-	if c[dest] == nil {
-		c[dest] = NewFolderIndex(1)
+	key := folderCacheKey(dest)
+	if c[key] == nil {
+		c[key] = NewFolderIndex(1)
 	}
-	return c[dest]
+	return c[key]
 }
 
 // InDest reports whether a message already exists in the destination folder,
-// building that folder's index on first use.
+// building that folder's index on first use. An index built from a failed
+// listing is never cached: the lookup fails open (the caller uploads rather
+// than wrongly skipping), and the next lookup lists the folder again.
 func InDest(destClient mailclient.Reader, destFolder label.Folder, msgID email.ID, srcEmail *email.Email, cache FolderCache) bool {
-	idx, ok := cache[destFolder]
-	if !ok {
-		idx = BuildFolderIndex(destClient, destFolder)
-		cache[destFolder] = idx
+	key := folderCacheKey(destFolder)
+	idx, cached := cache[key]
+	if cached && idx != nil && idx.complete {
+		return idx.Contains(msgID, srcEmail)
 	}
-	return idx.Contains(msgID, srcEmail)
+	built, ok := buildFolderIndex(destClient, destFolder)
+	if !ok {
+		if cached && idx != nil {
+			return idx.Contains(msgID, srcEmail)
+		}
+		return false
+	}
+	if cached {
+		built.merge(idx)
+	}
+	cache[key] = built
+	return built.Contains(msgID, srcEmail)
 }
 
 // Confirm verifies that a message exists on the destination by listing the
@@ -229,7 +287,7 @@ func Confirm(destClient mailclient.Reader, destFolder label.Folder, msgID email.
 // among ids.
 func listed(destDir cachedir.Account, ids []email.ID, msgID email.ID, srcEmail *email.Email) bool {
 	for _, eID := range ids {
-		if eID == msgID {
+		if msgID != "" && eID == msgID {
 			return true
 		}
 		if srcEmail == nil {
@@ -248,7 +306,11 @@ func listed(destDir cachedir.Account, ids []email.ID, msgID email.ID, srcEmail *
 
 // SameAccount reports whether two clients act on the same account. It compares
 // the backend and the account's cache or name, never the pointers: decorators
-// such as CheckingMailClient are built per call around the same backend.
+// such as CheckingMailClient are built per call around the same backend. The
+// backend-name comparison is deliberate and is not a capability branch: the
+// name is part of which account this is, so two clients of different backends
+// are different accounts (one recreated under another type) however alike
+// their declared capabilities are.
 func SameAccount(c1, c2 mailclient.Reader) bool {
 	if c1 == nil || c2 == nil {
 		return false

@@ -3,16 +3,17 @@ package scan
 import (
 	"bytes"
 	"fmt"
-	"github.com/sarielhp/feral/cache/cachedir"
-	"github.com/sarielhp/feral/cache/msg"
-	"github.com/sarielhp/feral/cfg_g"
-	"github.com/sarielhp/feral/email"
-	"github.com/sarielhp/feral/report"
 	"log/slog"
 	"mime"
 	"net/mail"
 	"strings"
 	"sync"
+
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/msg"
+	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/report"
 
 	"github.com/abadojack/whatlanggo"
 )
@@ -30,14 +31,15 @@ type heuristicResult struct {
 	IsAdvertisement bool
 }
 
-func checkContentHeuristics(subject, from, body string, config *cfg_g.Config) heuristicResult {
+// checkContentHeuristics judges what the message says -- its subject and body
+// -- never who sent it: a sender's name in another script is a person, not a
+// language the message is written in (decided 2026-11-25). The check read the
+// From header raw, so it saw a name only when it arrived unencoded.
+func checkContentHeuristics(subject, body string, config *cfg_g.Config) heuristicResult {
 	var res heuristicResult
 	res.IsAdvertisement = strings.Contains(subject, "פרסומת")
 
 	res.IsBlockedLang, res.BlockedChar, res.BlockedLang = disallowedScript(subject, config.AllowedLanguages)
-	if !res.IsBlockedLang {
-		res.IsBlockedLang, res.BlockedChar, res.BlockedLang = disallowedScript(from, config.AllowedLanguages)
-	}
 	if !res.IsBlockedLang {
 		res.IsBlockedLang, res.BlockedChar, res.BlockedLang = disallowedScript(body, config.AllowedLanguages)
 	}
@@ -233,16 +235,15 @@ func scanUncachedMessage(emailBytes []byte, localEmail *mail.Message, subject st
 		},
 	}
 
-	var bodyStr, fromHeader string
+	var bodyStr string
 	if localEmail != nil {
 		bodyStr, _ = email.ExtractPlainBodyText(localEmail)
-		fromHeader = localEmail.Header.Get("From")
 	}
 	bodyStr = email.StripHTML(bodyStr)
 	if len(bodyStr) > 8192 {
 		bodyStr = bodyStr[:8192]
 	}
-	h := checkContentHeuristics(subject, fromHeader, bodyStr, config)
+	h := checkContentHeuristics(subject, bodyStr, config)
 	applyHeuristicSymbols(resp, h)
 	return resp, contentChecks(h, cr, config), float32(cr.Score), nil
 }
@@ -401,35 +402,11 @@ func (r *scanRun) judge(msgID email.ID, emailBytes []byte, prior *msg.Info, dec 
 	return resp, ev, nil
 }
 
-// dedupeIDs drops repeated message IDs, preserving first-seen order.
-//
-// Emails dispatches one goroutine per ID; scanOne's
-// "already classified" check and its eventual classification write are not
-// atomic with each other, so two workers given the same ID would both pass
-// the check, both redo the classification work, and both append their
-// result to the same output slice. A caller that merges IDs from more than
-// one source -- a virtual/search result set alongside a folder listing, or a
-// backend returning the same ID across pages -- can hand Emails such a
-// duplicate, so it is deduplicated once here rather than trusting every
-// caller to do it.
-func dedupeIDs(ids []email.ID) []email.ID {
-	seen := make(map[email.ID]bool, len(ids))
-	out := make([]email.ID, 0, len(ids))
-	for _, id := range ids {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	return out
-}
-
 // Emails scans ids and returns the IDs judged spam, the IDs from blacklisted
 // senders, and each scanned message's full verdict. Duplicate IDs are scanned
 // once, and any scan error aborts the batch and is returned with no results.
 func Emails(rep report.Reporter, ids []email.ID, config *cfg_g.Config, _ string) ([]email.ID, []email.ID, map[email.ID]*Response, error) {
-	ids = dedupeIDs(ids)
+	ids = email.DedupeIDs(ids)
 	collector := &scanCollector{
 		scanResults: make(map[email.ID]*Response),
 	}

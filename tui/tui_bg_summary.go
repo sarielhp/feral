@@ -12,6 +12,7 @@ import (
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/llm"
+	"github.com/sarielhp/feral/mailclient"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -93,7 +94,7 @@ func (m *tuiModel) summarizeCurrentEmail() (tea.Model, tea.Cmd) {
 	// 1. Check in-memory cache
 	if cachedSummary, ok := m.summaryCache[targetID]; ok && cachedSummary != "" {
 		m.showSummary = true
-		m.summaryContent = cachedSummary
+		m.summaryContent = email.SanitizeText(cachedSummary)
 		m.summaryEmailID = targetID
 		m.populateSummaryMetadata(targetID)
 		m.setupSummaryViewport()
@@ -105,7 +106,7 @@ func (m *tuiModel) summarizeCurrentEmail() (tea.Model, tea.Cmd) {
 	if diskSummary, err := msg.ReadSummary(downloadDir, targetID); err == nil && strings.TrimSpace(diskSummary) != "" {
 		m.summaryCache[targetID] = diskSummary
 		m.showSummary = true
-		m.summaryContent = diskSummary
+		m.summaryContent = email.SanitizeText(diskSummary)
 		m.summaryEmailID = targetID
 		m.populateSummaryMetadata(targetID)
 		m.setupSummaryViewport()
@@ -181,6 +182,45 @@ func (m *tuiModel) populateSummaryMetadata(targetID email.ID) {
 	}
 }
 
+// llmMessage is a message as an LLM prompt reads it: decoded headers and
+// the plain text of its body.
+type llmMessage struct {
+	from, subject, date string
+	messageID           string
+	body                string
+}
+
+// readMessageForLLM fetches a message through the accessor and decodes what
+// a prompt needs from it.
+func (m *tuiModel) readMessageForLLM(id email.ID) (llmMessage, error) {
+	return readMessageForLLMFrom(m.client, id)
+}
+
+// readMessageForLLMFrom is readMessageForLLM over an explicit client, for
+// a request running on a command goroutine over the client it captured.
+func readMessageForLLMFrom(client mailclient.MailClient, id email.ID) (llmMessage, error) {
+	if client == nil {
+		return llmMessage{}, fmt.Errorf("could not retrieve email content: no mail client")
+	}
+	data, err := client.GetRawMessage(id)
+	if err != nil {
+		return llmMessage{}, fmt.Errorf("could not retrieve email content: %w", err)
+	}
+	parsedMail, err := mail.ReadMessage(bytes.NewReader(data))
+	if err != nil {
+		return llmMessage{}, fmt.Errorf("failed to parse email: %w", err)
+	}
+	dec := new(mime.WordDecoder)
+	body, _ := email.ExtractPlainBodyText(parsedMail)
+	return llmMessage{
+		from:      email.DecDecode(dec, parsedMail.Header.Get("From")),
+		subject:   email.DecDecode(dec, parsedMail.Header.Get("Subject")),
+		date:      parsedMail.Header.Get("Date"),
+		messageID: strings.TrimSpace(parsedMail.Header.Get("Message-ID")),
+		body:      body,
+	}, nil
+}
+
 func (m *tuiModel) summarizeEmailCmd(id email.ID) tea.Cmd {
 	return func() tea.Msg {
 		cfg := m.Config()
@@ -195,21 +235,11 @@ func (m *tuiModel) summarizeEmailCmd(id email.ID) tea.Cmd {
 
 		// Through the accessor: summarizing runs in the background, so a
 		// download here costs nothing the user is waiting on.
-		data, err := m.client.GetRawMessage(id)
+		lm, err := m.readMessageForLLM(id)
 		if err != nil {
-			return summaryLoadedMsg{id: id, err: fmt.Errorf("could not retrieve email content: %w", err)}
+			return summaryLoadedMsg{id: id, err: err}
 		}
-
-		parsedMail, err := mail.ReadMessage(bytes.NewReader(data))
-		if err != nil {
-			return summaryLoadedMsg{id: id, err: fmt.Errorf("failed to parse email: %w", err)}
-		}
-
-		dec := new(mime.WordDecoder)
-		subj := email.DecDecode(dec, parsedMail.Header.Get("Subject"))
-		frm := email.DecDecode(dec, parsedMail.Header.Get("From"))
-		dateStr := parsedMail.Header.Get("Date")
-		bodyText, _ := email.ExtractPlainBodyText(parsedMail)
+		frm, subj, dateStr, bodyText := lm.from, lm.subject, lm.date, lm.body
 
 		// Check on-disk cache first
 		if cached, readErr := msg.ReadSummary(downloadDir, id); readErr == nil && strings.TrimSpace(cached) != "" {

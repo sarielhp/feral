@@ -96,6 +96,11 @@ func TestExecuteHTTPUnsubscribe_BlocksSSRF(t *testing.T) {
 		{"http://10.0.0.1/admin", "blocked"},
 		{"http://192.168.1.1/router", "blocked"},
 		{"http://172.16.0.1/test", "blocked"},
+		{"http://100.64.0.1/tailscale", "blocked"},
+		{"http://100.100.100.200/latest/meta-data/", "blocked"},
+		{"http://0.0.0.1/thisnet", "blocked"},
+		{"http://224.0.0.1/multicast", "blocked"},
+		{"http://[64:ff9b::169.254.169.254]/nat64", "blocked"},
 		{"file:///etc/passwd", "unsupported scheme"},
 		{"ftp://example.com/unsub", "unsupported scheme"},
 	}
@@ -141,6 +146,12 @@ func TestParseListUnsubscribe(t *testing.T) {
 	}
 	if httpURL != expectedHTTP {
 		t.Errorf("httpURL = %q, want %q", httpURL, expectedHTTP)
+	}
+
+	commaURI := `<HTTPS://example.com/u?a=1,2>, <MAILTO:list+a,b@example.com>`
+	gotMailto, gotHTTP := ParseListUnsubscribe(commaURI)
+	if gotMailto != "MAILTO:list+a,b@example.com" || gotHTTP != "HTTPS://example.com/u?a=1,2" {
+		t.Errorf("ParseListUnsubscribe with comma/case = (%q, %q)", gotMailto, gotHTTP)
 	}
 }
 

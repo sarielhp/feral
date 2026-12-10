@@ -8,6 +8,7 @@ import (
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/followup"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/last"
 	"github.com/sarielhp/feral/mailclient"
@@ -371,10 +372,11 @@ func (s stubTUI) Compose(c *cfg_g.Config, opts ComposeOptions) error {
 }
 
 type stubAccounts struct {
-	TokenPathFn func(string, cfg_acc.AccountConfig) (string, error)
-	OpenMboxFn  func(*cfg_g.Config, string, cachedir.Account) (mailclient.MailClient, error)
-	MigrateFn   func(context.Context, *cfg_g.Config, cfg_acc.AccountConfig) (outlookids.Report, error)
-	RenameFn    func(*cfg_g.Config, string, string) (cfg_g.AccountRename, error)
+	TokenPathFn  func(string, cfg_acc.AccountConfig) (string, error)
+	OpenMboxFn   func(*cfg_g.Config, string, cachedir.Account) (mailclient.MailClient, error)
+	MigrateFn    func(context.Context, *cfg_g.Config, cfg_acc.AccountConfig) (outlookids.Report, error)
+	RenameFn     func(*cfg_g.Config, string, string) (cfg_g.AccountRename, error)
+	TokenFilesFn func(string, cfg_acc.AccountConfig) []string
 }
 
 func (s stubAccounts) RenameAccount(c *cfg_g.Config, ident, to string) (cfg_g.AccountRename, error) {
@@ -382,6 +384,13 @@ func (s stubAccounts) RenameAccount(c *cfg_g.Config, ident, to string) (cfg_g.Ac
 		return cfg_g.AccountRename{}, ErrNotConfigured
 	}
 	return s.RenameFn(c, ident, to)
+}
+
+func (s stubAccounts) TokenFiles(dir string, acc cfg_acc.AccountConfig) []string {
+	if s.TokenFilesFn == nil {
+		return nil
+	}
+	return s.TokenFilesFn(dir, acc)
 }
 
 func (s stubAccounts) TokenPath(dir string, acc cfg_acc.AccountConfig) (string, error) {
@@ -408,6 +417,8 @@ func (s stubAccounts) MigrateOutlookIDs(ctx context.Context, c *cfg_g.Config, ac
 type stubContacts struct {
 	ListFn       func(*cfg_g.Config, string) error
 	SearchFn     func(*cfg_g.Config, string) error
+	LookupFn     func(*cfg_g.Config, string, int) error
+	CheckFn      func(*cfg_g.Config, bool) error
 	ImportMuttFn func(*cfg_g.Config, string) error
 	SyncGoogleFn func(*cfg_g.Config, string) error
 	PathFn       func(*cfg_g.Config) error
@@ -444,6 +455,20 @@ func (s stubContacts) Search(c *cfg_g.Config, q string) error {
 		return ErrNotConfigured
 	}
 	return s.SearchFn(c, q)
+}
+
+func (s stubContacts) Lookup(c *cfg_g.Config, q string, limit int) error {
+	if s.LookupFn == nil {
+		return ErrNotConfigured
+	}
+	return s.LookupFn(c, q, limit)
+}
+
+func (s stubContacts) Check(c *cfg_g.Config, fix bool) error {
+	if s.CheckFn == nil {
+		return ErrNotConfigured
+	}
+	return s.CheckFn(c, fix)
 }
 
 func (s stubContacts) ImportMutt(c *cfg_g.Config, p string) error {
@@ -508,9 +533,10 @@ func (s stubSend) Reply(c *cfg_g.Config, opts ReplyOptions) error {
 }
 
 type stubOutbox struct {
-	ListFn   func(*cfg_g.Config) ([]outbox.Entry, error)
-	FlushFn  func(*cfg_g.Config) ([]outbox.FlushResult, error)
-	RemoveFn func(*cfg_g.Config, string) error
+	ListFn    func(*cfg_g.Config) ([]outbox.Entry, error)
+	FlushFn   func(*cfg_g.Config) ([]outbox.FlushResult, error)
+	RemoveFn  func(*cfg_g.Config, string) error
+	ReleaseFn func(*cfg_g.Config, string) error
 }
 
 func (s stubOutbox) List(c *cfg_g.Config) ([]outbox.Entry, error) {
@@ -532,6 +558,13 @@ func (s stubOutbox) Remove(c *cfg_g.Config, id string) error {
 		return ErrNotConfigured
 	}
 	return s.RemoveFn(c, id)
+}
+
+func (s stubOutbox) Release(c *cfg_g.Config, id string) error {
+	if s.ReleaseFn == nil {
+		return ErrNotConfigured
+	}
+	return s.ReleaseFn(c, id)
 }
 
 type stubWatch struct {
@@ -610,4 +643,34 @@ func (s stubSnooze) Wake(c *cfg_g.Config, refs []string) ([]snooze.Entry, error)
 func (s stubSnooze) Forget(c *cfg_g.Config, refs []string) ([]snooze.Entry, error) {
 	s.record("forget")
 	return s.Select(c, refs)
+}
+
+// stubFollowup records which calls were made over a fixed list of
+// entries, as stubSnooze does.
+type stubFollowup struct {
+	entries []followup.Entry
+	calls   *[]string
+	due     *time.Time
+}
+
+func (s stubFollowup) record(call string) {
+	if s.calls != nil {
+		*s.calls = append(*s.calls, call)
+	}
+}
+
+func (s stubFollowup) Record(_ *cfg_g.Config, _ mailclient.MailClient, ref string, due time.Time) (followup.Entry, error) {
+	s.record("record")
+	if s.due != nil {
+		*s.due = due
+	}
+	return followup.Entry{ID: email.ID(ref), Due: due, Subject: "subject " + ref}, nil
+}
+
+func (s stubFollowup) List(*cfg_g.Config) ([]followup.Entry, error) { return s.entries, nil }
+
+func (s stubFollowup) Forget(_ *cfg_g.Config, refs []string) ([]followup.Entry, error) {
+	s.record("forget")
+	matched, _ := followup.Select(s.entries, refs)
+	return matched, nil
 }

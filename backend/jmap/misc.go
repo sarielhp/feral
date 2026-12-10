@@ -31,6 +31,12 @@ func (c *client) GetLabelItems() ([]cfg_acc.Item, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A method-level error lists no mailbox: an empty listing here is
+	// persisted by the caller as the folder list, denying folders the
+	// server holds.
+	if err := methodOutcomeError(resp, "Mailbox/get", (*mailbox.GetResponse)(nil)); err != nil {
+		return nil, err
+	}
 
 	var mbs []*mailbox.Mailbox
 	for _, inv := range resp.Responses {
@@ -49,6 +55,7 @@ func (c *client) GetLabelItems() ([]cfg_acc.Item, error) {
 			MessagesTotal:  int64(mb.TotalEmails),
 			MessagesUnread: int64(mb.UnreadEmails),
 			IsLabel:        true,
+			Role:           string(mb.Role),
 		})
 	}
 
@@ -62,18 +69,21 @@ func mailboxFullPath(mbs []*mailbox.Mailbox) func(*mailbox.Mailbox) string {
 	for _, mb := range mbs {
 		byID[mb.ID] = mb
 	}
-	var fullPath func(mb *mailbox.Mailbox) string
-	fullPath = func(mb *mailbox.Mailbox) string {
-		if mb.ParentID == "" {
+	var fullPath func(mb *mailbox.Mailbox, seen map[jmap.ID]bool) string
+	fullPath = func(mb *mailbox.Mailbox, seen map[jmap.ID]bool) string {
+		if mb.ParentID == "" || seen[mb.ID] {
 			return mb.Name
 		}
 		parent, exists := byID[mb.ParentID]
-		if !exists {
+		if !exists || seen[parent.ID] {
 			return mb.Name
 		}
-		return fullPath(parent) + "/" + mb.Name
+		seen[mb.ID] = true
+		return fullPath(parent, seen) + "/" + mb.Name
 	}
-	return fullPath
+	return func(mb *mailbox.Mailbox) string {
+		return fullPath(mb, make(map[jmap.ID]bool))
+	}
 }
 
 func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) error {
@@ -124,6 +134,11 @@ func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) err
 	if err != nil {
 		return err
 	}
+	// A method-level error refuses the rename as a whole; the success line
+	// below may only print once the server is known to have answered.
+	if err := methodOutcomeError(resp, "Mailbox/set", (*mailbox.SetResponse)(nil)); err != nil {
+		return err
+	}
 
 	for _, inv := range resp.Responses {
 		if r, ok := inv.Args.(*mailbox.SetResponse); ok {
@@ -163,6 +178,11 @@ func (c *client) DeleteLabel(folder label.Folder) error {
 	if err != nil {
 		return err
 	}
+	// A method-level error refuses the deletion as a whole; the success
+	// line below may only print once the server is known to have answered.
+	if err := methodOutcomeError(resp, "Mailbox/set", (*mailbox.SetResponse)(nil)); err != nil {
+		return err
+	}
 
 	for _, inv := range resp.Responses {
 		if r, ok := inv.Args.(*mailbox.SetResponse); ok {
@@ -178,7 +198,15 @@ func (c *client) DeleteLabel(folder label.Folder) error {
 
 func selectJMAPRulesToExport(rep report.Reporter, rules []cfg_acc.Rule, forceLearn bool, accountName string) []cfg_acc.Rule {
 	var rulesToExport []cfg_acc.Rule
+	reportedListRule := false
 	for _, rule := range rules {
+		if strings.TrimSpace(rule.List) != "" {
+			if !reportedListRule {
+				rep.Warnf("Note: list rules are applied by feral, not exported to the server\n")
+				reportedListRule = true
+			}
+			continue
+		}
 		if rule.Internal {
 			continue
 		}
@@ -199,6 +227,10 @@ func selectJMAPRulesToExport(rep report.Reporter, rules []cfg_acc.Rule, forceLea
 
 func markRulesExported(rules []cfg_acc.Rule) {
 	for i := range rules {
+		if strings.TrimSpace(rules[i].List) != "" {
+			rules[i].Exported = false
+			continue
+		}
 		if !rules[i].Internal {
 			rules[i].Exported = true
 		}
@@ -228,7 +260,7 @@ func (c *client) ExportRules() error {
 	c.rep.Warnf("Note: Server-side filter creation is not supported by this JMAP server.\n")
 	c.rep.Warnf("Rules will be marked as exported locally in config.\n\n")
 	for _, r := range rulesToExport {
-		c.rep.Printf("  - %s -> %s\n", r.Sender, r.Label)
+		c.rep.Printf("  - %s -> %s\n", cfg_g.RuleDesc(r), r.Label)
 	}
 
 	markRulesExported(resolved.Account.Rules)
@@ -269,9 +301,15 @@ func (c *client) GetFilters() (mailclient.FilterListing, error) {
 		if rule.Subject != "" {
 			match = append(match, "Subject: "+rule.Subject)
 		}
+		if rule.List != "" {
+			match = append(match, "List: "+rule.List)
+		}
 		id := rule.Sender
 		if id == "" {
 			id = rule.Subject
+		}
+		if id == "" && rule.List != "" {
+			id = "list " + rule.List
 		}
 		if id == "" {
 			id = "(no criteria)"

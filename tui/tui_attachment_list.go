@@ -2,14 +2,14 @@ package tui
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	"github.com/charmbracelet/bubbles/viewport"
@@ -233,13 +233,8 @@ func (m *tuiModel) quickSaveAttachment(idx int) (tea.Model, tea.Cmd) {
 		m.saveStatusTime = time.Now()
 		return m, nil
 	}
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		m.saveStatus = "Error creating dir: " + err.Error()
-		m.saveStatusTime = time.Now()
-		return m, nil
-	}
-	destPath := filepath.Join(destDir, att.Filename)
-	if err := os.WriteFile(destPath, att.Data, 0644); err != nil {
+	destPath, err := writeNewFile(destDir, att.Filename, att.Data)
+	if err != nil {
 		m.saveStatus = "Error saving: " + err.Error()
 		m.saveStatusTime = time.Now()
 		return m, nil
@@ -287,10 +282,12 @@ func (m *tuiModel) openAttachmentExternally(idx int, openedPrefix, errorPrefix s
 	att := m.attachments[idx]
 	tmpFile, err := writeTempAttachment(att)
 	if err == nil {
-		m.openAttachmentFile(att, tmpFile)
-		m.saveStatus = openedPrefix + att.Filename
-	} else {
+		err = m.openAttachmentFile(att, tmpFile)
+	}
+	if err != nil {
 		m.saveStatus = errorPrefix + err.Error()
+	} else {
+		m.saveStatus = openedPrefix + att.Filename
 	}
 	m.saveStatusTime = time.Now()
 }
@@ -382,10 +379,7 @@ func (m *tuiModel) renderAttachmentViewer() string {
 		attSize = len(m.attachments[m.attachmentListCursor].Data)
 	}
 
-	subj := m.currentEmailSubject()
-	if len(subj) > 30 {
-		subj = subj[:27] + "..."
-	}
+	subj := email.BidiDisplay(terminal.Truncate(email.SanitizeLine(m.currentEmailSubject()), 30))
 	headerText := fmt.Sprintf("Folder: %s | Message: %s | Attachment: %s (%s)",
 		m.currentF, subj, attName, formatFileSize(attSize))
 
@@ -413,6 +407,40 @@ func (m *tuiModel) renderAttachmentViewer() string {
 	return lipgloss.NewStyle().Background(bg).Width(m.width).Height(m.height).Render(content)
 }
 
+// attachmentColumns are the widths the attachment list's columns take
+// at the model's width: the name column, which takes the leftover width
+// (measured from the widest row prefix, so the name field is one width
+// for every row), the size and MIME columns, and the room a [DELETED]
+// badge needs when any row carries one. Below 72 columns the MIME
+// column is dropped so no row wraps.
+func (m *tuiModel) attachmentColumns() (nameW, sizeW, mimeW, delW int, showMime bool) {
+	showMime = m.width >= 72
+	iconW := 0
+	for i, att := range m.attachments {
+		sizeW = max(sizeW, terminal.Cells(formatFileSize(len(att.Data))))
+		mime := att.ContentType
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		mimeW = max(mimeW, terminal.Cells(mime))
+		iconW = max(iconW, terminal.Cells(strings.TrimSpace(getAttachmentIcon(att))))
+		if m.attachmentDeleted[i] {
+			delW = terminal.Cells(" [DELETED]")
+		}
+	}
+	if mimeW > 22 {
+		mimeW = 22
+	}
+	suffixW := 1 + sizeW + delW
+	if showMime {
+		suffixW += 3 + mimeW
+	}
+	// Zone prefix, cursor, widest row number, ". ", "[", icon, "] ".
+	prefixW := 2 + 2 + terminal.Cells(strconv.Itoa(len(m.attachments))) + 2 + 1 + iconW + 2
+	nameW = max(1, m.width-prefixW-suffixW)
+	return nameW, sizeW, mimeW, delW, showMime
+}
+
 func (m *tuiModel) renderAttachmentListMenu() string {
 	t := m.theme.Theme()
 	bg := lipgloss.Color("#1a1a35")
@@ -424,12 +452,13 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 		Bold(true).
 		Padding(0, 1)
 
-	subj := m.currentEmailSubject()
-	if len(subj) > 40 {
-		subj = subj[:37] + "..."
+	subjRoom := 40
+	titleHead := fmt.Sprintf("📎 ATTACHMENTS & PARTS (%d) — Message: ", len(m.attachments))
+	if m.width > 0 {
+		subjRoom = max(1, m.width-2-terminal.Cells(titleHead))
 	}
-	title := fmt.Sprintf("📎 ATTACHMENTS & PARTS (%d) — Message: %s", len(m.attachments), subj)
-	header := headerStyle.Render(title)
+	subj := email.BidiDisplay(terminal.Truncate(email.SanitizeLine(m.currentEmailSubject()), subjRoom))
+	header := headerStyle.Render(titleHead + subj)
 
 	div := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Get(render.ColorBorder))).
 		Render(strings.Repeat("─", boxW))
@@ -437,6 +466,7 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 	var lines []string
 	lines = append(lines, header, div, "")
 
+	nameW, sizeW, mimeW, _, showMime := m.attachmentColumns()
 	availH := max(5, m.height-7)
 	for i, att := range m.attachments {
 		if i >= availH {
@@ -462,8 +492,14 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 			delBadge = " " + lipgloss.NewStyle().Foreground(lipgloss.Color("#e06c75")).Bold(true).Render("[DELETED]")
 		}
 
-		rowText := fmt.Sprintf("%s%d. [%s] %-30s %10s   %-22s%s",
-			cursor, i+1, strings.TrimSpace(icon), truncateString(att.Filename, 30), sizeStr, truncateString(mimeStr, 22), delBadge)
+		prefix := fmt.Sprintf("%s%d. [%s] ", cursor, i+1, strings.TrimSpace(icon))
+		name := terminal.Pad(fitMiddle(att.Filename, nameW), nameW)
+		sizePart := strings.Repeat(" ", max(0, sizeW-terminal.Cells(sizeStr))) + sizeStr
+		rowText := prefix + name + " " + sizePart
+		if showMime {
+			rowText += "   " + terminal.Fit(mimeStr, mimeW)
+		}
+		rowText += delBadge
 
 		if isCursor {
 			rowText = lipgloss.NewStyle().
@@ -512,16 +548,6 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 	lines = append(lines, footer)
 	content := strings.Join(lines, "\n")
 	return lipgloss.NewStyle().Background(bg).Width(m.width).Height(m.height).Render(content)
-}
-
-func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	if maxLen <= 3 {
-		return s[:maxLen]
-	}
-	return s[:maxLen-3] + "..."
 }
 
 // attachmentListHints are the clickable hints of the attachment list and

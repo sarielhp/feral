@@ -3,14 +3,15 @@ package runner
 import (
 	"bytes"
 	"fmt"
-	"github.com/sarielhp/feral/cache/cachedir"
 	"io"
-	"net/mail"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/sarielhp/feral/cache/cachedir"
 
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -150,17 +151,29 @@ func collectSubtreeEmails(node *email.ThreadNode) []*email.Email {
 func resolveExportItems(dlDir cachedir.Account, client mailclient.MailClient, targetID email.ID, targetRaw []byte, threadEmails []*email.Email) []exportItem {
 	var items []exportItem
 	for _, em := range threadEmails {
-		raw := targetRaw
-		if em.ID != targetID {
-			data, err := msg.Read(dlDir, em.ID)
-			if err == nil && len(data) > 0 {
+		// Only the target itself may use targetRaw. A member whose bytes can
+		// be read from neither the cache nor the server is skipped, with a
+		// warning: exporting it with the target's bytes would put the target
+		// message into the export again under this member's identity.
+		var raw []byte
+		switch {
+		case em.ID == targetID:
+			raw = targetRaw
+		default:
+			if data, err := msg.Read(dlDir, em.ID); err == nil && len(data) > 0 {
 				raw = data
-			} else if client != nil {
-				remoteData, rErr := client.GetRawMessage(em.ID)
-				if rErr == nil && len(remoteData) > 0 {
-					raw = remoteData
-				}
+				break
 			}
+			if client == nil {
+				slog.Warn("skipping unreadable thread member in export", slog.String("id", string(em.ID)))
+				break
+			}
+			remoteData, rErr := client.GetRawMessage(em.ID)
+			if rErr == nil && len(remoteData) > 0 {
+				raw = remoteData
+				break
+			}
+			slog.Warn("skipping unreadable thread member in export", slog.String("id", string(em.ID)), slog.Any("error", rErr))
 		}
 		if len(raw) > 0 {
 			items = append(items, exportItem{
@@ -246,7 +259,7 @@ func isFromLine(line []byte) bool {
 }
 
 func extractSenderEmail(fromRaw string) string {
-	if addr, err := mail.ParseAddress(fromRaw); err == nil && addr != nil && addr.Address != "" {
+	if addr, err := email.ParseAddress(fromRaw); err == nil && addr != nil && addr.Address != "" {
 		return addr.Address
 	}
 	trimmed := strings.TrimSpace(fromRaw)
@@ -334,10 +347,9 @@ func writeEML(out io.Writer, items []exportItem, outputDir string, rep report.Re
 	}
 
 	for i, item := range items {
-		// The running number already keeps names apart, so the subject is
-		// simply cut to length.
-		safeSubj := email.ShortStem(email.SubjectFileStem(item.Subject), email.FileStemLimit, nil)
-		filename := fmt.Sprintf("%03d_%s.eml", i+1, safeSubj)
+		// The running number keeps the thread's order; the rest is the name
+		// the TUI's save gives the same message.
+		filename := fmt.Sprintf("%03d_%s.eml", i+1, email.MessageFileStem(item.ID, item.Date))
 		filePath := filepath.Join(outputDir, filename)
 		if err := os.WriteFile(filePath, item.Raw, 0644); err != nil {
 			return fmt.Errorf("writing %s: %w", filePath, err)

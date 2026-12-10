@@ -48,12 +48,13 @@ const (
 	SchemeGraphDefault   IDScheme = "graph-default"   // changes when the message moves
 	SchemeGraphImmutable IDScheme = "graph-immutable" // survives a move
 	SchemeMbox           IDScheme = "mbox-message-id-v1"
+	SchemeIMAPUID        IDScheme = "imap-uid-v1" // encodes folder, UIDVALIDITY and UID
 )
 
 var knownSchemes = map[IDScheme]string{
 	SchemeGmail: "gmail", SchemeJMAP: "jmap",
 	SchemeGraphDefault: "outlook", SchemeGraphImmutable: "outlook",
-	SchemeMbox: "mbox",
+	SchemeMbox: "mbox", SchemeIMAPUID: "imap",
 }
 
 // Manifest is an account cache's description of itself.
@@ -241,6 +242,8 @@ func inferScheme(acct cachedir.Account, backend string) (IDScheme, error) {
 		return SchemeJMAP, nil
 	case "mbox":
 		return SchemeMbox, nil
+	case "imap":
+		return SchemeIMAPUID, nil
 	case "outlook":
 		if _, err := os.Stat(filepath.Join(acct.Path(), legacyImmutableMarker)); err == nil {
 			return SchemeGraphImmutable, nil
@@ -316,13 +319,14 @@ func ImmutableIDs(acct cachedir.Account) bool {
 }
 
 // IDsChangeOnMove reports whether the cache's message IDs are ones the server
-// replaces when a message moves to another folder (Outlook's default IDs), so
-// an ID recorded before a move names nothing after it. A cache with no
-// manifest, or a damaged one, answers false; the client factory refuses those
-// before anything moves.
+// replaces when a message moves to another folder (Outlook's default IDs, and
+// IMAP's, whose ID names one folder's UID under one UIDVALIDITY), so an ID
+// recorded before a move names nothing after it. A cache with no manifest, or
+// a damaged one, answers false; the client factory refuses those before
+// anything moves.
 func IDsChangeOnMove(acct cachedir.Account) bool {
 	m, ok, err := Read(acct)
-	return err == nil && ok && m.IDScheme == SchemeGraphDefault
+	return err == nil && ok && (m.IDScheme == SchemeGraphDefault || m.IDScheme == SchemeIMAPUID)
 }
 
 // MarkImmutableIDs records that an Outlook cache is keyed by immutable IDs.

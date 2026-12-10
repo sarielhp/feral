@@ -12,6 +12,7 @@ bin/
 
 .aider*
 archive/
+!plans/archive/
 old_code/
 # DEL_THIS_LINE 19871
 

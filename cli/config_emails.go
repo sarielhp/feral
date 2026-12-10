@@ -8,6 +8,7 @@ import (
 
 	"github.com/sarielhp/clihelp"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/terminal"
 )
 
 // The user's own addresses: `config emails` lists every address feral
@@ -111,10 +112,10 @@ func writeOwnAddresses(w io.Writer, own []cfg_g.OwnAddress) {
 	}
 	width := 0
 	for _, a := range own {
-		width = max(width, len(a.Address))
+		width = max(width, terminal.Cells(a.Address))
 	}
 	for _, a := range own {
-		fmt.Fprintf(w, "  %-*s  %s\n", width, a.Address, ownSourcesText(a.Sources))
+		fmt.Fprintf(w, "  %s  %s\n", terminal.Pad(a.Address, width), ownSourcesText(a.Sources))
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "To change them:")

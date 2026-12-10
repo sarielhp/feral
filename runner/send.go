@@ -114,7 +114,7 @@ func (s SendService) Send(config *cfg_g.Config, opts cli.SendOptions) error {
 	}
 
 	if opts.Queue || !opts.SendAfter.IsZero() {
-		return s.enqueue(config, outbox.Entry{Account: acc.Name, To: toRecipients, Subject: opts.Subject, SendAfter: opts.SendAfter}, rawBytes)
+		return s.enqueue(config, *acc, outbox.Entry{Account: acc.Name, To: toRecipients, Subject: opts.Subject, SendAfter: opts.SendAfter}, rawBytes)
 	}
 
 	s.rep().Infof("Sending email via %s (%s)...", acc.Name, acc.Username)
@@ -181,8 +181,13 @@ func (s SendService) encryptTargets(ctx context.Context, recipients []string, se
 	if sender == "" {
 		return targets
 	}
-	if pgp.HasPublicKey(ctx, sender) {
+	has, err := pgp.HasPublicKey(ctx, sender)
+	if err == nil && has {
 		return append(targets, sender)
+	}
+	if err != nil {
+		s.rep().Warnf("Could not check for a public key for %s (%v); the copy saved to Sent will not be readable here", sender, err)
+		return targets
 	}
 	s.rep().Warnf("No public key for %s; the copy saved to Sent will not be readable here", sender)
 	return targets
@@ -303,14 +308,14 @@ func (s SendService) sendRaw(config *cfg_g.Config, opts cli.SendOptions) error {
 	if config != nil {
 		cacheRoot = config.CacheRoot
 	}
-	to := msg.Header.Get("To")
+	to := email.DisplayAddressList(msg.Header.Get("To"))
 	if to == "" {
 		to = strings.Join(opts.To, ", ")
 	}
-	subj := msg.Header.Get("Subject")
+	subj := email.DecodeHeader(nil, msg.Header.Get("Subject"))
 
 	if opts.Queue || !opts.SendAfter.IsZero() {
-		return s.enqueue(config, outbox.Entry{Account: acc.Name, To: []string{to}, Subject: subj, SendAfter: opts.SendAfter}, opts.RawBytes)
+		return s.enqueue(config, *acc, outbox.Entry{Account: acc.Name, To: []string{to}, Subject: subj, SendAfter: opts.SendAfter}, opts.RawBytes)
 	}
 
 	s.rep().Infof("Sending raw email via %s (%s)...", acc.Name, acc.Username)
@@ -328,10 +333,15 @@ func inferAccountFromFromHeader(config *cfg_g.Config, fromHeader string) string 
 	if config == nil || fromHeader == "" {
 		return ""
 	}
-	addr, err := mail.ParseAddress(fromHeader)
-	if err != nil {
+	// The From header arrived as sender text, so it is parsed through
+	// email.ParseAddresses, which decodes RFC 2047 names in any charset --
+	// net/mail refuses a name encoded in (for example) ISO-8859-2, and the
+	// account the From address names was silently lost to the default.
+	addrs, err := email.ParseAddresses(fromHeader)
+	if err != nil || len(addrs) == 0 {
 		return ""
 	}
+	addr := addrs[0]
 	for _, acc := range config.Accounts {
 		if strings.EqualFold(acc.Username, addr.Address) ||
 			(acc.UserEmail != "" && strings.EqualFold(acc.UserEmail, addr.Address)) {
@@ -447,7 +457,7 @@ func (s SendService) replyHeadless(config *cfg_g.Config, plan replyPlan) error {
 	sendAddr := plan.Account.GetSendAddress()
 	from := sendAddr
 	if name := plan.Account.GetSenderName(); name != "" && sendAddr != "" {
-		from = fmt.Sprintf("%s <%s>", name, sendAddr)
+		from = email.FormatAddress(name, sendAddr)
 	}
 
 	expandedTo := expandRecipients(config, []string{plan.Details.To})
@@ -555,7 +565,11 @@ func findMessageAcrossAccounts(config *cfg_g.Config, accountName, ref string, re
 		}
 		client, accCfg, errCl := mailops.GetClientForSending(config, acc.Name, rep)
 		if errCl != nil {
-			continue
+			// The cache demonstrably holds this message in this account, so
+			// a client that will not build is the real failure, not a miss:
+			// reporting "not found" sent the user hunting for a message that
+			// is in the cache under their nose.
+			return nil, cfg_acc.AccountConfig{}, "", nil, "", fmt.Errorf("build client for account %q holding message %s: %w", acc.Name, foundID, errCl)
 		}
 		return client, *accCfg, foundID, raw, folderName, nil
 	}
@@ -568,15 +582,24 @@ func findMessageAcrossAccounts(config *cfg_g.Config, accountName, ref string, re
 	// Nothing local knows ref and it is not a short ID, so it can only be a
 	// full server ID.
 	id := email.ID(ref)
+	var buildErr error
+	built := 0
 	for _, acc := range candidates {
 		client, accCfg, errCl := mailops.GetClientForSending(config, acc.Name, rep)
 		if errCl != nil {
+			if buildErr == nil {
+				buildErr = fmt.Errorf("build client for account %q: %w", acc.Name, errCl)
+			}
 			continue
 		}
+		built++
 		raw, errRaw := client.GetRawMessage(id)
 		if errRaw == nil && len(raw) > 0 {
 			return client, *accCfg, id, raw, "", nil
 		}
+	}
+	if built == 0 && buildErr != nil {
+		return nil, cfg_acc.AccountConfig{}, "", nil, "", buildErr
 	}
 
 	return nil, cfg_acc.AccountConfig{}, "", nil, "", fmt.Errorf("message %q not found in configured accounts", ref)
@@ -587,9 +610,12 @@ func findMessageAcrossAccounts(config *cfg_g.Config, accountName, ref string, re
 // be queued anyway and went out later.
 var ErrQueueReadOnly = errors.New("queueing refused under --read-only: the next run without it would send the message")
 
-func refuseQueueReadOnly(config *cfg_g.Config) error {
+func refuseQueueReadOnly(config *cfg_g.Config, acc cfg_acc.AccountConfig) error {
 	if config != nil && config.ReadOnly {
 		return ErrQueueReadOnly
+	}
+	if acc.RefusesChanges() {
+		return fmt.Errorf("queueing refused: account %s is read-only", acc.Name)
 	}
 	return nil
 }
@@ -604,8 +630,8 @@ func (s SendService) noteDryRunSchedule(opts cli.SendOptions) {
 // enqueue puts a built message in the outbox: to be sent by the next flush,
 // or, with a due time (send --at), by the first flush at or after it. Both are
 // refused under --read-only, since the next run without it would send it.
-func (s SendService) enqueue(config *cfg_g.Config, entry outbox.Entry, raw []byte) error {
-	if err := refuseQueueReadOnly(config); err != nil {
+func (s SendService) enqueue(config *cfg_g.Config, acc cfg_acc.AccountConfig, entry outbox.Entry, raw []byte) error {
+	if err := refuseQueueReadOnly(config, acc); err != nil {
 		return err
 	}
 	cacheRoot := ""

@@ -5,19 +5,19 @@ parent: 'feral rule'
 
 # feral rule rm
 
-Remove an auto-labeling rule by sender email address or subject title.
+Remove an auto-labeling rule by sender email address, subject title, or list:<id> for a mailing-list rule.
 
 ## Usage
 
 ```
-feral rule rm <email|title>
+feral rule rm <email|title|list:<id>>
 ```
 
 ## Parameters
 
 | Parameter | Description |
 |-----------|-------------|
-| `<email\|title>` | The sender email or subject title to remove rule for. |
+| `<email\|title\|list:<id>>` | Sender, title or list:<id> to remove. |
 
 ## Flags
 
@@ -35,6 +35,7 @@ feral rule rm <email|title>
 ## Examples
 
 - `feral rule rm notifications@github.com`
+- `feral rule rm list:dev.lists.example.org`
 
 ---
 

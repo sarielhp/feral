@@ -8,6 +8,7 @@ import (
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -209,17 +210,25 @@ func renderUnsubscribeDialog(m *tuiModel) string {
 	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), box)
 }
 
-// wrapUnsubPreview breaks the preview into lines of at most width runes. A
-// link is broken rather than cut: what is confirmed is shown whole.
+// wrapUnsubPreview breaks the preview into lines of at most width cells,
+// each continuation indented. A link is broken rather than cut: what is
+// confirmed is shown whole.
 func wrapUnsubPreview(preview string, width int) []string {
+	// A box too narrow for the indent wraps without it: with it, a
+	// continuation would be all indent and never advance.
+	indent := "    "
+	if width <= 2*len(indent) {
+		indent = ""
+	}
 	var out []string
 	for _, line := range strings.Split(strings.TrimRight(preview, "\n"), "\n") {
-		r := []rune(line)
-		for len(r) > width {
-			out = append(out, string(r[:width]))
-			r = append([]rune("    "), r[width:]...)
+		for terminal.Cells(line) > width {
+			var head string
+			head, line = terminal.Cut(line, width)
+			out = append(out, head)
+			line = indent + line
 		}
-		out = append(out, string(r))
+		out = append(out, line)
 	}
 	if len(out) > unsubPreviewLines {
 		out = append(out[:unsubPreviewLines], "  …")

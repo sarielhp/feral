@@ -9,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/mute"
 )
 
@@ -58,8 +59,10 @@ func (m *tuiModel) filterBySelectedList() (tea.Model, tea.Cmd) {
 
 // toggleMuteSelectedThread mutes the selected message's thread in the
 // account the message belongs to, or unmutes it when it is muted. Under
-// --read-only a mute is refused: it asks the watcher to archive, which
-// --read-only cannot do. Under --dry-run it says what it would do.
+// --read-only -- the session's or that account's own -- a mute is
+// refused: it asks the watcher to archive, which --read-only cannot
+// do. Unmuting is allowed under either. Under --dry-run it says what
+// it would do.
 func (m *tuiModel) toggleMuteSelectedThread() (tea.Model, tea.Cmd) {
 	em := m.findEmailByID(m.currentEmailID())
 	if em == nil {
@@ -77,7 +80,15 @@ func (m *tuiModel) toggleMuteSelectedThread() (tea.Model, tea.Cmd) {
 		acc, _ := m.resolveActiveAccount()
 		account = acc.Name
 	}
-	notice, err := toggleMute(cfg.ConfigDir, account, em, muteMode{readOnly: cfg.ReadOnly, dryRun: cfg.DryRun})
+	// The message's own account may refuse changes while the session
+	// and the active account do not (its row in the unified inbox):
+	// muting there would record an archive the watcher never makes.
+	// toggleMute's readOnly gates only the mute, never the unmute.
+	readOnly := cfg.ReadOnly || m.accountRefusesChanges(account)
+	if client, err := m.targetClient(m.planAction([]email.ID{em.ID}, m.currentF), em.ID); err == nil && mailclient.Refuses(client) {
+		readOnly = true
+	}
+	notice, err := toggleMute(cfg.ConfigDir, account, em, muteMode{readOnly: readOnly, dryRun: cfg.DryRun})
 	if err != nil {
 		m.err = err
 		m.showError = true
@@ -100,27 +111,37 @@ func toggleMute(configDir, account string, em *email.Email, mode muteMode) (stri
 	if err != nil {
 		return "", err
 	}
-	list, err := mute.Load(path)
-	if err != nil {
-		return "", err
-	}
 	thread, err := mute.ThreadOf(em, time.Now())
 	if err != nil {
 		return "", err
 	}
-	if current, muted := list.Match(em); muted {
-		if mode.dryRun {
-			return "dry-run: would unmute this thread", nil
+	var msg string
+	_, err = mute.Update(path, mode.dryRun, func(list *mute.List) bool {
+		if current, muted := list.Match(em); muted {
+			if mode.dryRun {
+				msg = "dry-run: would unmute this thread"
+				return true
+			}
+			list.Remove(current.Key)
+			msg = "Thread unmuted: its new messages reach the inbox again."
+			return true
 		}
-		list.Remove(current.Key)
-		return "Thread unmuted: its new messages reach the inbox again.", list.Save(path)
+		if mode.dryRun {
+			msg = "dry-run: would mute this thread"
+			return true
+		}
+		if mode.readOnly {
+			return false
+		}
+		list.Add(thread)
+		msg = fmt.Sprintf("Thread muted in %s: new messages are archived on arrival (M again to unmute).", account)
+		return true
+	})
+	if err != nil {
+		return "", err
 	}
-	if mode.dryRun {
-		return "dry-run: would mute this thread", nil
-	}
-	if mode.readOnly {
+	if msg == "" && mode.readOnly {
 		return "", errMuteReadOnly
 	}
-	list.Add(thread)
-	return fmt.Sprintf("Thread muted in %s: new messages are archived on arrival (M again to unmute).", account), list.Save(path)
+	return msg, nil
 }

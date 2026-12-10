@@ -45,6 +45,13 @@ func TestParse(t *testing.T) {
 		{"tomorrow 23:59", at(11, 21, 23, 59)},
 		{"today 17:00", at(11, 20, 17, 0)},
 		{"today 9am", at(11, 20, 9, 0)},
+		// 2026-11-20 is a Friday.
+		{"monday 9am", at(11, 23, 9, 0)},
+		{"fri 17:00", at(11, 20, 17, 0)},
+		{"sunday 8am", at(11, 22, 8, 0)},
+		{"next friday 9am", at(11, 27, 9, 0)},
+		{"next monday 9am", at(11, 23, 9, 0)},
+		{"mon", at(11, 23, 9, 0)},
 	}
 	for _, c := range cases {
 		got, err := Parse(c.in, now)
@@ -66,7 +73,7 @@ func TestParseRefusesWhatItCannotRead(t *testing.T) {
 	for _, in := range []string{
 		"", "   ", "+", "+2", "+h", "+2x", "+2h+", "-2h", "2h", "tomorrow", "tomorrow 8",
 		"tomorrow 13pm", "tomorrow 0am", "tomorrow 24:00", "tomorrow 8:60", "yesterday 8am",
-		"next week", "2026-11-20", "2026-13-01 08:00", "20/11/2026 08:00", "+999999d",
+		"next week", "monday 25:00", "blursday 9am", "2026-11-20", "2026-13-01 08:00", "20/11/2026 08:00", "+999999d",
 	} {
 		if got, err := Parse(in, now); !errors.Is(err, ErrUnknownForm) {
 			t.Errorf("Parse(%q) = %v, %v; want ErrUnknownForm", in, got, err)

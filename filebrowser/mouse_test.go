@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sarielhp/feral/filebrowser/zonetest"
+	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
 	zone "github.com/lrstanley/bubblezone"
@@ -127,6 +128,9 @@ func TestDisplayDirKeepsTheEnd(t *testing.T) {
 		{filepath.Join(home, "docs", "talks"), 40, "~/docs/talks"},
 		{"/very/long/path/to/the/folder/we/are/in", 16, "…older/we/are/in"},
 		{"/short", 40, "/short"},
+		// By cells, not runes: each Japanese character is two.
+		{"/data/日本語/書類", 8, "…語/書類"},
+		{"/data/Žužić", 5, "…užić"},
 	} {
 		if got := displayDir(tt.dir, tt.width); got != tt.want {
 			t.Errorf("displayDir(%q, %d) = %q, want %q", tt.dir, tt.width, got, tt.want)
@@ -141,7 +145,7 @@ func TestFooterFitsTheBox(t *testing.T) {
 		for _, m := range []Model{NewFileSelector(t.TempDir(), w, 30), New(t.TempDir(), "x.pdf", w, 30)} {
 			plain := zone.Scan(m.renderFooter())
 			for _, row := range strings.Split(plain, "\n") {
-				if n := len([]rune(row)); n > m.contentWidth() {
+				if n := terminal.Cells(row); n > m.contentWidth() {
 					t.Errorf("width %d: footer row is %d columns, box has %d: %q", w, n, m.contentWidth(), row)
 				}
 			}

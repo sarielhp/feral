@@ -5,7 +5,7 @@ parent: 'feral config'
 
 # feral config set
 
-Set a configuration parameter to a new value. Keys that belong to an account are written to the account -A selects.
+Set a configuration parameter to a new value. Keys that belong to an account are written to the account -A selects. editor takes a whole command line, quoted as a shell would quote it, and stores the program as editor and the rest as editor_args; the arguments are exactly those (nothing is added for a program by name), and the line runs without a shell, so ~ and $VARS are not expanded.
 
 ## Usage
 
@@ -38,6 +38,7 @@ feral config set <key> <value>
 - `feral config set spam_folder Junk`
 - `feral config set limit 50`
 - `feral -A work config set badge 💼` — Tag the work account in All Inboxes
+- `feral config set editor "emacsclient -t"` — The program and its arguments, as one line
 - `feral config set mutt_alias_file ~/.mutt/aliases`
 - `feral config set llm_endpoint http://localhost:4000/v1/chat/completions`
 - `feral config set llm_api_key sk-litellm-master-key`

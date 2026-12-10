@@ -2,13 +2,50 @@ package gmail
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/report"
 	"strings"
 	"time"
 
 	gmailapi "google.golang.org/api/gmail/v1"
 )
+
+// doctorRefusal refuses the diagnostic under --read-only and --dry-run,
+// and on an account that refuses changes (its own read_only, or read-only
+// by construction): the diagnostic builds its own service, so the
+// read-only decorator never sees it, and the account it will act on is
+// the selected one. The warning is the same either way. This is the one
+// place the refusal lives.
+func doctorRefusal(rep report.Reporter, config *Config) error {
+	if config == nil {
+		return nil
+	}
+	if config.ReadOnly || config.DryRun {
+		flag := "--read-only"
+		if config.DryRun {
+			flag = "--dry-run"
+		}
+		rep.Warnf("doctor would create a label, insert a message into INBOX, move it, then delete both.\n")
+		return fmt.Errorf("refusing to run the diagnostic under %s: it mutates the account by design", flag)
+	}
+	if acc, err := cfg_g.Lookup(config.Accounts, string(config.SelectedAccount)); err == nil && acc != nil && acc.RefusesChanges() {
+		rep.Warnf("doctor would create a label, insert a message into INBOX, move it, then delete both.\n")
+		return fmt.Errorf("refusing to run the diagnostic on account %q (read-only): it mutates the account by design", acc.Name)
+	}
+	return nil
+}
+
+// doctorCleanupError joins the diagnostic's deferred cleanup failures into
+// its result. A message cleanup that answers 404 is the message already
+// being gone, which the deferred delete already treats as done.
+func doctorCleanupError(err, labelErr, msgErr error) error {
+	if msgErr != nil && strings.Contains(msgErr.Error(), "404") {
+		msgErr = nil
+	}
+	return errors.Join(err, labelErr, msgErr)
+}
 
 // RunRESTTests verifies the program can create labels, insert and move
 // messages, and clean up after itself.
@@ -19,26 +56,32 @@ import (
 // permissions -- but it makes this the one read path in the program that is not
 // a read.
 //
-// It is therefore refused under --read-only and --dry-run. It used to run
+// It is therefore refused under --read-only and --dry-run, and on an
+// account that refuses changes. It used to run
 // regardless: it builds its own service from a *Config rather than going
 // through the client factory, so the ReadOnlyMailClient decorator that guards
 // every other mutation never sees it, and `feral --read-only doctor`
 // created a label and inserted a message into a mailbox whose owner had just
 // asked for nothing to change.
-func RunRESTTests(rep report.Reporter, config *Config) error {
-	if config != nil && (config.ReadOnly || config.DryRun) {
-		flag := "--read-only"
-		if config.DryRun {
-			flag = "--dry-run"
-		}
-		rep.Warnf("doctor would create a label, insert a message into INBOX, move it, then delete both.\n")
-		return fmt.Errorf("refusing to run the diagnostic under %s: it mutates the account by design", flag)
+func RunRESTTests(rep report.Reporter, config *Config) (err error) {
+	if refusalErr := doctorRefusal(rep, config); refusalErr != nil {
+		return refusalErr
 	}
 
 	srv, err := GetGmailService(rep, config)
 	if err != nil {
 		return err
 	}
+
+	// Cleanup failures are joined into the result, not only logged: a run
+	// whose every step passed but whose deferred label delete then failed
+	// used to report success while leaving its test label on the account.
+	// This defer is registered first so it runs last, after both cleanup
+	// defers below.
+	var labelCleanupErr, msgCleanupErr error
+	defer func() {
+		err = doctorCleanupError(err, labelCleanupErr, msgCleanupErr)
+	}()
 
 	rep.Infof("Starting Gmail API Integration Tests...\n")
 
@@ -59,7 +102,6 @@ func RunRESTTests(rep report.Reporter, config *Config) error {
 	rep.Successf("Created label successfully (ID: %s).\n", labelID)
 
 	// Defer cleanup of the label in case we fail later
-	var labelCleanupErr error
 	defer func() {
 		rep.Infof("Step 5: Deleting recursive label %q...\n", testLabelName)
 		labelCleanupErr = srv.Users.Labels.Delete("me", labelID).Do()
@@ -91,7 +133,6 @@ func RunRESTTests(rep report.Reporter, config *Config) error {
 	rep.Successf("Fake email inserted successfully (ID: %s).\n", msgID)
 
 	// Defer cleanup of the message
-	var msgCleanupErr error
 	defer func() {
 		if msgID != "" {
 			rep.Infof("Step 4: Deleting fake email (ID: %s)...\n", msgID)

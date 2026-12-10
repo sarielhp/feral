@@ -133,7 +133,11 @@ func encryptionTargets(ctx context.Context, opts OutboundOptions) (encryptTo, er
 func EncryptableRecipients(ctx context.Context, recipients []string) ([]string, error) {
 	var usable, missing []string
 	for _, recipient := range dedupe(recipients) {
-		if HasPublicKey(ctx, recipient) {
+		has, err := HasPublicKey(ctx, recipient)
+		if err != nil {
+			return nil, fmt.Errorf("check public key for %s: %w", recipient, err)
+		}
+		if has {
 			usable = append(usable, recipient)
 			continue
 		}

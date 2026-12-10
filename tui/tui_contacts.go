@@ -130,6 +130,7 @@ func (m *tuiModel) insertPickedContacts() (tea.Model, tea.Cmd) {
 	}
 	if p.editing {
 		m.compose.FieldInput = appendRecipients(m.compose.FieldInput, picked)
+		m.compose.FieldCursor.Back = 0
 		return m, nil
 	}
 	field := m.recipientField(p.target)

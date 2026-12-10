@@ -20,7 +20,7 @@ feral spam allow <subcommand> [args...]
 |---------|-------------|
 | [add](spam-allow-add.md) | Add email addresses to allowlist. |
 | [rm (del)](spam-allow-rm.md) | Remove email addresses from allowlist. |
-| [list](spam-allow-list.md) | List allowed email addresses. |
+| [list (ls)](spam-allow-list.md) | List allowed email addresses. |
 
 ## Flags
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/sarielhp/feral/draft"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 
 	"github.com/sarielhp/clihelp"
 )
@@ -51,6 +52,7 @@ func DraftsCmd(session *Session) clihelp.Command {
 func draftsListCmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:        "ls",
+		Aliases:     []string{"list"},
 		Description: "List saved drafts, newest first.",
 		UsageLine:   "feral msg drafts ls",
 		Args:        clihelp.MinimumNArgs(0),
@@ -79,7 +81,7 @@ func runDraftsList(session *Session) error {
 	fmt.Fprintf(session.out(), "%-16s %-16s %-30s %s\n", "ID", "MODIFIED", "TO", "SUBJECT")
 	for _, e := range entries {
 		to, subject := draftSummary(e.Path)
-		fmt.Fprintf(session.out(), "%-16s %-16s %-30s %s\n",
+		fmt.Fprintf(session.out(), "%-16s %-16s %s %s\n",
 			e.ID, e.ModTime.Format("2006-01-02 15:04"), truncateField(to, 30), subject)
 	}
 	return nil
@@ -108,10 +110,7 @@ func readDraftFile(path string) ([]byte, error) {
 }
 
 func truncateField(s string, width int) string {
-	if len(s) <= width {
-		return s
-	}
-	return s[:width-1] + "…"
+	return terminal.Fit(s, width)
 }
 
 func runDraftsRemove(session *Session, ids []string) error {
@@ -120,6 +119,10 @@ func runDraftsRemove(session *Session, ids []string) error {
 		path, err := store.Resolve(id)
 		if err != nil {
 			return err
+		}
+		if session.Config != nil && session.Config.DryRun {
+			fmt.Fprintf(session.out(), "[DRY-RUN] Would remove draft %s\n", id)
+			continue
 		}
 		if err := draft.Remove(path); err != nil {
 			return err

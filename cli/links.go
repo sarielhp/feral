@@ -116,6 +116,7 @@ func linkListCmd(session *Session) clihelp.Command {
 func linkRmCmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:        "rm",
+		Aliases:     []string{"del"},
 		NoAbbrev:    true,
 		Title:       "link rm <name>",
 		Description: "Remove a link and its symlink.",

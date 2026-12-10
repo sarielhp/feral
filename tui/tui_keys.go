@@ -63,6 +63,15 @@ func (m *tuiModel) dispatchLayer(i int, k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.busyBlocks(s) {
 				return m, nil
 			}
+			// Esc and q over the notice cancel what runs under it (a
+			// conversation build, a finder scan or fetch) rather than
+			// falling through to the screen beneath, which would close
+			// that screen. The other keys that got through — the folder
+			// tree while fetching, help — go on below.
+			if s == "esc" || s == "q" {
+				m.dismissLoad()
+				return m, nil
+			}
 			i++
 			continue
 		}
@@ -70,9 +79,19 @@ func (m *tuiModel) dispatchLayer(i int, k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.openHelp()
 			m.showDiag = false
 			m.menuOpen = false
-			m.spamMenuOpen = false
+			m.closeSpamMenu()
 			m.showError = false
 			return m, nil
+		}
+		// The help-search action (Ctrl+P by default) opens help straight
+		// into its search, from every screen below the prompts: the key
+		// is the keymap's, so a remapped help_search is the key that
+		// opens it here, and the prompts keep every key as text. No
+		// handler matched ctrl+p before it was this action -- the list's
+		// and a message's pre-action keys, the tree's, compose's and the
+		// line editor's (which leaves it unhandled) all pass it by.
+		if top.group >= groupModal && m.keyAction(m.screenGroup(), k) == "help_search" {
+			return m.openHelpSearch()
 		}
 		if top.group >= groupBase && s == "ctrl+d" {
 			m.showDiag = true
@@ -154,6 +173,21 @@ func (m *tuiModel) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return model, bgCmd
 	}
 	return model, tea.Batch(cmd, bgCmd)
+}
+
+func (m *tuiModel) toggleFolderTree() {
+	if m.currentF == "" {
+		return
+	}
+	if m.treeOpen {
+		m.closeTree()
+		return
+	}
+	m.treeOpen = true
+	m.showGlobalTree = true
+	m.refreshUnifiedCounts()
+	m.refreshFlaggedCounts()
+	m.buildEntries()
 }
 
 func (m *tuiModel) kDiag(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -300,7 +334,7 @@ func (m *tuiModel) handleGlobalTab(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.mode == modeIndex {
 		if m.eIdx >= 0 && m.eIdx < len(m.emails) {
 			em := m.emails[m.eIdx]
-			if em.ThreadHasReplies || em.ThreadDepth > 0 {
+			if m.tabCyclesThread(em) {
 				m.cycleEmailThreadSubtreeExpansion(em.ID)
 				return m, nil
 			}
@@ -335,16 +369,7 @@ func (m *tuiModel) kGlobalKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "f2", "F2":
 		return m.startSaveMessage()
 	case "f", "F":
-		if m.currentF != "" {
-			if m.treeOpen {
-				m.closeTree()
-			} else {
-				m.treeOpen = true
-				m.showGlobalTree = true
-				m.refreshUnifiedCounts()
-				m.buildEntries()
-			}
-		}
+		m.toggleFolderTree()
 		return m, nil
 	case "h", "?":
 		return m.toggleHelp()
@@ -403,7 +428,7 @@ func (m *tuiModel) openPreviewCurrentEmail() tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	}
-	m.detailH = ""
+	m.clearDetailHeaders()
 	m.detailCrypto = nil
 	m.detail = "(Loading preview...)"
 	cmds = append(cmds, m.loadDetailCmd(m.selectedID))

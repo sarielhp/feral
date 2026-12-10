@@ -157,22 +157,22 @@ func TestFindOriginalMessageEnd(t *testing.T) {
 	})
 }
 
-func TestTruncateLines_IncrementalWidth(t *testing.T) {
+func TestWrapWords_IncrementalWidth(t *testing.T) {
 	input := "the quick brown fox"
-	res := truncateLines(input, 15)
+	res := wrapWords(input, 15)
 	expected := "the quick brown\nfox"
 	if res != expected {
 		t.Errorf("expected %q, got %q", expected, res)
 	}
 
 	singleLine := "short text"
-	if got := truncateLines(singleLine, 20); got != singleLine {
+	if got := wrapWords(singleLine, 20); got != singleLine {
 		t.Errorf("expected %q, got %q", singleLine, got)
 	}
 
 	// Long input to verify performance and consistency
 	longInput := strings.Repeat("word ", 200)
-	resLong := truncateLines(longInput, 30)
+	resLong := wrapWords(longInput, 30)
 	if len(resLong) == 0 {
 		t.Errorf("expected non-empty output for long input")
 	}
@@ -191,10 +191,11 @@ func TestWrapQuotedLine_IncrementalWidth(t *testing.T) {
 		}
 	}
 
-	// Empty body part
+	// An empty quoted line keeps its marker: it is the break between quoted
+	// paragraphs, and dropping it ran them together.
 	empty := WrapQuotedLine("> ", "> ", 20)
-	if len(empty) != 0 {
-		t.Errorf("expected empty result for empty body, got: %v", empty)
+	if len(empty) != 1 || empty[0] != ">" {
+		t.Errorf("expected the bare marker for an empty quoted line, got: %q", empty)
 	}
 
 	// A single word wider than the pane is broken, not left for the

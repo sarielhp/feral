@@ -36,20 +36,7 @@ func (m *tuiModel) adjustScrollOffset() {
 	} else if m.eIdx >= m.indexStart+numLines {
 		m.indexStart = m.eIdx - numLines + 1
 	}
-	var emailDetails []string
-	for _, em := range m.emails {
-		emailDetails = append(emailDetails, fmt.Sprintf("%s(read=%t):%q", em.ID, em.IsRead, em.Subject))
-	}
-	slog.Info("adjustScrollOffset completed",
-		slog.Int("height", m.height),
-		slog.Int("numLines", numLines),
-		slog.Int("emailsCount", len(m.emails)),
-		slog.Any("emails", emailDetails),
-		slog.Int("eIdx", m.eIdx),
-		slog.Int("oldStart", oldStart),
-		slog.Int("newStart", m.indexStart),
-		slog.Int("mode", int(m.mode)),
-	)
+	_ = oldStart
 }
 
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -118,16 +105,18 @@ func (m *tuiModel) resizeModalViewports(msg tea.WindowSizeMsg) {
 			m.followHelpCursor()
 		} else {
 			m.helpScroll = min(m.helpScroll, helpScrollBound(m))
+			m.followHelpLine()
 		}
 	}
 }
 
 func (m *tuiModel) handleFoldersLoaded(msg foldersLoadedMsg) (tea.Model, tea.Cmd) {
 	folders := msg.folders
-	unified := m.unifiedInboxItems()
-	// The tree the folder pane shows is the global one, so the unified inbox
-	// belongs there too; offered only in m.folders, it could not be opened.
-	gFolders := append(append([]label.Item(nil), unified...), folders...)
+	// The synthetic views -- All Inboxes, and Flagged beside it --
+	// belong in the tree the folder pane shows (the global one);
+	// offered only in m.folders, they could not be opened.
+	synthetic := append(m.unifiedInboxItems(), m.flaggedFolderItems()...)
+	gFolders := append(append([]label.Item(nil), synthetic...), folders...)
 	sort.Slice(gFolders, func(i, j int) bool {
 		return strings.ToLower(gFolders[i].FullName) < strings.ToLower(gFolders[j].FullName)
 	})
@@ -146,7 +135,7 @@ func (m *tuiModel) handleFoldersLoaded(msg foldersLoadedMsg) (tea.Model, tea.Cmd
 		folders = filtered
 		m.lpr = ""
 	}
-	folders = append(append([]label.Item(nil), unified...), folders...)
+	folders = append(append([]label.Item(nil), synthetic...), folders...)
 	sort.Slice(folders, func(i, j int) bool {
 		return strings.ToLower(folders[i].FullName) < strings.ToLower(folders[j].FullName)
 	})
@@ -162,6 +151,11 @@ func (m *tuiModel) handleFoldersLoaded(msg foldersLoadedMsg) (tea.Model, tea.Cmd
 	resolved := label.ResolveFolder(folders, m.currentF, targetFolder)
 	if isUnifiedInbox(m.currentF) {
 		resolved = UnifiedInboxFolder
+	}
+	if isFlaggedTreeFolder(resolved) && !isFlaggedTreeFolder(m.currentF) {
+		// The tree's Flagged entry is a view, never the folder a
+		// load lands on: resolve again over the server's folders.
+		resolved = label.ResolveFolder(msg.folders, targetFolder, "INBOX")
 	}
 	slog.Info("Update foldersLoadedMsg alignment", slog.String("oldCurrentF", m.currentF), slog.String("resolved", resolved), slog.String("targetFolder", targetFolder))
 	if resolved != m.currentF {
@@ -219,6 +213,7 @@ func (m *tuiModel) handleEmailsLoaded(msg emailsLoadedMsg) (tea.Model, tea.Cmd) 
 	if msg.folder != "" && msg.folder != m.currentF {
 		return m, nil
 	}
+	shownID := m.selectedID // the message triage's body shows, before the reload moves the cursor
 	slog.Info("emailsLoadedMsg replacing rawEmails", slog.Int("incomingEmails", len(msg.emails)), slog.Int("prevRawEmails", len(m.rawEmails)))
 	if msg.mergeFlags {
 		m.isRead = mergeFlags(m.isRead, msg.isRead)
@@ -251,6 +246,9 @@ func (m *tuiModel) handleEmailsLoaded(msg emailsLoadedMsg) (tea.Model, tea.Cmd) 
 	slog.Info("emailsLoadedMsg DONE", slog.String("currentF", m.currentF), slog.Int("visibleEmails", len(m.emails)))
 
 	var cmds []tea.Cmd
+	if cmd := m.triageAfterReload(shownID); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	if len(msg.classifyIDs) > 0 {
 		cmds = append(cmds, m.bgClassifyCmd(msg.classifyIDs))
 	}
@@ -264,10 +262,21 @@ func (m *tuiModel) handleEmailsLoaded(msg emailsLoadedMsg) (tea.Model, tea.Cmd) 
 }
 
 func (m *tuiModel) handleDetailLoaded(msg detailMsg) (tea.Model, tea.Cmd) {
+	// A load that lands after the cursor moved on is stale: the body on
+	// screen is the message a decision key acts on, so the previous
+	// message's body must not be shown over the new selection. The
+	// guard applies when the selection names a listed row, which is
+	// every load the UI dispatches; a load applied with no listed
+	// selection (a harness driving the pane directly) still applies.
+	if msg.id != "" && m.findEmailByID(m.currentEmailID()) != nil && msg.id != m.currentEmailID() {
+		return m, nil
+	}
 	m.detailH = msg.headers
+	m.detailFields = msg.fields
 	m.detail = msg.body
 	m.detailCrypto = msg.crypto
 	m.attachments = msg.attachments
+	m.rightVpAttFilename = ""
 	m.attachmentDrawer = false
 	m.detailSplitOpen = false
 	m.rightPaneFocus = false
@@ -326,28 +335,34 @@ func (m *tuiModel) handleDoneMsg(msg doneMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) handleSpamDone(msg spamDoneMsg) (tea.Model, tea.Cmd) {
+	return m.handleRemoveDone(msg.id, "Marked as spam", msg.undo)
+}
+
+// handleRemoveDone is the shared done side of the three actions that file
+// the current message elsewhere: drop it from the list, record undo from
+// what moved, and advance triage if it was triage's message.
+func (m *tuiModel) handleRemoveDone(id email.ID, verb string, undo *undoBatch) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
-	m.removeEmailFromList(msg.id)
-	m.reportUndoable("Marked as spam", msg.undo)
-	return m, nil
+	m.removeEmailFromList(id)
+	m.reportUndoable(verb, undo)
+	return m, m.triageAdvanceAfterDone(id)
 }
 
 // handleMarkedSpamDone drops the moved messages from the index: the server
 // accepted each move, so they no longer belong in this folder.
 func (m *tuiModel) handleMarkedSpamDone(msg markedSpamDoneMsg) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
-	moved := 0
 	var movedIDs []email.ID
 	for _, id := range msg.ids {
 		if msg.failed[id] != nil {
 			continue
 		}
 		m.removePending(id)
-		m.removeEmailByID(id)
 		movedIDs = append(movedIDs, id)
-		moved++
 	}
+	m.removeEmailsByID(movedIDs)
 	m.dropFromSavedSet(movedIDs)
+	moved := len(movedIDs)
 	m.saveStatus = fmt.Sprintf("Moved %d [SPAM] message(s) to Spam", moved) + m.recordFinal("Moved [SPAM] to Spam", "the spam menu's move is not undone", movedIDs, moved)
 	if n := len(msg.failed); n > 0 {
 		m.saveStatus = fmt.Sprintf("Moved %d of %d [SPAM] message(s); %d failed", moved, len(msg.ids), n)
@@ -420,17 +435,11 @@ func (m *tuiModel) handleUnspamDone(msg unspamDoneMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) handleArchiveDone(msg archiveDoneMsg) (tea.Model, tea.Cmd) {
-	m.showLoad = ""
-	m.removeEmailFromList(msg.id)
-	m.reportUndoable("Archived", msg.undo)
-	return m, nil
+	return m.handleRemoveDone(msg.id, "Archived", msg.undo)
 }
 
 func (m *tuiModel) handleDeleteDone(msg deleteDoneMsg) (tea.Model, tea.Cmd) {
-	m.showLoad = ""
-	m.removeEmailFromList(msg.id)
-	m.reportUndoable("Deleted", msg.undo)
-	return m, nil
+	return m.handleRemoveDone(msg.id, "Deleted", msg.undo)
 }
 
 func (m *tuiModel) handleBlockDone(msg blockDoneMsg) (tea.Model, tea.Cmd) {
@@ -441,6 +450,7 @@ func (m *tuiModel) handleBlockDone(msg blockDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.removeEmailFromList(msg.id)
+	m.screenerDropIDs([]email.ID{msg.id})
 	m.saveStatus = "Blocked " + msg.senderEmail + m.recordFinal("Blocked a sender", "blocking is a rule change", []email.ID{msg.id}, 1)
 	m.saveStatusTime = time.Now()
 	return m, nil
@@ -451,6 +461,12 @@ func (m *tuiModel) handleSaveEmailDone(msg saveEmailDoneMsg) (tea.Model, tea.Cmd
 	if len(msg.moved) > 0 {
 		m.saveStatus = fmt.Sprintf("Moved %d message(s) to %s", len(msg.moved), msg.folder) + m.recordUndo(undoEntry{verb: "Moved", batches: msg.undo})
 		m.saveStatusTime = time.Now()
+		// A partly accepted move still reports its refusal, beside the
+		// count of what moved.
+		if msg.err != nil {
+			m.err = msg.err
+			m.showError = true
+		}
 		return m, nil
 	}
 	m.reportActionOutcome(msg.err,
@@ -462,8 +478,37 @@ func (m *tuiModel) handleSaveEmailDone(msg saveEmailDoneMsg) (tea.Model, tea.Cmd
 func (m *tuiModel) handleErrMsg(msg errMsg) (tea.Model, tea.Cmd) {
 	m.bgCheckingMail = false
 	m.showLoad = ""
-	m.err = msg.err
-	m.showError = true
+	if m.attFinderBusy() {
+		m.cancelAttFinderScan()
+	}
+	// A failed single-message action is over: its pending mark comes off,
+	// or every later reload filters the message out of the folder the
+	// server still holds it in.
+	if msg.id != "" {
+		m.removePending(msg.id)
+	}
+	// A failed load brings no restored message back to step onto.
+	m.triageRestoreID = ""
+	// A simulated action is not a failure: the cleanup above still
+	// holds (the ghosted row comes back below), but what is shown
+	// is the notice, never the error banner.
+	if !m.noticeReadOnlyWould(msg.err) {
+		m.err = msg.err
+		m.showError = true
+	}
+	if m.triageOpen && m.triagePendingID != "" {
+		// A triage decision failed after the list had already staged
+		// its removal, as it does on the list: the row is gone there
+		// too, so triage shows the message the cursor now names and
+		// the error above it, rather than a body for a row that left.
+		m.triagePendingID = ""
+		return m, m.triageShowCurrent()
+	}
+	if msg.id != "" && m.currentF != "" && !isSearchView(m.currentF) && !isVirtualView(m.currentF) {
+		// The row was dropped at the key and the server refused, so the
+		// message is still in this folder: reload it back into the list.
+		return m, m.loadEmailsCmd(m.currentF)
+	}
 	return m, nil
 }
 
@@ -501,7 +546,7 @@ func (m *tuiModel) handleSummaryLoaded(msg summaryLoadedMsg) (tea.Model, tea.Cmd
 			m.showError = true
 		} else {
 			m.showSummary = true
-			m.summaryContent = msg.summary
+			m.summaryContent = email.SanitizeText(msg.summary)
 			m.summaryEmailID = msg.id
 			m.summaryFrom = msg.from
 			m.summarySubject = msg.subject
@@ -642,11 +687,41 @@ func (m *tuiModel) handleICSCalAdd(msg icsCalAddMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleICSMsg routes an invitation's calendar check and add replies.
+func (m *tuiModel) handleICSMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case icsCalCheckMsg:
+		return m.handleICSCalCheck(msg)
+	case icsCalAddMsg:
+		return m.handleICSCalAdd(msg)
+	}
+	return m, nil
+}
+
 // clearSpamUndoBanner drops the "U undoes the spam mark" banner once its three
 // seconds are up.
 func (m *tuiModel) clearSpamUndoBanner() (tea.Model, tea.Cmd) {
 	if time.Since(m.lastSpammedTime) >= 3*time.Second {
 		m.undoSpamBanner = ""
+	}
+	return m, nil
+}
+
+// handleLLMDoneMsg routes the messages the LLM requests finish
+// with: a summary, a thread summary, a drafted reply, a meeting, a
+// subject line.
+func (m *tuiModel) handleLLMDoneMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case summaryLoadedMsg:
+		return m.handleSummaryLoaded(msg)
+	case threadSummaryDoneMsg:
+		return m.handleThreadSummaryDone(msg)
+	case replyDraftDoneMsg:
+		return m.handleReplyDraftDone(msg)
+	case meetingFoundMsg:
+		return m.handleMeetingFound(msg)
+	case subjectSuggestedMsg:
+		return m.handleSubjectSuggested(msg)
 	}
 	return m, nil
 }
@@ -694,10 +769,18 @@ func (m *tuiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleUnsubMsg(msg)
 	case saveEmailDoneMsg:
 		return m.handleSaveEmailDone(msg)
-	case accountMoveDoneMsg:
-		return m.handleAccountMoveDone(msg)
+	case accountMoveDoneMsg, movePickerLoadedMsg:
+		return m.handleMoveMsg(msg)
+	case accountCopyDoneMsg:
+		return m.handleAccountCopyDone(msg)
 	case snoozeDoneMsg:
 		return m.handleSnoozeDone(msg)
+	case screenerLoadedMsg:
+		return m.handleScreenerLoaded(msg)
+	case screenerApproveDoneMsg:
+		return m.handleScreenerApproveDone(msg)
+	case ruleLoadDoneMsg, ruleApplyDoneMsg:
+		return m.handleRuleMsg(msg)
 	case undoDoneMsg:
 		return m.handleUndoDone(msg)
 	case composeEditorFinishedMsg:
@@ -710,14 +793,12 @@ func (m *tuiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleMessageReadyToSave(msg)
 	case noticeExpiredMsg:
 		return m, nil
-	case summaryLoadedMsg:
-		return m.handleSummaryLoaded(msg)
+	case summaryLoadedMsg, threadSummaryDoneMsg, replyDraftDoneMsg, meetingFoundMsg, subjectSuggestedMsg:
+		return m.handleLLMDoneMsg(msg)
 	case emailSentMsg:
 		return m.handleEmailSent(msg)
 	case sendTickMsg:
 		return m.handleSendTick(msg)
-	case subjectSuggestedMsg:
-		return m.handleSubjectSuggested(msg)
 	case errMsg:
 		return m.handleErrMsg(msg)
 	case bgCheckDoneMsg:
@@ -726,10 +807,8 @@ func (m *tuiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.endFetchLoad()
 		}
 		return m, nil
-	case icsCalCheckMsg:
-		return m.handleICSCalCheck(msg)
-	case icsCalAddMsg:
-		return m.handleICSCalAdd(msg)
+	case icsCalCheckMsg, icsCalAddMsg:
+		return m.handleICSMsg(msg)
 	case ReportMsg:
 		return m.handleReport(msg)
 	case accountLoginFinishedMsg:
@@ -745,17 +824,32 @@ func (m *tuiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			fmt.Sprintf("pipe to %q failed", msg.cmd),
 			fmt.Sprintf("Piped message to %q", msg.cmd))
 		return m, nil
-	case bulkArchiveDoneMsg, bulkDeleteDoneMsg, bulkMarkReadDoneMsg, bulkSpamDoneMsg:
+	case bulkArchiveDoneMsg, bulkDeleteDoneMsg, bulkMarkReadDoneMsg, bulkSpamDoneMsg, bulkFlagDoneMsg:
 		return m.handleBulkDone(msg)
-	case remoteSearchDoneMsg:
-		return m.handleRemoteSearchDone(msg)
-	case virtualMailboxLoadedMsg:
-		return m.handleVirtualMailboxLoaded(msg)
+	case conversationDoneMsg, remoteSearchDoneMsg, virtualMailboxLoadedMsg, attFinderScanMsg, attFinderFetchedMsg:
+		return m.handleOpenedSetMsg(msg)
 	case mboxExportDoneMsg:
 		return m.handleMboxExportDone(msg)
 	default:
 		return m, nil
 	}
+}
+
+// handleOpenedSetMsg runs the replies that open a result set as the
+// message list: a conversation (V), a remote search, or a saved set
+// opened from the cache.
+func (m *tuiModel) handleOpenedSetMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case conversationDoneMsg:
+		return m.handleConversationDone(msg)
+	case remoteSearchDoneMsg:
+		return m.handleRemoteSearchDone(msg)
+	case virtualMailboxLoadedMsg:
+		return m.handleVirtualMailboxLoaded(msg)
+	case attFinderScanMsg, attFinderFetchedMsg:
+		return m.handleAttFinderMsg(msg)
+	}
+	return m, nil
 }
 
 // handleAccountLoginFinished switches to the account a sign-in was for, or

@@ -117,22 +117,24 @@ func SetOverride(account cachedir.Account, msgID email.ID, o Override) error {
 // ForgetEvidence drops a message's scan evidence, so the next scan judges it
 // afresh; the user's override is kept.
 func ForgetEvidence(account cachedir.Account, msgID email.ID) error {
-	c := getCompact(account.Path(), msgID)
-	if c == nil || c.Flags&message_info.FlagScanned == 0 {
-		return nil
-	}
-	return setCompact(account.Path(), msgID, c.WithoutEvidence())
+	return modifyCompact(account.Path(), msgID, func(c *message_info.Compact) (message_info.Compact, bool, error) {
+		if c == nil || c.Flags&message_info.FlagScanned == 0 {
+			return message_info.Compact{}, false, nil
+		}
+		return c.WithoutEvidence(), true, nil
+	})
 }
 
 func updateCompact(account cachedir.Account, msgID email.ID, edit func(*message_info.Compact)) error {
-	c := getCompact(account.Path(), msgID)
-	if c == nil {
-		return fmt.Errorf("message %s not in cache", msgID)
-	}
-	updated := *c
-	edit(&updated)
-	if updated == *c {
-		return nil
-	}
-	return setCompact(account.Path(), msgID, updated)
+	return modifyCompact(account.Path(), msgID, func(c *message_info.Compact) (message_info.Compact, bool, error) {
+		if c == nil {
+			return message_info.Compact{}, false, fmt.Errorf("message %s not in cache", msgID)
+		}
+		updated := *c
+		edit(&updated)
+		if updated == *c {
+			return message_info.Compact{}, false, nil
+		}
+		return updated, true, nil
+	})
 }

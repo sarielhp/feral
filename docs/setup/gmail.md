@@ -10,7 +10,14 @@ Because `feral` is an open-source terminal application, embedding a shared clien
 
 Instead, you register your own free, private **Google Cloud Desktop Application**. This ensures your access is completely private, unthrottled, and owned exclusively by you.
 
-Setup takes approximately **3 minutes**.
+Setup takes approximately **3 minutes**, once: every Gmail account you add shares the one client.
+
+**The guided way.** `feral account setup` (choose Gmail) walks through the steps below: it
+opens each console page with your project selected, tells you what to enter, and picks the
+downloaded JSON out of your Downloads folder (as `user-dirs.dirs` names it, else `~/Downloads`) when you press Enter. If
+`gcloud` is installed and signed in, it offers to create the project and enable the APIs
+for you (it shows the commands first, and the answer defaults to no). It never replaces an
+existing `credentials.json`. The steps below are the same thing by hand.
 
 ---
 
@@ -35,29 +42,30 @@ Setup takes approximately **3 minutes**.
 
 ## Step 3: Configure the OAuth Consent Screen
 
-1. In the sidebar, navigate to **APIs & Services** -> **OAuth consent screen**.
-2. Select User Type: **External** and click **Create**.
-3. Fill in the required fields:
-   - **App name**: `feral`
-   - **User support email**: your Gmail address
-   - **Developer contact information**: your Gmail address
-4. Click **Save and Continue** through Scopes (no manual scopes needed here).
-5. Under **Test users**, click **+ ADD USERS**, add your own Gmail address, and click **Save and Continue**.
-6. **Publish the app** (**OAuth consent screen** -> **Publishing status** -> **Publish app**). While it
+1. Open **Menu** -> **Google Auth platform** -> **Branding**. If it says the platform is not
+   configured yet, click **Get started**.
+2. **App Information**: App name `feral`, User support email your Gmail address. Click **Next**.
+3. **Audience**: select **External**. Click **Next**.
+4. **Contact Information**: your Gmail address. Click **Next**.
+5. **Finish**: agree to the Google API Services User Data Policy, click **Continue**, then **Create**.
+   No scopes need adding by hand: feral asks for them at sign-in.
+6. **Publish the app** (**Google Auth platform** -> **Audience** -> **Publishing status** -> **Publish app**). While it
    stays in *Testing*, Google expires the refresh token for Gmail access after **7 days**, and you would
-   have to sign in again every week. You do not need Google's verification for a client only you use:
-   at sign-in Google shows a "Google hasn't verified this app" warning; choose **Advanced** ->
-   **Go to feral (unsafe)** to continue. The app is your own, so the warning is expected.
+   have to sign in again every week; a Testing app also needs your address under **Audience** ->
+   **Test users**, which a published one does not. You do not need Google's verification for a client
+   only you use: at sign-in Google shows a "Google hasn't verified this app" warning; choose
+   **Advanced** -> **Go to feral (unsafe)** to continue. The app is your own, so the warning is expected.
 
 ---
 
 ## Step 4: Create Desktop OAuth Credentials
 
-1. In the sidebar, navigate to **APIs & Services** -> **Credentials**.
-2. Click **+ CREATE CREDENTIALS** at the top -> select **OAuth client ID**.
-3. Under **Application type**, choose **Desktop App**.
+1. Open **Menu** -> **Google Auth platform** -> **Clients**.
+2. Click **Create Client**.
+3. Under **Application type**, choose **Desktop app**.
 4. Set Name to `feral desktop` and click **Create**.
-5. Click **DOWNLOAD JSON** on the confirmation dialog.
+5. Click **Download JSON** in the dialog that shows the new client (or the download icon beside
+   it under **OAuth 2.0 Client IDs**).
 6. Save the downloaded file to:
    ```bash
    ~/.config/feral/credentials.json

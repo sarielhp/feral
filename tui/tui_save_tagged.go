@@ -135,6 +135,9 @@ func (m *tuiModel) saveTaggedAsVirtualFolder(name string) (tea.Model, tea.Cmd) {
 		MessageIDs:  ids,
 		FolderMap:   folderMap,
 	}
+	if m.isDryRun() {
+		return m, m.showNotice(fmt.Sprintf("Dry-run: would save %q (%d message(s))", name, len(ids)))
+	}
 	if err := virtual.Save(account, vm); err != nil {
 		m.err = fmt.Errorf("cannot save %q: %w", name, err)
 		m.showError = true

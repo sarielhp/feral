@@ -4,7 +4,7 @@ title: 'feral write'
 
 # feral write
 
-Write a message in your editor, then review.
+Each recipient, here and in -c and -b, is completed as Tab completes it in the To field: a name or an alias becomes the best match from the contact book and the addresses seen in mail, so `feral write bogi` opens addressed to Bogi. A whole address is kept, and gains its contact's name only when it is exactly theirs; a word with no match is kept as typed. The review screen shows the result before anything is sent.
 
 ## Usage
 

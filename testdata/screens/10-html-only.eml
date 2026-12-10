@@ -1,0 +1,9 @@
+Date: Tue, 24 Nov 2026 09:00:00 +0000
+MIME-Version: 1.0
+Message-ID: <10-html-only@screens.example>
+From: News <news@letters.example>
+To: ann@example.com
+Subject: Weekly letter
+Content-Type: text/html; charset=utf-8
+
+<html><body><table><tr><td>Col A</td><td>Col B with longer text</td></tr></table><p>Read <a href="https://letters.example/a">the article</a>.</p><ul><li>one</li><li>two</li></ul><img src="https://letters.example/pixel.gif"></body></html>

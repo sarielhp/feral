@@ -161,6 +161,12 @@ func TestStripEscapeSequences_CoversPrivateCSIAndOSC52AndControlChars(t *testing
 		{"bare backspace characters", "back\x08\x08\x08space", "backspace"},
 		{"bare bell character", "bell\x07sound", "bellsound"},
 		{"legitimate whitespace preserved", "normal text\twith\ttabs\nand\nnewlines", "normal text\twith\ttabs\nand\nnewlines"},
+		// C1 controls, which a UTF-8 terminal like xterm reads as CSI, OSC and
+		// ST; nothing else in the string is a control, so the fast path must
+		// not skip them.
+		{"C1 CSI alone", "clear\u009b2Jscreen", "clear2Jscreen"},
+		{"C1 OSC and ST", "t\u009d0;title\u009cx", "t0;titlex"},
+		{"Latin and Hebrew kept", "café שלום \u00a0end", "café שלום \u00a0end"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -26,8 +26,11 @@ feral msg <subcommand> [args...]
 | [pipe](msg-pipe.md) | Pipe message raw RFC822 or body to command. |
 | [outbox](msg-outbox.md) | Manage offline outbound email queue. |
 | [archive](msg-archive.md) | Archive one or more messages by ID. |
+| [flag](msg-flag.md) | Flag messages as starred. |
+| [unflag](msg-unflag.md) | Clear the flag from messages. |
 | [block](msg-block.md) | Block the senders of messages and move them. |
 | [snooze](msg-snooze.md) | Hide messages until a time, then return them. |
+| [followup](msg-followup.md) | Set a reminder to chase a reply. |
 | [unsub](msg-unsub.md) | Leave the mailing list a message came from. |
 | [mute](msg-mute.md) | Archive a thread's new messages on arrival. |
 | [unmute](msg-unmute.md) | Let a muted thread reach the inbox again. |

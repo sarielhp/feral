@@ -32,7 +32,7 @@ func runAccountList(session *Session) error {
 	}
 
 	if len(*fc.Accounts) == 0 {
-		fmt.Fprintln(session.out(), "No accounts configured.")
+		fmt.Fprintln(session.out(), "No accounts configured. Add one with: feral account setup")
 		return nil
 	}
 	fmt.Fprintf(session.out(), "Configured accounts (%d):\n", len(*fc.Accounts))
@@ -434,6 +434,7 @@ func runAccountDelete(session *Session, name string) error {
 func newAccountListCmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:        "list",
+		Aliases:     []string{"ls"},
 		Description: "List configured accounts.",
 		UsageLine:   "feral account list",
 		Args:        clihelp.NoArgs,
@@ -600,7 +601,7 @@ func newAccountDeleteCmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:        "rm",
 		NoAbbrev:    true,
-		Aliases:     []string{"delete", "del"},
+		Aliases:     []string{"del", "delete"},
 		Title:       "account rm <account_name>",
 		Description: "Delete an account and its credentials.",
 		UsageLine:   "feral account rm <account_name>",
@@ -656,6 +657,7 @@ func AccountsCmd(session *Session) clihelp.Command {
 		}, accountIdentityCmds(session), []clihelp.Command{
 			newAccountStaleCmd(session),
 			newAccountInboxMaxAgeCmd(session),
+			newAccountScreenerCmd(session),
 			newAccountDeleteCmd(session),
 		}),
 		Examples: []clihelp.Example{

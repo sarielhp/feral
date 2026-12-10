@@ -60,11 +60,13 @@ func ConfigCmd(session *Session) clihelp.Command {
 				},
 			},
 			{
-				Name:            "set",
-				Title:           "config set <key> <value>",
-				Description:     "Set a configuration parameter value.",
-				LongDescription: "Set a configuration parameter to a new value. Keys that belong to an account are written to the account -A selects.",
-				UsageLine:       "feral config set <key> <value>",
+				Name:        "set",
+				Title:       "config set <key> <value>",
+				Description: "Set a configuration parameter value.",
+				LongDescription: "Set a configuration parameter to a new value. Keys that belong to an account are written to the account -A selects. " +
+					"editor takes a whole command line, quoted as a shell would quote it, and stores the program as editor and the rest as editor_args; " +
+					"the arguments are exactly those (nothing is added for a program by name), and the line runs without a shell, so ~ and $VARS are not expanded.",
+				UsageLine: "feral config set <key> <value>",
 				Parameters: []clihelp.Param{
 					{Name: "<key>", Description: "The configuration parameter name.", Complete: CompleteConfigKeys},
 					{Name: "<value>", Description: "The value to set for the parameter."},
@@ -73,6 +75,7 @@ func ConfigCmd(session *Session) clihelp.Command {
 					{Line: "feral config set spam_folder Junk"},
 					{Line: "feral config set limit 50"},
 					{Line: "feral -A work config set badge 💼", Description: "Tag the work account in All Inboxes"},
+					{Line: `feral config set editor "emacsclient -t"`, Description: "The program and its arguments, as one line"},
 					{Line: "feral config set mutt_alias_file ~/.mutt/aliases"},
 					{Line: "feral config set llm_endpoint http://localhost:4000/v1/chat/completions"},
 					{Line: "feral config set llm_api_key sk-litellm-master-key"},
@@ -158,6 +161,8 @@ func ConfigCmd(session *Session) clihelp.Command {
 					{Line: "feral config check --fix", Description: "Repair what the check reports"},
 				},
 			},
+			newConfigPullCmd(session),
+			newConfigSyncCmd(session),
 		},
 		Examples: []clihelp.Example{
 			{Line: "feral config show"},

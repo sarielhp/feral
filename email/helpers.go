@@ -16,7 +16,7 @@ import (
 const truncatedMarker = " […]"
 
 var (
-	encodedWordRegexp           = regexp.MustCompile(`=\?[a-zA-Z0-9_-]+\?[qQbB]\?[^?]*\?=`)
+	encodedWordRegexp           = regexp.MustCompile(`=\?[a-zA-Z0-9_-]+(?:\*[a-zA-Z0-9_-]+)?\?[qQbB]\?[^?]*\?=`)
 	incompleteEncodedWordRegexp = regexp.MustCompile(`(?i)\s*=\?[a-z0-9_-]*(?:\?[a-z0-9_-]*(?:\?[^?]*)?)?$`)
 )
 
@@ -160,7 +160,7 @@ func IsValidEmailOrDomain(addr string) bool {
 // ParseEmailAddress returns the address part of a From-style header, lowercased;
 // it falls back to the text inside angle brackets, then to the whole header.
 func ParseEmailAddress(fromHeader string) string {
-	addr, err := mail.ParseAddress(fromHeader)
+	addr, err := ParseAddress(fromHeader)
 	if err == nil && addr != nil {
 		return strings.ToLower(strings.TrimSpace(addr.Address))
 	}

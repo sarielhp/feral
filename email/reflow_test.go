@@ -84,3 +84,28 @@ func TestReflowParagraphs_KeepsReferenceLines(t *testing.T) {
 		}
 	}
 }
+
+// TestReflowParagraphs_QuotedLinesKeepTheirBreaks: inside a quote, a lone ">"
+// separates paragraphs and a bullet or attribution starts its own line, as
+// they do unquoted. Judged with the marks still on, the screen review found
+// "> Shall we?" run into the attribution under it.
+func TestReflowParagraphs_QuotedLinesKeepTheirBreaks(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"a lone marker separates paragraphs", "> Shall we?\n>\n> On Sun, Bob wrote:", "> Shall we?\n>\n> On Sun, Bob wrote:"},
+		{"an attribution starts its own line", "> Shall we?\n> On Sun, Bob wrote:", "> Shall we?\n> On Sun, Bob wrote:"},
+		{"quoted bullets stay apart", "> Points:\n> - one\n> - two", "> Points:\n> - one\n> - two"},
+		{"a wrapped quoted paragraph still joins", "> wrapped\n> paragraph\n>\n> next one", "> wrapped paragraph\n>\n> next one"},
+		{"deeper quotes join at their depth", ">> deep\n>> still deep", ">> deep still deep"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ReflowParagraphs(tc.in)
+			if got != tc.want {
+				t.Errorf("ReflowParagraphs(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if strings.Count(got, "\n") > strings.Count(tc.in, "\n") {
+				t.Errorf("reflow added lines: %q", got)
+			}
+		})
+	}
+}

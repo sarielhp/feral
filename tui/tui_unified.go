@@ -14,6 +14,7 @@ import (
 	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
@@ -38,7 +39,10 @@ func isUnifiedInbox(folder string) bool {
 // more than one account is configured. It counts what opening it shows: each
 // account's cached INBOX index (loadUnifiedCachedEmails), unread by the
 // local read marks. It used to carry no counts, so the tree always showed
-// All Inboxes (0).
+// All Inboxes (0). Until every account's inbox has been cached the sum is
+// only the cached accounts' partial total -- the first account's number
+// wearing the unified name -- so it is marked CountsUnknown and the tree
+// shows "(…)" instead.
 func (m *tuiModel) unifiedInboxItems() []label.Item {
 	accounts := m.getAccounts()
 	if len(accounts) < 2 {
@@ -51,7 +55,11 @@ func (m *tuiModel) unifiedInboxItems() []label.Item {
 		cfg = m.cfg
 	}
 	for _, acc := range accounts {
-		total, unread := cachedInboxCounts(cfg.AccountCacheFor(acc), acc.Type)
+		dir := cfg.AccountCacheFor(acc)
+		if dir.IsZero() || !folderindex.HasStructure(dir) || meta.Check(dir, acc.Type) != nil {
+			item.CountsUnknown = true
+		}
+		total, unread := cachedInboxCounts(dir, acc.Type)
 		item.MessagesTotal += total
 		item.MessagesUnread += unread
 	}
@@ -71,6 +79,7 @@ func (m *tuiModel) refreshUnifiedCounts() {
 		for _, node := range tree {
 			if node.FullName == UnifiedInboxFolder {
 				node.MessagesTotal, node.MessagesUnread = fresh[0].MessagesTotal, fresh[0].MessagesUnread
+				node.CountsUnknown = fresh[0].CountsUnknown
 			}
 		}
 	}
@@ -268,6 +277,56 @@ func (m *tuiModel) clientForAccountName(active mailclient.MailClient, name strin
 	return nil, fmt.Errorf("account %s is not configured", name)
 }
 
+// seedAccount resolves the client and config for the account a row belongs
+// to, as clientForAccountName routes a unified-inbox action to that account:
+// a seed from another account is built over its own cache and client, never
+// the active account's, whose same-ID cache names different mail. A seed with
+// no account stamped is the active account's. The returned config is the
+// resolved client's own when it carries its cache, else a copy with the
+// seed account's cache derived from the session config's root.
+func (m *tuiModel) seedAccount(seed *email.Email) (mailclient.MailClient, *cfg_g.Config, error) {
+	cfg := m.Config()
+	if cfg == nil {
+		cfg = m.cfg
+	}
+	if seed == nil || seed.Account == "" {
+		return m.client, cfg, nil
+	}
+	cl, err := m.clientForAccountName(m.client, seed.Account)
+	if err != nil {
+		return nil, nil, err
+	}
+	scfg := cl.Config()
+	if scfg != nil && !scfg.AccountCache.IsZero() {
+		return cl, scfg, nil
+	}
+	root := m.cfg
+	if root == nil {
+		root = cfg
+	}
+	if root == nil {
+		return cl, scfg, nil
+	}
+	acc, err := cfg_g.Lookup(m.getAccounts(), seed.Account)
+	if err != nil || acc == nil {
+		return cl, scfg, nil
+	}
+	cache := root.AccountCacheFor(*acc)
+	if cache.IsZero() {
+		return cl, scfg, nil
+	}
+	cp := *root
+	if scfg != nil {
+		cp = *scfg
+	}
+	cp.SelectedAccount = cfg_g.NameOf(*acc)
+	cp.AccountCache = cache
+	if len(cp.Accounts) == 0 {
+		cp.Accounts = m.getAccounts()
+	}
+	return cl, &cp, nil
+}
+
 // targetClient is the client that must act on id, without the source folder a
 // move needs. Reading a message, marking it read or reporting it needs no
 // folder at all, and a saved set's rows are not all placed in one.
@@ -401,23 +460,38 @@ func sortedKeys(groups map[string][]email.ID) []string {
 type bulkOutcome struct {
 	done []email.ID
 	err  error
+	// attempted is every id the action was asked to act on, accepted or
+	// refused, so the done handler can clear the pending marks the key
+	// set on all of them.
+	attempted []email.ID
 	// undo is what each accepted batch moved, for the actions that move.
 	undo []undoBatch
 }
 
-// eachBatch runs act on every account's batch and collects the outcome.
+// eachBatch runs act on every account's batch and collects the outcome. A
+// batch whose client refuses changes is skipped with a read-only error
+// naming its account, as dispatchBulkFlagged does: the read-only decorator
+// only simulates a move (nil error), and counting that as done would drop
+// the row and record an undo for a change the server never made.
 func (m *tuiModel) eachBatch(p actionPlan, ids []email.ID, act func(accountBatch) error) bulkOutcome {
 	batches, err := m.batches(p, ids)
 	errs := []error{err}
 	var done []email.ID
 	for _, b := range batches {
+		if mailclient.Refuses(b.client) {
+			errs = append(errs, fmt.Errorf("%s: %w", accountLabel(b.client), mailclient.ErrReadOnlyOperationBlocked))
+			continue
+		}
 		if err := act(b); err != nil {
+			// A partly accepted batch moved the rest: count exactly the
+			// accepted ids, as the act closure records undo for them.
+			done = append(done, mailclient.AcceptedIDs(b.ids, err)...)
 			errs = append(errs, fmt.Errorf("%s: %w", accountLabel(b.client), err))
 			continue
 		}
 		done = append(done, b.ids...)
 	}
-	return bulkOutcome{done: done, err: errors.Join(errs...)}
+	return bulkOutcome{done: done, attempted: ids, err: errors.Join(errs...)}
 }
 
 func accountLabel(cl mailclient.MailClient) string {
@@ -444,11 +518,11 @@ func (m *tuiModel) dispatchBulkMove(p actionPlan, ids []email.ID, resolve folder
 		if err != nil {
 			return err
 		}
-		if err := b.client.MoveEmail(b.ids, label.FromServer(b.folder), tgt); err != nil {
-			return err
+		err = b.client.MoveEmail(b.ids, label.FromServer(b.folder), tgt)
+		if accepted := mailclient.AcceptedIDs(b.ids, err); len(accepted) > 0 {
+			undo = append(undo, newUndoBatch(b.client, tgt, label.FromServer(b.folder), accepted))
 		}
-		undo = append(undo, newUndoBatch(b.client, tgt, label.FromServer(b.folder), b.ids))
-		return nil
+		return err
 	})
 	o.undo = undo
 	return o
@@ -537,16 +611,17 @@ func retryPendingReads(client mailclient.MailClient) {
 func (m *tuiModel) dispatchBulkSpam(p actionPlan, ids []email.ID) bulkOutcome {
 	var undo []undoBatch
 	o := m.eachBatch(p, ids, func(b accountBatch) error {
-		if err := b.client.ReportSpam(b.ids, label.FromServer(b.folder)); err != nil {
-			return err
+		err := b.client.ReportSpam(b.ids, label.FromServer(b.folder))
+		accepted := mailclient.AcceptedIDs(b.ids, err)
+		if len(accepted) > 0 {
+			dest, destErr := m.bk.folders().ResolveSpamTarget(b.client)
+			batch := newUndoBatch(b.client, dest, label.FromServer(b.folder), accepted)
+			if destErr != nil {
+				batch.blocked = "the spam folder is unknown: " + destErr.Error()
+			}
+			undo = append(undo, batch)
 		}
-		dest, err := m.bk.folders().ResolveSpamTarget(b.client)
-		batch := newUndoBatch(b.client, dest, label.FromServer(b.folder), b.ids)
-		if err != nil {
-			batch.blocked = "the spam folder is unknown: " + err.Error()
-		}
-		undo = append(undo, batch)
-		return nil
+		return err
 	})
 	o.undo = undo
 	return o
@@ -576,6 +651,7 @@ func unifiedAccountRows(accCache cachedir.Account, idx int, acc cfg_acc.AccountC
 			em.IsSpam = info.IsSpam()
 			em.IsPolitical = info.IsPolitical()
 			em.IsBlacklisted = info.IsBlacklisted()
+			em.Flagged = info.Flagged
 		}
 		rows = append(rows, *em)
 	}

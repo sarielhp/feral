@@ -19,11 +19,15 @@ type bulkArchiveDoneMsg struct {
 	ids  []email.ID
 	err  error
 	undo []undoBatch
+	// attempted is every id the action was asked to act on, so the handler
+	// clears the pending mark of the refused ones as well as the accepted.
+	attempted []email.ID
 }
 type bulkDeleteDoneMsg struct {
-	ids  []email.ID
-	err  error
-	undo []undoBatch
+	ids       []email.ID
+	err       error
+	undo      []undoBatch
+	attempted []email.ID
 }
 type bulkMarkReadDoneMsg struct {
 	ids  []email.ID
@@ -31,9 +35,10 @@ type bulkMarkReadDoneMsg struct {
 	err  error
 }
 type bulkSpamDoneMsg struct {
-	ids  []email.ID
-	err  error
-	undo []undoBatch
+	ids       []email.ID
+	err       error
+	undo      []undoBatch
+	attempted []email.ID
 }
 
 func (m *tuiModel) isTagged(id email.ID) bool {
@@ -131,7 +136,7 @@ func (m *tuiModel) kTagPrefix(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "E":
 		return m.bulkArchiveTagged()
 	case "d":
-		return m.bulkDeleteTagged()
+		return m.confirmBulkTagged(pendingDelete)
 	case "s":
 		return m.promptBulkMoveToFolder()
 	case "a":
@@ -141,7 +146,9 @@ func (m *tuiModel) kTagPrefix(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "M":
 		return m.bulkMarkReadTagged(false)
 	case "S":
-		return m.bulkSpamTagged()
+		return m.confirmBulkTagged(pendingSpam)
+	case "n":
+		return m.openScreener()
 	case "v":
 		return m.beginSaveName(saveNameVirtualFolder)
 	case "x":
@@ -164,8 +171,7 @@ func (m *tuiModel) beginBulkTagged(pending pendingOpType) ([]email.ID, actionPla
 		return nil, actionPlan{}, false
 	}
 	if m.isReadOnly() {
-		m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-		m.showError = true
+		m.showReadOnlyWould(pendingVerb(pending), len(ids), "")
 		return nil, actionPlan{}, false
 	}
 	if m.refuseInSearchView() {
@@ -199,11 +205,11 @@ func (m *tuiModel) bulkActTagged(pending pendingOpType, dispatch bulkDispatch) (
 func bulkDoneMsg(pending pendingOpType, o bulkOutcome) tea.Msg {
 	switch pending {
 	case pendingArchive:
-		return bulkArchiveDoneMsg{ids: o.done, err: o.err, undo: o.undo}
+		return bulkArchiveDoneMsg{ids: o.done, err: o.err, undo: o.undo, attempted: o.attempted}
 	case pendingDelete:
-		return bulkDeleteDoneMsg{ids: o.done, err: o.err, undo: o.undo}
+		return bulkDeleteDoneMsg{ids: o.done, err: o.err, undo: o.undo, attempted: o.attempted}
 	default:
-		return bulkSpamDoneMsg{ids: o.done, err: o.err, undo: o.undo}
+		return bulkSpamDoneMsg{ids: o.done, err: o.err, undo: o.undo, attempted: o.attempted}
 	}
 }
 
@@ -226,9 +232,11 @@ func (m *tuiModel) bulkMarkReadTagged(read bool) (tea.Model, tea.Cmd) {
 	// Refused as the single-message mark is: it used to simulate and report
 	// "Marked N message(s)", a change that never reached the server or disk.
 	if m.isReadOnly() {
-		m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-		m.showError = true
-		return m, nil
+		verb := "mark read"
+		if !read {
+			verb = "mark unread"
+		}
+		return m, m.showReadOnlyWould(verb, len(ids), "")
 	}
 	for _, id := range ids {
 		for i := range m.emails {
@@ -269,7 +277,7 @@ func (m *tuiModel) promptBulkMoveToFolder() (tea.Model, tea.Cmd) {
 func (m *tuiModel) executeBulkMoveToFolder(targetFolder label.Folder) (tea.Model, tea.Cmd) {
 	ids := m.getTaggedIDs()
 	m.bulkMovingToFolder = false
-	if len(ids) == 0 || m.refuseInSearchView() || m.refuseReadOnly() {
+	if len(ids) == 0 || m.refuseInSearchView() || m.refuseReadOnly("move", len(ids), targetFolder.String()) {
 		return m, nil
 	}
 	m.taggedIDs = nil
@@ -283,26 +291,35 @@ func (m *tuiModel) executeBulkMoveToFolder(targetFolder label.Folder) (tea.Model
 		o := m.dispatchBulkMove(plan, ids, func(mailclient.MailClient) (label.Folder, error) {
 			return targetFolder, nil
 		})
+		// The done message carries what moved and the error together: a
+		// partly accepted move's accepted ids are recorded and dropped
+		// from a saved set before the refusal is reported.
+		var err error
 		if o.err != nil {
-			return errMsg{err: fmt.Errorf("move to %s: %w", targetFolder, o.err)}
+			err = fmt.Errorf("move to %s: %w", targetFolder, o.err)
 		}
-		return saveEmailDoneMsg{folder: targetFolder.String(), moved: o.done, undo: o.undo}
+		return saveEmailDoneMsg{folder: targetFolder.String(), moved: o.done, undo: o.undo, err: err}
 	}
 }
 
 // handleBulkDone reports a bulk action: the count is of the ids the servers
-// accepted, and any failure is shown as an error beside it.
+// accepted, and any failure is shown as an error beside it. The three moves
+// share one reporting shape; only their status words differ.
 func (m *tuiModel) handleBulkDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var err error
+	var ids, attempted []email.ID
+	var undo []undoBatch
+	verb, undoVerb, suffix := "", "", ""
 	switch msg := msg.(type) {
 	case bulkArchiveDoneMsg:
-		m.dropFromSavedSet(msg.ids)
-		m.saveStatus = fmt.Sprintf("Archived %d message(s)", len(msg.ids)) + m.recordUndo(undoEntry{verb: "Archived", batches: msg.undo})
-		err = msg.err
+		ids, attempted, undo, err = msg.ids, msg.attempted, msg.undo, msg.err
+		verb, undoVerb = "Archived", "Archived"
 	case bulkDeleteDoneMsg:
-		m.dropFromSavedSet(msg.ids)
-		m.saveStatus = fmt.Sprintf("Deleted %d message(s)", len(msg.ids)) + m.recordUndo(undoEntry{verb: "Deleted", batches: msg.undo})
-		err = msg.err
+		ids, attempted, undo, err = msg.ids, msg.attempted, msg.undo, msg.err
+		verb, undoVerb = "Deleted", "Deleted"
+	case bulkSpamDoneMsg:
+		ids, attempted, undo, err = msg.ids, msg.attempted, msg.undo, msg.err
+		verb, undoVerb, suffix = "Reported", "Marked as spam", " as spam"
 	case bulkMarkReadDoneMsg:
 		state := "read"
 		if !msg.read {
@@ -310,10 +327,28 @@ func (m *tuiModel) handleBulkDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.saveStatus = fmt.Sprintf("Marked %d message(s) as %s", len(msg.ids), state)
 		err = msg.err
-	case bulkSpamDoneMsg:
-		m.dropFromSavedSet(msg.ids)
-		m.saveStatus = fmt.Sprintf("Reported %d message(s) as spam", len(msg.ids)) + m.recordUndo(undoEntry{verb: "Marked as spam", batches: msg.undo})
+	case bulkFlagDoneMsg:
+		// The rows flipped at the key; settle them to what the
+		// servers accepted, putting the refused ones back to the
+		// state each had before.
+		settleFlaggedRows(m.emails, msg)
+		settleFlaggedRows(m.rawEmails, msg)
+		flagVerb := "Flagged"
+		if !msg.flagged {
+			flagVerb = "Unflagged"
+		}
+		m.saveStatus = fmt.Sprintf("%s %d message(s)", flagVerb, len(msg.ids)) +
+			m.recordUndo(undoEntry{verb: flagVerb, batches: msg.undo})
 		err = msg.err
+	}
+	if verb != "" {
+		// The action is over for every id it attempted, accepted or
+		// refused: no pending mark survives it.
+		m.clearPending(attempted)
+		m.clearPending(ids)
+		m.dropFromSavedSet(ids)
+		m.saveStatus = fmt.Sprintf("%s %d message(s)%s", verb, len(ids), suffix) +
+			m.recordUndo(undoEntry{verb: undoVerb, batches: undo})
 	}
 	m.saveStatusTime = time.Now()
 	if err != nil {

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -124,7 +123,8 @@ func renderSharedFiles(configPath string, fc *FileConfig) ([]sharedFile, error) 
 }
 
 // renderAccountFiles is acc's account.json -- without the lists, which have
-// files of their own -- and its white list, black list and rules.
+// files of their own -- and its white list, black list, rules and approved
+// senders.
 func renderAccountFiles(configDir string, acc *cfg_acc.AccountConfig) ([]sharedFile, error) {
 	dir := AccountDir(configDir, acc.Name)
 	parts := []struct {
@@ -136,6 +136,7 @@ func renderAccountFiles(configDir string, acc *cfg_acc.AccountConfig) ([]sharedF
 		{"whitelist.json", nil, nonNil(acc.Whitelist)},
 		{"blacklist.json", nil, nonNil(acc.Blacklist)},
 		{"rules.json", nil, nonNil(acc.Rules)},
+		{ApprovedSendersFile, reflect.TypeFor[approvedSendersDocument](), approvedSendersValue(acc.ApprovedSenders)},
 	}
 	files := make([]sharedFile, 0, len(parts))
 	for _, p := range parts {
@@ -155,6 +156,7 @@ func accountJSONValue(acc *cfg_acc.AccountConfig) cfg_acc.AccountConfig {
 	accDisk.Whitelist = nil
 	accDisk.Blacklist = nil
 	accDisk.Rules = nil
+	accDisk.ApprovedSenders = nil
 	accDisk.Format = fileformat.Current
 	return accDisk
 }
@@ -187,6 +189,12 @@ func normalizeShared(path string, data []byte) ([]byte, error) {
 		var rules []cfg_acc.Rule
 		if err = json.Unmarshal(data, &rules); err == nil {
 			out, err = json.Marshal(nonNil(rules))
+		}
+	case ApprovedSendersFile:
+		var doc approvedSendersDocument
+		if err = json.Unmarshal(data, &doc); err == nil {
+			out, err = json.Marshal(approvedSendersValue(doc.ApprovedSenders))
+			keep = reflect.TypeFor[approvedSendersDocument]()
 		}
 	default:
 		var list []string
@@ -326,6 +334,12 @@ func (s *sharedSave) content(f sharedFile) ([]byte, bool, error) {
 	}
 	st, known := s.seen[f.path]
 	if !known || st.writtenAsHeld(current) {
+		// A file this run never read -- or never loaded at all -- is still
+		// checked as the loader checks it, so a newer build's file written
+		// underneath is refused, never blindly overwritten.
+		if err = checkSharedFormat(f.path, current); err != nil {
+			return nil, false, err
+		}
 		if f.keep == nil {
 			return f.data, false, nil
 		}
@@ -344,15 +358,19 @@ func (s *sharedSave) content(f sharedFile) ([]byte, bool, error) {
 	return merged, true, err
 }
 
-// planAccounts decides each account's four files -- files holds them in
+// planAccounts decides each account's files -- files holds them in
 // account order -- leaving out an account live does not name. Such an
 // account was renamed or removed by another run; when this run changed it,
 // the save is refused rather than reported as done.
 func (s *sharedSave) planAccounts(accounts []cfg_acc.AccountConfig, files []sharedFile, live map[string]bool) ([]plannedWrite, error) {
+	perAccount := 0
+	if len(accounts) > 0 {
+		perAccount = len(files) / len(accounts)
+	}
 	var plan []plannedWrite
 	for i, acc := range accounts {
-		accFiles := files[4*i : 4*i+4]
-		if live != nil && !live[strings.ToLower(acc.Name)] {
+		accFiles := files[perAccount*i : perAccount*(i+1)]
+		if live != nil && !live[accountKey(acc.Name)] {
 			if s.changedSinceSeen(accFiles) {
 				return nil, fmt.Errorf("account %q was renamed or removed by another feral after this one read the configuration; nothing was saved: run the command again", acc.Name)
 			}
@@ -421,7 +439,7 @@ func checkSharedFormat(path string, data []byte) error {
 	if data == nil {
 		return nil
 	}
-	if filepath.Base(path) != "config.json" && filepath.Base(path) != "account.json" {
+	if filepath.Base(path) != "config.json" && filepath.Base(path) != "account.json" && filepath.Base(path) != ApprovedSendersFile {
 		return fileformat.RefuseWrapped(path, data)
 	}
 	var probe struct {
@@ -431,6 +449,23 @@ func checkSharedFormat(path string, data []byte) error {
 		return damagedFile(path, err)
 	}
 	return fileformat.Check(path, probe.Format)
+}
+
+// checkSharedShape refuses a shared file whose shape is not the one every
+// build writes -- config.json whose accounts is not a list, a set list that
+// is not a list, a whitelist that is an object -- as the loader refuses it.
+// normalizeShared decodes each shared file into the type a load decodes it
+// into (FileConfig and AccountConfig for the object files, a string list for
+// a set file, a rule list for rules.json) and refuses what does not parse
+// there, so reusing it here cannot drift from the loader. A file that is
+// not a shared file -- the sync's aliases -- has no shape to check.
+func checkSharedShape(path string, data []byte) error {
+	switch filepath.Base(path) {
+	case "config.json", "account.json", "whitelist.json", "blacklist.json", "rules.json", ApprovedSendersFile:
+		_, err := normalizeShared(path, data)
+		return err
+	}
+	return nil
 }
 
 // saveAccountToDisk writes acc's own files as acc holds them.

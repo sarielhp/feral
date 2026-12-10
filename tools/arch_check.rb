@@ -25,7 +25,7 @@ end
 # Packages below the user interface: they report, they do not print.
 BELOW_UI = %w[backend mailclient cache email calendar contacts label report spam scan
               organize show last sieve train message_info terminal browser outbox watcher pgp
-              transfer snooze].freeze
+              transfer snooze followup].freeze
 
 # 1. No presentation below the UI layer.
 offenders = []

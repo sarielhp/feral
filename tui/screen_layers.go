@@ -101,11 +101,18 @@ func drawn(id screen, g layerGroup, open openFunc, key keyFunc, frame string, dr
 
 func promptLayers() []layer {
 	return []layer{
+		drawn(scrSendLaterPrompt, groupPrompt, func(m *tuiModel) bool {
+			return m.inSendLaterPrompt && m.mode == modeCompose && m.compose != nil
+		}, (*tuiModel).kSendLaterPrompt, frameCompose, banner((*tuiModel).renderComposeScreen)),
+		drawn(scrDraftPrompt, groupPrompt, func(m *tuiModel) bool {
+			return m.inReplyDraftPrompt && m.mode == modeCompose && m.compose != nil
+		}, (*tuiModel).kReplyDraftPrompt, frameCompose, banner((*tuiModel).renderComposeScreen)),
 		onBase(scrPipePrompt, groupPrompt, func(m *tuiModel) bool { return m.inPipePrompt }, (*tuiModel).kPipePrompt),
 		onBase(scrTagPattern, groupPrompt, func(m *tuiModel) bool { return m.inTagPatternPrompt }, (*tuiModel).kTagPattern),
 		onBase(scrSaveName, groupPrompt, func(m *tuiModel) bool { return m.inSaveNamePrompt }, (*tuiModel).kSaveName),
 		onBase(scrMovePrompt, groupPrompt, func(m *tuiModel) bool { return m.inMovePrompt }, (*tuiModel).kMovePrompt),
 		onBase(scrSnoozePrompt, groupPrompt, func(m *tuiModel) bool { return m.inSnoozePrompt }, (*tuiModel).kSnoozePrompt),
+		onBase(scrFollowupPrompt, groupPrompt, func(m *tuiModel) bool { return m.inFollowupPrompt }, (*tuiModel).kFollowupPrompt),
 		onBase(scrTagPrefix, groupPrompt, func(m *tuiModel) bool { return m.inTagPrefix }, (*tuiModel).kTagPrefix),
 		onBase(scrRemoteSearch, groupPrompt, func(m *tuiModel) bool { return m.inRemoteSearch }, (*tuiModel).kRemoteSearchPrompt),
 		{id: scrExiting, group: groupExiting, open: func(m *tuiModel) bool { return m.exitPending },
@@ -116,6 +123,18 @@ func promptLayers() []layer {
 			frameHelp, drawHelp),
 		drawn(scrHelp, groupHelp, func(m *tuiModel) bool { return m.showHelp }, (*tuiModel).kHelp, frameHelp, drawHelp),
 	}
+}
+
+// kLoading is the busy notice's key handler, reached only when a key gets
+// past dispatchLayer's own handling of the loading layer (Esc and q are
+// taken there, before the layer below is consulted). It is the loading
+// layer's handler for any other path that reaches it directly.
+func (m *tuiModel) kLoading(s string) (tea.Model, tea.Cmd) {
+	if s == "esc" || s == "q" || s == "ctrl+c" {
+		m.dismissLoad()
+		return m, nil
+	}
+	return m, nil
 }
 
 // drawHelp draws the help overlay, searched or not, over the dimmed screen.
@@ -164,12 +183,18 @@ func modalLayers() []layer {
 func overlayLayers() []layer {
 	g := groupOverlay
 	return []layer{
+		drawn(scrRuleFolderPick, g, func(m *tuiModel) bool { return m.ruleFolderPicking && m.ruleForm != nil },
+			(*tuiModel).kRuleFolderPick, frameTree, dimmedBanner(renderRuleFolderDialog)),
+		drawn(scrRuleForm, g, func(m *tuiModel) bool { return m.ruleForm != nil }, (*tuiModel).kRuleForm,
+			frameRuleBox, banner(renderRuleForm)),
 		onBase(scrMenu, g, func(m *tuiModel) bool { return m.menuOpen }, (*tuiModel).kMenu),
 		drawn(scrSpamMenu, g, func(m *tuiModel) bool { return m.spamMenuOpen }, (*tuiModel).kSpamMenu, frameSpam, banner(renderSpamMenu)),
 		drawn(scrDiag, g, func(m *tuiModel) bool { return m.showDiag }, (*tuiModel).kDiag, frameDiag, renderDiag),
 		drawn(scrSummary, g, func(m *tuiModel) bool { return m.showSummary }, (*tuiModel).kSummary, frameSummary, banner(renderSummaryOverlay)),
 		drawn(scrDeadlines, g, func(m *tuiModel) bool { return m.showDeadlinesAgenda }, (*tuiModel).kDeadlinesAgenda,
 			frameDeadlines, banner(renderDeadlinesAgenda)),
+		drawn(scrRemoveConfirm, g, func(m *tuiModel) bool { return m.removeConfirm != nil }, keyOnly((*tuiModel).kRemoveConfirm),
+			frameConfirm, func(m *tuiModel) string { return dimmed(m, removeConfirmBox(m)) }),
 		drawn(scrBlock, g, func(m *tuiModel) bool { return m.blockModalOpen }, (*tuiModel).kBlockModal, frameBlock, banner(renderBlockDialog)),
 		drawn(scrUnsubscribe, g, func(m *tuiModel) bool { return m.unsubDialog != nil }, (*tuiModel).kUnsubscribe,
 			frameUnsub, banner(renderUnsubscribeDialog)),
@@ -195,8 +220,16 @@ func baseLayers() []layer {
 	return []layer{
 		drawn(scrFolderSearch, g, func(m *tuiModel) bool { return m.treeOpen && m.inFolderSearch }, (*tuiModel).kFolder, frameTree, tree),
 		drawn(scrFolderTree, g, func(m *tuiModel) bool { return m.treeOpen }, (*tuiModel).kGlobalKey, frameTree, tree),
-		drawn(scrLoading, g, func(m *tuiModel) bool { return m.showLoad != "" && m.mode != modeCompose }, nil,
+		drawn(scrLoading, g, func(m *tuiModel) bool { return m.showLoad != "" && m.mode != modeCompose }, keyOnly((*tuiModel).kLoading),
 			frameLoading, banner((*tuiModel).renderLoadingOverlay)),
+		// The attachment finder sits under the loading notice: its fetch and
+		// scan run under that notice, so Esc cancels them there (see
+		// dismissLoad) instead of leaving the finder.
+		drawn(scrAttFinder, g, func(m *tuiModel) bool { return m.attFinder != nil && m.attFinder.open },
+			(*tuiModel).kAttFinder, frameAttFinder, banner((*tuiModel).renderAttFinder)),
+		drawn(scrScreener, g, func(m *tuiModel) bool { return m.screener != nil && m.screener.open },
+			(*tuiModel).kScreener, frameScreener, banner((*tuiModel).renderScreener)),
+		drawn(scrTriage, g, func(m *tuiModel) bool { return m.triageOpen }, (*tuiModel).kTriage, frameTriage, drawBase),
 		onBase(scrListSearch, g, func(m *tuiModel) bool { return m.inSearch }, (*tuiModel).kSearch),
 		onBase(scrRightPane, g, func(m *tuiModel) bool { return detail(m) && m.rightPaneFocus }, (*tuiModel).kRightPane),
 		onBase(scrMessageSearch, g, func(m *tuiModel) bool { return detail(m) && m.inDetailSearch }, (*tuiModel).kDetailSearch),

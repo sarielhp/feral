@@ -1,7 +1,7 @@
 # Every target delegates to the canonical commands in tools/; the project
 # contract they read is tools/settings.rb. Use tools/commit directly for
 # messages with shell metacharacters.
-.PHONY: all build gate check ci lint snapshot commit bump install release test test-live interactive interactive-live interactive-monkey interactive-check audit review static-analysis push clean
+.PHONY: all build gate check ci lint snapshot commit bump install release test test-live interactive interactive-live interactive-monkey interactive-check fuzz screens audit review static-analysis push clean
 
 all: build
 
@@ -67,6 +67,20 @@ interactive-monkey:
 	@mkdir -p /tmp/$(USER)/feral
 	TMPDIR=/tmp/$(USER)/feral FERAL_INTERACTIVE=1 FERAL_LIVE=1 FERAL_LIVE_ACCOUNT=$(LIVE_ACCOUNT) \
 		FERAL_LIVE_MONKEY=$(MONKEY_KEYS) go test ./interactive/ -run LiveMonkey -v -count=1 -timeout 60m
+
+# Every fuzz target for FUZZTIME each; a crasher is kept under testdata/fuzz.
+FUZZTIME ?= 60s
+fuzz:
+	tools/fuzz $(FUZZTIME)
+
+# The screen review, once per release: every fixture in testdata/screens drawn
+# at 60, 80 and 120 columns, checked for clipped lines and written as text
+# under $(SCREENS_DIR) to read by eye.
+SCREENS_DIR ?= /tmp/$(USER)/feral/screens
+screens:
+	rm -rf $(SCREENS_DIR)
+	FERAL_SCREENS_DIR=$(SCREENS_DIR) go test ./tui/ -run TestScreens -count=1
+	@echo "screens written to $(SCREENS_DIR)"
 
 audit:
 	tools/go-audit --strict --quiet .

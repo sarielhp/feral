@@ -32,17 +32,7 @@ func BuildReplyDetails(orig *mail.Message, own map[string]bool, groupReply, auth
 		return ReplyDetails{}
 	}
 
-	toAddress := ""
-	if authored {
-		toAddress = strings.TrimSpace(orig.Header.Get("To"))
-	}
-	if toAddress == "" {
-		toAddress = orig.Header.Get("Reply-To")
-		if toAddress == "" {
-			toAddress = orig.Header.Get("From")
-		}
-	}
-	toAddress = strings.TrimSpace(toAddress)
+	toAddress, cc := ReplyRecipients(orig, own, groupReply, authored)
 
 	dec := new(mime.WordDecoder)
 	subject := DecDecode(dec, orig.Header.Get("Subject"))
@@ -55,15 +45,6 @@ func BuildReplyDetails(orig *mail.Message, own map[string]bool, groupReply, auth
 		references = origRefs + " " + msgID
 	}
 
-	var cc []string
-	switch {
-	case !groupReply:
-	case authored:
-		cc = BuildAuthoredReplyCC(orig, own)
-	default:
-		cc = BuildGroupReplyCC(orig, toAddress, own)
-	}
-
 	return ReplyDetails{
 		To:         toAddress,
 		Cc:         cc,
@@ -72,6 +53,35 @@ func BuildReplyDetails(orig *mail.Message, own map[string]bool, groupReply, auth
 		References: references,
 		QuotedBody: FormatReplyQuote(orig),
 	}
+}
+
+// ReplyRecipients is the To and Cc of a reply, each address in the form a
+// person reads and types (DisplayAddressList): a name decoded, never the
+// =?UTF-8?Q?...?= it arrived as. A reply to the user's own mail -- authored,
+// read from a Sent folder -- addresses the people it was sent to; any other
+// reply addresses Reply-To, else the sender. Only a group reply has a Cc: to
+// the user's own mail the original Cc, to received mail the original's other
+// recipients; neither holds an address the user owns (own, lower-cased) or
+// one already in the To.
+func ReplyRecipients(orig *mail.Message, own map[string]bool, groupReply, authored bool) (string, []string) {
+	raw := ""
+	if authored {
+		raw = orig.Header.Get("To")
+	}
+	if strings.TrimSpace(raw) == "" {
+		raw = orig.Header.Get("Reply-To")
+	}
+	if strings.TrimSpace(raw) == "" {
+		raw = orig.Header.Get("From")
+	}
+	to := DisplayAddressList(raw)
+	switch {
+	case !groupReply:
+		return to, nil
+	case authored:
+		return to, BuildAuthoredReplyCC(orig, own)
+	}
+	return to, BuildGroupReplyCC(orig, to, own)
 }
 
 // formatReplySubject ensures the subject starts with "Re: ".
@@ -97,8 +107,8 @@ func FormatReplyQuote(orig *mail.Message) string {
 	bodyText = strings.ReplaceAll(bodyText, "\r", "\n")
 
 	dec := new(mime.WordDecoder)
-	origFrom := DecDecode(dec, orig.Header.Get("From"))
-	origDate := orig.Header.Get("Date")
+	origFrom := SanitizeLine(DecDecode(dec, orig.Header.Get("From")))
+	origDate := SanitizeLine(orig.Header.Get("Date"))
 
 	var buf bytes.Buffer
 	switch {
@@ -138,8 +148,10 @@ func BuildGroupReplyCC(origMsg *mail.Message, toAddress string, own map[string]b
 	if seen == nil {
 		seen = map[string]bool{}
 	}
-	if primaryTo, errTo := mail.ParseAddress(toAddress); errTo == nil && primaryTo != nil {
-		seen[strings.ToLower(primaryTo.Address)] = true
+	if addrs, err := ParseAddresses(toAddress); err == nil {
+		for _, a := range addrs {
+			seen[strings.ToLower(a.Address)] = true
+		}
 	} else if toAddress != "" {
 		seen[strings.ToLower(strings.TrimSpace(toAddress))] = true
 	}
@@ -153,34 +165,74 @@ func BuildGroupReplyCC(origMsg *mail.Message, toAddress string, own map[string]b
 // BuildAuthoredReplyCC is the Cc list for a group reply to a message the user
 // wrote: the original Cc, minus the user's own addresses. The original To is
 // not copied -- it is the reply's To -- and neither are addresses the user
-// owns, which would mail the message back to its sender.
+// owns, which would mail the message back to its sender. The seen set is
+// therefore seeded with the reply's To addresses (the original To), so
+// nobody is in both To and Cc of the reply.
 func BuildAuthoredReplyCC(origMsg *mail.Message, own map[string]bool) []string {
-	return recipientsExcluding(origMsg.Header.Get("Cc"), maps.Clone(own))
+	seen := maps.Clone(own)
+	if seen == nil {
+		seen = map[string]bool{}
+	}
+	_ = recipientsExcluding(origMsg.Header.Get("To"), seen)
+	return recipientsExcluding(origMsg.Header.Get("Cc"), seen)
 }
 
 // recipientsExcluding parses a header's address list and drops any address in
-// seen (lower-cased), preserving the rest as written. Every address kept is
+// seen (lower-cased), keeping the rest in the form a person reads and types
+// (FormatAddress, the name decoded). Every address kept is
 // added to seen, so a caller walking several headers gets each address once;
 // seen may be nil.
 func recipientsExcluding(header string, seen map[string]bool) []string {
 	if header == "" {
 		return nil
 	}
-	addrs, err := mail.ParseAddressList(header)
-	if err != nil {
-		return nil
-	}
 	if seen == nil {
 		seen = map[string]bool{}
 	}
+	recips, salvaged := replyRecipientList(header)
 	var out []string
-	for _, addr := range addrs {
-		key := strings.ToLower(addr.Address)
+	for _, recip := range recips {
+		if salvaged && !recipientParses(recip) {
+			continue
+		}
+		key := strings.ToLower(recip.Address)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		out = append(out, addr.String())
+		out = append(out, FormatAddress(recip.Name, recip.Address))
 	}
 	return out
+}
+
+// replyRecipientList is recipientsExcluding's parse of a header: the whole
+// list when it parses, else the per-entry salvage ParseRecipientList
+// applies, reported as salvaged so the caller keeps only the entries that
+// parse on their own instead of losing every recipient beside one
+// malformed entry.
+func replyRecipientList(header string) ([]ParsedRecipient, bool) {
+	addrs, err := ParseAddresses(header)
+	if err == nil {
+		out := make([]ParsedRecipient, 0, len(addrs))
+		for _, a := range addrs {
+			out = append(out, ParsedRecipient{
+				Name:    displayName(a.Name),
+				Address: displayName(a.Address),
+			})
+		}
+		return out, false
+	}
+	return ParseRecipientList(nil, header), true
+}
+
+// recipientParses reports whether one salvaged recipient parses as an
+// address on its own: the fallback ParseRecipientList keeps malformed
+// entries as bare text ("garbage", the address out of "<bad>"), and a
+// reply's Cc must not copy those onto a new message.
+func recipientParses(recip ParsedRecipient) bool {
+	if recip.Address == "" {
+		return false
+	}
+	_, err := ParseAddresses(FormatAddress(recip.Name, recip.Address))
+	return err == nil
 }

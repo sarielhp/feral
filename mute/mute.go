@@ -23,6 +23,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache/dirlock"
@@ -93,8 +96,33 @@ func Load(path string) (*List, error) {
 	return list, nil
 }
 
+// Update locks path, loads its muted list, applies change, and writes it back
+// when change reports true (unless dryRun is set).
+func Update(path string, dryRun bool, change func(*List) bool) (bool, error) {
+	release, err := dirlock.GuardFile(path)
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		return false, err
+	}
+	list, err := Load(path)
+	if err != nil {
+		return false, err
+	}
+	if !change(list) {
+		return false, nil
+	}
+	if dryRun {
+		return true, nil
+	}
+	return true, list.Save(path)
+}
+
 // Save writes the record atomically, creating the settings directory if need
-// be.
+// be. Keys this build does not declare survive it: a top-level key of the
+// file, and -- matched by key and scheme -- a field of an entry, which an
+// entry in a scheme this build does not know is kept as it is.
 func (l *List) Save(path string) error {
 	l.Format = fileformat.Current
 	if l.Threads == nil {
@@ -104,6 +132,7 @@ func (l *List) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("encode muted threads: %w", err)
 	}
+	data = withUnknownKeysKept(path, data)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
@@ -111,6 +140,98 @@ func (l *List) Save(path string) error {
 		return fmt.Errorf("write muted threads: %w", err)
 	}
 	return nil
+}
+
+// withUnknownKeysKept is data, a marshalled List, with every key the file at
+// path holds that this build does not declare restored: top-level keys as
+// fileformat.KeepUnknownKeysFrom restores them, and a field of each entry
+// from the entry the file held for the same key and scheme. A missing or
+// unparsable file has nothing to keep.
+func withUnknownKeysKept(path string, data []byte) []byte {
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return data
+	}
+	data = fileformat.KeepUnknownKeysFrom(old, data, reflect.TypeFor[List]())
+	return mergeUnknownThreadKeys(old, data)
+}
+
+// mergeUnknownThreadKeys adds to each entry of data's threads the fields
+// old's entry for the same key and scheme holds that Thread does not
+// declare, matched though the entry may be in a scheme this build never
+// matches. Data is returned unchanged when nothing is added.
+func mergeUnknownThreadKeys(old, data []byte) []byte {
+	var oldTop, top map[string]json.RawMessage
+	if json.Unmarshal(old, &oldTop) != nil || json.Unmarshal(data, &top) != nil {
+		return data
+	}
+	olds := rawThreads(oldTop["threads"])
+	news := rawThreads(top["threads"])
+	known := fileformat.KnownJSONKeys(reflect.TypeFor[Thread]())
+	used := make([]bool, len(olds))
+	changed := false
+	for i := range news {
+		j := matchingThread(olds, used, news[i])
+		if j < 0 {
+			continue
+		}
+		used[j] = true
+		for key, raw := range olds[j] {
+			if !known[strings.ToLower(key)] {
+				if _, present := news[i][key]; !present {
+					news[i][key] = raw
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return data
+	}
+	threads, err := json.Marshal(news)
+	if err != nil {
+		return data
+	}
+	top["threads"] = threads
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return data
+	}
+	return out
+}
+
+// matchingThread is the first unused entry of olds with entry's key --
+// folded, as a Message-ID compares -- and scheme, or -1.
+func matchingThread(olds []map[string]json.RawMessage, used []bool, entry map[string]json.RawMessage) int {
+	key, scheme := threadIdentity(entry)
+	for i, old := range olds {
+		if used[i] {
+			continue
+		}
+		if oldKey, oldScheme := threadIdentity(old); oldScheme == scheme && strings.EqualFold(oldKey, key) {
+			return i
+		}
+	}
+	return -1
+}
+
+func threadIdentity(entry map[string]json.RawMessage) (string, string) {
+	var key, scheme string
+	if err := json.Unmarshal(entry["key"], &key); err != nil {
+		key = ""
+	}
+	if err := json.Unmarshal(entry["scheme"], &scheme); err != nil {
+		scheme = ""
+	}
+	return key, scheme
+}
+
+func rawThreads(raw json.RawMessage) []map[string]json.RawMessage {
+	var threads []map[string]json.RawMessage
+	if json.Unmarshal(raw, &threads) != nil {
+		return nil
+	}
+	return threads
 }
 
 // ThreadOf is the entry that would mute e's thread, stamped at now. A message
@@ -132,13 +253,17 @@ func (l *List) Add(t Thread) bool {
 	return true
 }
 
-// Remove unmutes the thread named key, reporting false when it was not muted.
+// Remove unmutes the thread named key, reporting false when it was not
+// muted. Every matching entry goes: a duplicate the record happens to hold
+// -- the same key in another case, which Same folds -- would otherwise keep
+// the thread muted after a reported unmute.
 func (l *List) Remove(key email.HeaderID) bool {
-	i := l.index(key)
-	if i < 0 {
+	if l.index(key) < 0 {
 		return false
 	}
-	l.Threads = append(l.Threads[:i], l.Threads[i+1:]...)
+	l.Threads = slices.DeleteFunc(l.Threads, func(t Thread) bool {
+		return t.Scheme == SchemeHeaderRoot && t.Key.Same(key)
+	})
 	return true
 }
 

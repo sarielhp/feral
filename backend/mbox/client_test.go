@@ -117,6 +117,17 @@ func TestMboxClient_BasicOps(t *testing.T) {
 	if err := client.SendEmail([]byte("test")); err != mailclient.ErrReadOnlyOperationBlocked {
 		t.Errorf("expected ErrReadOnlyOperationBlocked on SendEmail, got %v", err)
 	}
+	// Flagging is not blocked-read-only but unsupported outright: an
+	// mbox file has no flags, in either direction.
+	for _, flagged := range []bool{true, false} {
+		err := client.SetFlagged([]email.ID{email.ID(string(ids[0]))}, flagged)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("expected ErrUnsupported on SetFlagged(%v), got %v", flagged, err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "not supported") {
+			t.Errorf("SetFlagged(%v) error = %v, want it to say not supported", flagged, err)
+		}
+	}
 }
 
 func TestMboxClient_ContextCancellation(t *testing.T) {

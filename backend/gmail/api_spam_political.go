@@ -177,9 +177,7 @@ func deleteUnsubscribedSpamMessages(rep report.Reporter, srv *gmailapi.Service, 
 		return
 	}
 	rep.Infof("Deleting %d unsubscribed emails from Gmail Spam folder...\n", len(idsToDelete))
-	err := srv.Users.Messages.BatchDelete("me", &gmailapi.BatchDeleteMessagesRequest{
-		Ids: idsToDelete,
-	}).Do()
+	err := batchDeleteChunked(srv, idsToDelete)
 	if err != nil {
 		log.Printf("%s Failed to batch delete unsubscribed emails: %v", app.PrefixWarn, err)
 		return

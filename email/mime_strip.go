@@ -91,7 +91,7 @@ func rewriteMultipart(bodyBytes []byte, boundary string, targets map[string]bool
 		}
 
 		partHeader := mail.Header(part.Header)
-		partMediaType, partParams, _ := mime.ParseMediaType(partHeader.Get("Content-Type"))
+		partMediaType, partParams, _ := parseMediaType(partHeader.Get("Content-Type"))
 		partFilename := resolveAttachmentFilename(partHeader, partMediaType, partParams)
 
 		if partFilename != "" && targets[strings.ToLower(partFilename)] {
@@ -108,25 +108,13 @@ func rewriteMultipart(bodyBytes []byte, boundary string, targets map[string]bool
 		}
 
 		if strings.HasPrefix(partMediaType, "multipart/") && partParams["boundary"] != "" {
-			subBody, readErr := io.ReadAll(part)
-			if readErr != nil {
-				return bodyBytes, false, readErr
+			subStripped, nestedErr := rewriteNestedPart(mw, part, partParams["boundary"], targets, depth)
+			if nestedErr != nil {
+				return bodyBytes, false, nestedErr
 			}
-			rewrittenSubBody, subStripped, rewriteErr := rewriteMultipart(subBody, partParams["boundary"], targets, depth+1)
-			if rewriteErr == nil && subStripped {
+			if subStripped {
 				anyStripped = true
-				pw, subCreateErr := mw.CreatePart(part.Header)
-				if subCreateErr != nil {
-					return bodyBytes, false, subCreateErr
-				}
-				_, _ = pw.Write(rewrittenSubBody)
-				continue
 			}
-			pw, partCreateErr := mw.CreatePart(part.Header)
-			if partCreateErr != nil {
-				return bodyBytes, false, partCreateErr
-			}
-			_, _ = pw.Write(subBody)
 			continue
 		}
 
@@ -144,4 +132,30 @@ func rewriteMultipart(bodyBytes []byte, boundary string, targets map[string]bool
 	}
 
 	return outBuf.Bytes(), anyStripped, nil
+}
+
+// rewriteNestedPart rewrites one nested multipart part into mw, reporting
+// whether anything inside it was stripped. A failure to rewrite the
+// nested body is returned as the error, never masked by writing the part
+// back verbatim: the caller must not report a partial success while the
+// nested target is still there.
+func rewriteNestedPart(mw *multipart.Writer, part *multipart.Part, boundary string, targets map[string]bool, depth int) (bool, error) {
+	subBody, err := io.ReadAll(part)
+	if err != nil {
+		return false, err
+	}
+	rewrittenSubBody, subStripped, err := rewriteMultipart(subBody, boundary, targets, depth+1)
+	if err != nil {
+		return false, err
+	}
+	body := subBody
+	if subStripped {
+		body = rewrittenSubBody
+	}
+	pw, err := mw.CreatePart(part.Header)
+	if err != nil {
+		return false, err
+	}
+	_, _ = pw.Write(body)
+	return subStripped, nil
 }

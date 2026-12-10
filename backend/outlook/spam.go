@@ -52,7 +52,7 @@ func (c *client) sendMail(to, subject string, body []byte) error {
 		b := readErrorBody(resp.Body)
 		return fmt.Errorf("sendMail returned status %d: %s", resp.StatusCode, b)
 	}
-	return nil
+	return decodeGraphAnswer(resp, "sendMail", nil)
 }
 
 type outlookPoliticalSpamInfo struct {
@@ -74,7 +74,21 @@ func (c *client) attemptOutlookUnsubscribe(listUnsubscribe, fromHeader string, a
 	}
 	mailto, httpLink := myme.ParseListUnsubscribe(listUnsubscribe)
 	if mailto != "" {
-		errUnsub := c.sendMail(mailto, "Unsubscribe", []byte("Please unsubscribe me."))
+		draft, parseErr := myme.ParseMailto(mailto)
+		var errUnsub error
+		if parseErr != nil {
+			errUnsub = parseErr
+		} else {
+			subject := draft.Subject
+			if subject == "" {
+				subject = "Unsubscribe"
+			}
+			body := draft.Body
+			if body == "" {
+				body = "Please unsubscribe me."
+			}
+			errUnsub = c.sendMail(draft.To, subject, []byte(body))
+		}
 		myme.LogUnsubscription(c.config.ConfigDir, fromHeader, "mailto", mailto, errUnsub)
 		if errUnsub == nil {
 			return true

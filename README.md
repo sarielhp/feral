@@ -102,7 +102,8 @@ the keys of that screen. The most used ones:
 | <kbd>z</kbd> | undo the last move (archive, delete, spam, move; the last ten) |
 | <kbd>H</kbd> | snooze: hide the message until a time |
 | <kbd>M</kbd> / <kbd>X</kbd> | mute the thread / leave the mailing list |
-| <kbd>t</kbd>, <kbd>;</kbd> | tag messages; act on the tagged ones |
+| <kbd>t</kbd>, <kbd>;</kbd> | tag messages; act on the tagged ones (`;n` opens the Screener) |
+| <kbd>;</kbd><kbd>n</kbd>, then <kbd>y</kbd> / <kbd>B</kbd> / <kbd>l</kbd> | new senders waiting in Screener: approve, block, or leave for later |
 | <kbd>v</kbd>, <kbd>w</kbd> | attachments and parts; open in the browser |
 | <kbd>F4</kbd> | summarize with the configured LLM |
 | <kbd>F9</kbd> | mouse on / off |
@@ -159,6 +160,11 @@ feral utils completion install            # shell completion
 snoozed messages back. The TUI runs the same watcher while it is open, except
 that it never sends queued mail. `feral msg outbox flush` and
 `feral msg snooze --wake` do either by hand, or from cron.
+
+An account can also screen its new senders: `feral account set screener on`
+files mail from a sender feral does not know into a `Screener` folder instead
+of the inbox, and `;n` in the TUI lists it grouped by sender -- `y` approves
+(one move, then the sender is recorded), `B` blocks, `l` leaves it for later.
 
 The top-level commands: `scan`, `search`, `write`, `tui`, `watch`, `msg`,
 `label`, `mbox`, `spam`, `rule`, `calendar`, `contacts`, `account`, `link`,

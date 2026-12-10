@@ -91,7 +91,7 @@ func decodeURLDefenseV2(u string) (string, bool) {
 
 	unescaped, err := url.QueryUnescape(sb.String())
 	if err != nil {
-		return sb.String(), true
+		return u, false
 	}
 	return unescaped, true
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
 )
@@ -532,5 +533,42 @@ func TestDiskCacheStoreConcurrentSaveLabelItems(t *testing.T) {
 	}
 	if len(items) != 1 {
 		t.Errorf("expected 1 label item from last write, got %d", len(items))
+	}
+}
+
+func TestFindCachedEmailByIDIncludesDeltasAndDistinguishesCase(t *testing.T) {
+	dir := t.TempDir()
+	acc := cachedir.At(dir)
+	const idA = email.ID("GraphCaseSensitiveIDa")
+	const idB = email.ID("GraphCaseSensitiveIDb")
+	const idC = email.ID("GraphCaseSensitiveIDB")
+	for _, id := range []email.ID{idA, idB, idC} {
+		if err := msg.Store(acc, id, []byte(sampleRaw), time.Now()); err != nil {
+			t.Fatalf("seeding %s: %v", id, err)
+		}
+	}
+	if err := folderindex.ReplaceAll(acc, "INBOX", []email.ID{idA}); err != nil {
+		t.Fatal(err)
+	}
+	if err := folderindex.AppendBatch(acc, "INBOX", []email.ID{idB}); err != nil {
+		t.Fatal(err)
+	}
+	if err := folderindex.ReplaceAll(acc, "virtual/search", []email.ID{idB}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotID, folder, err := FindCachedEmailByID(acc, string(idB))
+	if err != nil {
+		t.Fatalf("FindCachedEmailByID(idB): %v", err)
+	}
+	if gotID != idB {
+		t.Errorf("gotID = %q, want %q", gotID, idB)
+	}
+	if folder != "inbox" {
+		t.Errorf("folder = %q, want inbox (not virtual)", folder)
+	}
+	gotC, _, err := FindCachedEmailByID(acc, string(idC))
+	if err != nil || gotC != idC {
+		t.Errorf("FindCachedEmailByID(idC) = %q, err=%v; want %q", gotC, err, idC)
 	}
 }

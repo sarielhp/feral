@@ -8,6 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	zone "github.com/lrstanley/bubblezone"
+	"github.com/sarielhp/feral/terminal"
 )
 
 // The mouse, as the TUI handles it on its other screens: a click on a row
@@ -72,11 +73,11 @@ func (m *Model) renderFooter() string {
 // box's footer through the middle of a key hint, and a cut hint cannot be
 // clicked.
 func packItems(items []footerItem, sep, lead string, width int) []string {
-	indent := strings.Repeat(" ", len([]rune(lead)))
+	indent := strings.Repeat(" ", terminal.Cells(lead))
 	var rows []string
 	row, plain, first := lead, lead, true // first: nothing on this row yet
 	for _, it := range items {
-		if !first && len([]rune(plain+sep+it.label)) > width {
+		if !first && terminal.Cells(plain+sep+it.label) > width {
 			rows = append(rows, row)
 			row, plain, first = indent, indent, true
 		}
@@ -150,9 +151,8 @@ func displayDir(dir string, width int) string {
 			dir = "~" + string(filepath.Separator) + rest
 		}
 	}
-	r := []rune(dir)
-	if width < 2 || len(r) <= width {
+	if width < 2 {
 		return dir
 	}
-	return "…" + string(r[len(r)-(width-1):])
+	return terminal.TruncateLeft(dir, width)
 }

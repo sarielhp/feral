@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"net/mail"
-	"time"
 
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/backend/spamlearn"
@@ -113,14 +112,10 @@ func trainSpamEmails(rep report.Reporter, downloadDir cachedir.Account, allIDs [
 	successCount, alreadyLearnedCount, ignoredCount := 0, 0, 0
 	dbUpdated := false
 
-	for idx, id := range allIDs {
+	for _, id := range allIDs {
 		if trainedMap[id] {
 			alreadyLearnedCount++
 			continue
-		}
-
-		if idx > 0 {
-			time.Sleep(100 * time.Millisecond)
 		}
 
 		trained, ignored := trainSingleSpamEmail(rep, downloadDir, email.ID(id), blacklist, verbose)

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("0;filenAme*1*='%80;filenAme*0=0")

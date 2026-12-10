@@ -19,6 +19,7 @@ import (
 // state: if it writes, it must go through SaveConfigFile instead.
 var sharedNameReaders = map[string]string{
 	"cfg_g/helpers.go":     "the loader and SaveConfigFile",
+	"cfg_g/approved.go":    "the approved-senders file's name and its fail-closed reader",
 	"cfg_g/config.go":      "the loader",
 	"cfg_g/links.go":       "ReadLinks reads config.json for Tab",
 	"cfg_g/accountname.go": "the legacy per-account list names, moved by MigrateDirSanitization",
@@ -29,6 +30,17 @@ var sharedNameReaders = map[string]string{
 	"cli/cli.go":           "help text",
 	"cli/helpers.go":       "completion reads config.json",
 	"cli/migrate.go":       "account migrate copies config.json to another host",
+	"cli/config_pull.go":   "config pull reads another host's config.json; it saves through SaveConfigFile",
+}
+
+// syncNameReaders are the sync's files among the readers: each names the
+// shared files to read them, and writes the live ones only through
+// writeShared.
+var syncNameReaders = map[string]string{
+	"cfg_g/syncfields.go": "the field table: which files are sets, which keys each exports",
+	"cfg_g/sync.go":       "reads the live shared files",
+	"cfg_g/syncmerge.go":  "names config.json for conflict paths",
+	"cfg_g/syncstate.go":  "reads config.json's views; writes only conflicts.json",
 }
 
 // writePrimitives are the calls that put bytes in a file.
@@ -141,6 +153,9 @@ func sharedNameProblems(gf goFile, lit *ast.BasicLit) []string {
 	if _, ok := sharedNameReaders[gf.rel]; ok {
 		return nil
 	}
+	if _, ok := syncNameReaders[gf.rel]; ok {
+		return nil
+	}
 	return []string{fmt.Sprintf("%s: names the shared file %q; write it through cfg_g.SaveConfigFile, and if this only reads it, add the file to sharedNameReaders",
 		gf.fset.Position(lit.Pos()), s)}
 }
@@ -168,10 +183,12 @@ func writeProblems(gf goFile, src, enclosing string, call *ast.CallExpr) []strin
 
 // allowedCfgWrite is the one writer, and the files cfg_g writes that are not
 // JSON shared state: the account rename's marker, and an account's
-// signature.txt (WriteSignature), which is plain text with its own --dry-run
-// guard. Whether a signature travels with a sync export is sync step 3's call.
+// signature.txt (writeSignatureFile, for WriteSignature and the sync), which
+// is plain text with its own --dry-run
+// guard; and writeSyncCopy, which writes the sync's copies of the shared state
+// in sync_dir and the base, never the live files.
 func allowedCfgWrite(name, enclosing string) bool {
-	return name == "atomicWriteFile" && (enclosing == "writeShared" || enclosing == "BeginRename" || enclosing == "WriteSignature")
+	return name == "atomicWriteFile" && slices.Contains([]string{"writeShared", "BeginRename", "writeSignatureFile", "writeSyncCopy"}, enclosing)
 }
 
 // Every write of config.json and the per-account files goes through

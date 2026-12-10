@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/fileformat"
 	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/report"
 )
 
@@ -93,6 +95,23 @@ func TestJournalRecoveryKeepsWhatFailed(t *testing.T) {
 	Recover(journal, recordingRemover(&calls, errors.New("offline")), report.Discard())
 	if len(journal.Pending()) != 1 {
 		t.Errorf("a failed removal was dropped from the journal")
+	}
+}
+
+// A source the server reports gone was removed by the interrupted run itself
+// (and the trash emptied since): recovery drops its entry rather than failing
+// on it every run.
+func TestJournalRecoveryDropsWhatIsGone(t *testing.T) {
+	journal, err := OpenJournal(cachedir.At(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = journal.RecordUpload(Entry{SourceFolder: "INBOX", SourceID: "a"})
+	var calls []removal
+	gone := fmt.Errorf("move: %w", mailclient.ErrMessageGone)
+	Recover(journal, recordingRemover(&calls, gone), report.Discard())
+	if n := len(journal.Pending()); n != 0 {
+		t.Errorf("%d entries kept for a source the server no longer has", n)
 	}
 }
 

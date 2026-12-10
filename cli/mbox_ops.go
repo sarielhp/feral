@@ -32,7 +32,7 @@ func MboxCmd(session *Session) clihelp.Command {
 		Subcommands: []clihelp.Command{
 			mboxCheckCmd(),
 			mboxSaveCmd(session),
-			mboxMergeCmd(),
+			mboxMergeCmd(session),
 			mboxInfoCmd(),
 			mboxViewCmd(session),
 			mboxImportCmd(session),
@@ -90,7 +90,7 @@ func mboxSaveCmd(session *Session) clihelp.Command {
 	}
 }
 
-func mboxMergeCmd() clihelp.Command {
+func mboxMergeCmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:            "merge",
 		Description:     "Merge mbox file x into y.",
@@ -105,7 +105,7 @@ func mboxMergeCmd() clihelp.Command {
 		},
 		Args: clihelp.ExactArgs(2),
 		Run: func(ctx *clihelp.Context) error {
-			return runMboxMerge(ctx.Args[0], ctx.Args[1])
+			return runMboxMerge(session, ctx.Args[0], ctx.Args[1])
 		},
 	}
 }
@@ -292,11 +292,16 @@ type mboxEntry struct {
 	email    *email.Email
 }
 
-func runMboxMerge(srcPath, destPath string) error {
-	return runMboxMergeTo(os.Stdout, srcPath, destPath)
+func runMboxMerge(session *Session, srcPath, destPath string) error {
+	dryRun := session != nil && session.Config != nil && session.Config.DryRun
+	return runMboxMergeMode(session.out(), srcPath, destPath, dryRun)
 }
 
 func runMboxMergeTo(w io.Writer, srcPath, destPath string) error {
+	return runMboxMergeMode(w, srcPath, destPath, false)
+}
+
+func runMboxMergeMode(w io.Writer, srcPath, destPath string, dryRun bool) error {
 	if filepath.Clean(srcPath) == filepath.Clean(destPath) {
 		return fmt.Errorf("cannot merge file into itself")
 	}
@@ -320,6 +325,10 @@ func runMboxMergeTo(w io.Writer, srcPath, destPath string) error {
 	newMsgs := filterNewMessages(srcMsgs, destMsgs)
 	if len(newMsgs) == 0 {
 		fmt.Fprintf(w, "%s No new messages to merge (%s already contains all messages from %s)\n", app.PrefixInfo, destPath, srcPath)
+		return nil
+	}
+	if dryRun {
+		fmt.Fprintf(w, "%s [dry-run] would merge %d message(s) into %s (total: %d messages)\n", app.PrefixInfo, len(newMsgs), destPath, len(destMsgs)+len(newMsgs))
 		return nil
 	}
 

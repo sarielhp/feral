@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/fileformat"
 )
 
 // DefaultPath returns the path to the global contacts.json file.
@@ -60,6 +62,9 @@ func SaveBook(path string, book *Book) error {
 	if err != nil {
 		return fmt.Errorf("failed to serialize contacts: %w", err)
 	}
+	// A top-level key this build does not declare -- one a newer build
+	// added -- survives the save, as it does in config.json.
+	data = fileformat.KeepUnknownKeys(path, data, reflect.TypeFor[Book]())
 
 	if err := dirlock.AtomicWrite(path, data, 0o600); err != nil {
 		return fmt.Errorf("failed to commit contacts file %s: %w", path, err)
@@ -74,6 +79,9 @@ func SaveBook(path string, book *Book) error {
 // returns an error nothing is written and the error is returned. Returns the
 // book as saved.
 func Update(path string, change func(*Book) error) (*Book, error) {
+	if cfg_g.LocalWritesForbidden() {
+		return nil, fmt.Errorf("contacts %s: %w", path, cfg_g.ErrLocalWriteForbidden)
+	}
 	release, err := dirlock.GuardFile(path)
 	defer release()
 	if err != nil {

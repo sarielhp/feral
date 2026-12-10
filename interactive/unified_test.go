@@ -55,6 +55,8 @@ func TestUnifiedInboxActsOnEachAccount(t *testing.T) {
 	s.Type("t") // tags Beta two
 	s.Type(";")
 	s.Type("d")
+	s.WaitFor("Delete 2 tagged messages?")
+	s.Type("y")
 	wantMove(t, alpha.WaitMoves(1)[0], "alpha-1", "mb-trash")
 	wantMove(t, beta.WaitMoves(2)[1], "beta-2", "mb-trash")
 	time.Sleep(500 * time.Millisecond)

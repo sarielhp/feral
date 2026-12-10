@@ -237,4 +237,15 @@ func TestRefuses(t *testing.T) {
 	if !Refuses(&MockMailClient{Cfg: &cfg_g.Config{DryRun: true}}) {
 		t.Error("a dry-run config was not seen")
 	}
+	// ClientRefuses is the same answer through the narrower interface the
+	// organize, spam and snooze callers hold.
+	if ClientRefuses(nil) || ClientRefuses(plain) || ClientRefuses(NewCheckingMailClient(plain, "a", nil)) {
+		t.Error("ClientRefuses reported a writable client as refusing changes")
+	}
+	if !ClientRefuses(NewCheckingMailClient(NewReadOnlyMailClient(plain, "a"), "a", nil)) {
+		t.Error("ClientRefuses did not see the read-only decorator")
+	}
+	if !ClientRefuses(&MockMailClient{Cfg: &cfg_g.Config{ReadOnly: true}}) {
+		t.Error("ClientRefuses did not see a read-only config")
+	}
 }

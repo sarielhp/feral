@@ -171,3 +171,91 @@ func TestRenderEmailRowListBadge(t *testing.T) {
 		t.Errorf("a subject carrying the tag was tagged again: %q", row)
 	}
 }
+
+func TestEndOfMsgGreenNarrowWidths(t *testing.T) {
+	theme := NewDefaultTheme()
+	for _, w := range []int{-5, 0, 1, 5, 19, 20, 40} {
+		out := EndOfMsgGreen(w, theme)
+		if w <= 0 && out != "" {
+			t.Errorf("width=%d: got %q, want empty", w, out)
+		}
+		if w > 0 && out == "" {
+			t.Errorf("width=%d: got empty output", w)
+		}
+		if w >= 2 && !strings.Contains(out, "<") {
+			t.Errorf("width=%d: unexpected output %q", w, out)
+		}
+	}
+}
+
+func TestColoredStringRenderAndTruncate(t *testing.T) {
+	theme := NewDefaultTheme()
+	cs := ColoredString{Segments: []Segment{
+		{Text: "hello 世界", Fg: ColorSubject, Bg: ColorBg},
+		{Text: " tail", Fg: ColorDefault, Bg: ColorDefault, Strike: true},
+	}}
+	rendered := cs.Render(theme)
+	if !strings.Contains(rendered, "hello 世界") || !strings.Contains(rendered, "\x1b[9m tail\x1b[29m") {
+		t.Fatalf("unexpected Render output: %q", rendered)
+	}
+	left := Plain("abcdef").TruncateLeft(3)
+	if left.Plain() != "def" {
+		t.Errorf("TruncateLeft(3) = %q, want def", left.Plain())
+	}
+	right := Plain("abcdef").TruncateRight(3)
+	if right.Plain() != "abc" {
+		t.Errorf("TruncateRight(3) = %q, want abc", right.Plain())
+	}
+	to := ColoredString{Segments: []Segment{{Text: "abc"}, {Text: "def"}}}.TruncateTo(4)
+	if to.Plain() != "abcd" {
+		t.Errorf("TruncateTo(4) = %q, want abcd", to.Plain())
+	}
+}
+
+// A subject cut to its column always ends with an ellipsis and never
+// with a space before it, whatever the cut lands on.
+func TestRenderSubject_TruncatedEndsWithEllipsisNoTrailingSpace(t *testing.T) {
+	e := email.Email{Subject: "alpha beta gamma delta epsilon"}
+	got := renderSubject(e, 12, false).Plain()
+	if !strings.HasSuffix(got, "…") {
+		t.Errorf("truncated subject %q does not end with …", got)
+	}
+	if strings.HasSuffix(strings.TrimSuffix(got, "…"), " ") {
+		t.Errorf("truncated subject %q has a trailing space before its ellipsis", got)
+	}
+}
+
+// A cut through a digit run in a right-to-left subject backs off to
+// before the run instead of showing a mangled fragment of the time.
+func TestRenderSubject_RightToLeftCutDoesNotSplitDigitRun(t *testing.T) {
+	e := email.Email{Subject: "פגישה ב-10:30 about the Q3 report (גרסה 2)"}
+	got := renderSubject(e, 11, false).Plain()
+	if strings.Contains(got, "10") {
+		t.Errorf("row %q shows a fragment of the split 10:30", got)
+	}
+	if !strings.Contains(got, email.BidiDisplay("פגישה")) {
+		t.Errorf("row %q lost the subject's first word", got)
+	}
+	if !strings.Contains(got, "…") {
+		t.Errorf("row %q does not mark the cut with …", got)
+	}
+}
+
+// TestRenderSubject_RightToLeftKeepsItsFirstWords: a Hebrew subject too long
+// for its column keeps the words it starts with -- drawn at the right, where
+// a right-to-left reader begins -- and loses its end. Reordered first and cut
+// after, the row showed the end of the sentence and dropped its start.
+func TestRenderSubject_RightToLeftKeepsItsFirstWords(t *testing.T) {
+	e := email.Email{Subject: "פגישה ב-10:30 about the Q3 report (גרסה 2)"}
+	var b strings.Builder
+	for _, seg := range renderSubject(e, 16, false).Segments {
+		b.WriteString(seg.Text)
+	}
+	got := b.String()
+	if !strings.Contains(got, email.BidiDisplay("פגישה")) {
+		t.Errorf("row %q lost the subject's first word", got)
+	}
+	if strings.Contains(got, email.BidiDisplay("גרסה")) {
+		t.Errorf("row %q kept the subject's last word over its first", got)
+	}
+}

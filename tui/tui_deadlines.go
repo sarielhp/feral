@@ -8,6 +8,7 @@ import (
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/llm"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -140,16 +141,10 @@ func renderDeadlinesAgenda(m *tuiModel) string {
 
 			desc := d.Description
 			maxDescW := max(6, boxW-8)
-			if len([]rune(desc)) > maxDescW && maxDescW >= 3 {
-				runes := []rune(desc)
-				desc = string(runes[:maxDescW-3]) + "..."
-			}
+			desc = terminal.Truncate(desc, maxDescW)
 
 			senderSubj := fmt.Sprintf("    From: %s | Subject: %s", email.FormatSender(d.Sender), d.Subject)
-			if len([]rune(senderSubj)) > maxDescW && maxDescW >= 3 {
-				runes := []rune(senderSubj)
-				senderSubj = string(runes[:maxDescW-3]) + "..."
-			}
+			senderSubj = terminal.Truncate(senderSubj, maxDescW)
 
 			if isSel {
 				descStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).Background(lipgloss.Color("#333366"))

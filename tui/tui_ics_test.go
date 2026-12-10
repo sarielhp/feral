@@ -10,6 +10,7 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -287,6 +288,29 @@ END:VCALENDAR`
 
 	if tm.icsVp.YOffset <= initialYOffset && tm.icsVp.TotalLineCount() > tm.icsVp.Height {
 		t.Errorf("expected YOffset to change after scroll down")
+	}
+}
+
+// The invitation right pane wraps its text to the pane width by
+// words: a long summary or place used to run past the edge and be
+// cut mid-word by the viewport.
+func TestICSPreview_WrapsRightPaneByWords(t *testing.T) {
+	data := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:wrap-1\r\n" +
+		"SUMMARY:Design review with an extraordinary long summary that wraps across the pane\r\n" +
+		"LOCATION:The very large main conference room on the second floor\r\n" +
+		"DTSTART:20261201T150000Z\r\nDTEND:20261201T160000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	m := newTuiModel(nil, "INBOX", nil)
+	att := email.Attachment{Filename: "invite.ics", ContentType: "text/calendar", Data: []byte(data)}
+	preview := stripANSI(renderICSAttachmentPreview(m, att, 40))
+	for _, line := range strings.Split(preview, "\n") {
+		if w := terminal.Cells(line); w > 40 {
+			t.Errorf("preview line is %d cells at width 40: %q", w, line)
+		}
+	}
+	for _, word := range []string{"extraordinary", "conference"} {
+		if !strings.Contains(preview, word) {
+			t.Errorf("preview cut the word %q apart:\n%s", word, preview)
+		}
 	}
 }
 

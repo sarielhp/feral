@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
@@ -29,6 +30,11 @@ var (
 var pathLocks sync.Map // path -> *sync.Mutex
 
 func pathMutex(path string) *sync.Mutex {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	} else {
+		path = filepath.Clean(path)
+	}
 	mu, _ := pathLocks.LoadOrStore(path, &sync.Mutex{})
 	return mu.(*sync.Mutex)
 }

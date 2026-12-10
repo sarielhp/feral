@@ -19,10 +19,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/folderindex"
+	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/mailclient"
@@ -36,13 +38,15 @@ import (
 )
 
 type client struct {
-	config        *cfg_g.Config
-	account       cfg_acc.AccountConfig
-	client        *jmap.Client
-	accID         jmap.ID
-	mailboxID     map[string]jmap.ID
-	sentMailboxID jmap.ID
-	rep           report.Reporter
+	config             *cfg_g.Config
+	account            cfg_acc.AccountConfig
+	initMu             sync.Mutex
+	client             *jmap.Client
+	needMailboxesRetry bool
+	accID              jmap.ID
+	mailboxID          map[string]jmap.ID
+	sentMailboxID      jmap.ID
+	rep                report.Reporter
 }
 
 // NewClient builds a client that reports progress through rep. A nil rep
@@ -63,36 +67,47 @@ func (c *client) initContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.client != nil {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+	if c.client != nil && !c.needMailboxesRetry {
 		return nil
 	}
 
-	sessionURL := c.account.SessionURL
-	if sessionURL == "" {
-		sessionURL = c.account.IMAPHost
-	}
-	if sessionURL == "" {
-		return fmt.Errorf("no JMAP session URL is configured for account %s", c.account.Name)
-	}
+	if c.client == nil {
+		sessionURL := c.account.SessionURL
+		if sessionURL == "" {
+			sessionURL = c.account.IMAPHost
+		}
+		if sessionURL == "" {
+			return fmt.Errorf("no JMAP session URL is configured for account %s", c.account.Name)
+		}
 
-	client := &jmap.Client{
-		SessionEndpoint: sessionURL,
-	}
-	client.WithAccessToken(c.account.Password)
-	if client.HttpClient == nil {
-		client.HttpClient = &http.Client{}
-	}
-	client.HttpClient.Timeout = 60 * time.Second
-	if err := authenticateContext(ctx, client); err != nil {
-		return fmt.Errorf("JMAP authentication failed for %s: %w", c.account.Username, err)
-	}
+		client := &jmap.Client{
+			SessionEndpoint: sessionURL,
+		}
+		client.WithAccessToken(c.account.Password)
+		if client.HttpClient == nil {
+			client.HttpClient = &http.Client{}
+		}
+		client.HttpClient.Timeout = 60 * time.Second
+		client.HttpClient.Transport = problemTransport{next: client.HttpClient.Transport}
+		if err := authenticateContext(ctx, client); err != nil {
+			return fmt.Errorf("JMAP authentication failed for %s: %w", c.account.Username, err)
+		}
 
-	c.client = client
-	c.accID = client.Session.PrimaryAccounts[jmapMail.URI]
+		c.client = client
+		c.accID = client.Session.PrimaryAccounts[jmapMail.URI]
+		c.needMailboxesRetry = true
+	}
 
 	if err := c.loadMailboxesContext(ctx); err != nil {
+		// Keep the mailbox map a previous load built: it is stale, not
+		// empty, and the retry flag sends the next init back for a fresh
+		// one. Nil-ing it here made a failed reload read as "no mailboxes".
+		c.needMailboxesRetry = true
 		return err
 	}
+	c.needMailboxesRetry = false
 
 	return nil
 }
@@ -156,6 +171,14 @@ func (c *client) loadMailboxesContext(ctx context.Context) error {
 		return c.client.Do(req)
 	})
 	if err != nil {
+		c.needMailboxesRetry = true
+		return fmt.Errorf("failed to retrieve mailboxes: %w", err)
+	}
+	// A method-level error (or no Mailbox/get answer) names no mailbox at
+	// all: keep the map a previous load built and report the failure,
+	// instead of replacing it with an empty one and succeeding.
+	if err := methodOutcomeError(resp, "Mailbox/get", (*mailbox.GetResponse)(nil)); err != nil {
+		c.needMailboxesRetry = true
 		return fmt.Errorf("failed to retrieve mailboxes: %w", err)
 	}
 
@@ -192,6 +215,13 @@ func (c *client) loadMailboxesContext(ctx context.Context) error {
 	return nil
 }
 
+// errMailboxNotFound is a mailbox the server's list does not hold, as
+// opposed to a list that could not be read. Callers that create what is
+// missing (getOrCreateMailbox) act only on this one; a failed reload must
+// never send them down the create path, where a folder the server already
+// holds would be created a second time.
+var errMailboxNotFound = errors.New("JMAP mailbox not found")
+
 func (c *client) getMailboxID(name string) (jmap.ID, error) {
 	if err := c.init(); err != nil {
 		return "", err
@@ -201,13 +231,14 @@ func (c *client) getMailboxID(name string) (jmap.ID, error) {
 		return id, nil
 	}
 
-	if err := c.loadMailboxes(); err == nil {
-		if id, ok := c.findMailboxID(name); ok {
-			return id, nil
-		}
+	if err := c.loadMailboxes(); err != nil {
+		return "", fmt.Errorf("failed to reload mailboxes: %w", err)
+	}
+	if id, ok := c.findMailboxID(name); ok {
+		return id, nil
 	}
 
-	return "", fmt.Errorf("JMAP mailbox not found: %s", name)
+	return "", fmt.Errorf("%w: %s", errMailboxNotFound, name)
 }
 
 func (c *client) findMailboxID(name string) (jmap.ID, bool) {
@@ -281,6 +312,11 @@ func (c *client) getOrCreateMailbox(name string) (jmap.ID, error) {
 	if err == nil {
 		return id, nil
 	}
+	// Only a mailbox the server's list does not hold may be created. A
+	// failure to read the list says nothing about whether it is there.
+	if !errors.Is(err, errMailboxNotFound) {
+		return "", err
+	}
 
 	parts := strings.Split(name, "/")
 	var parentID jmap.ID
@@ -289,6 +325,9 @@ func (c *client) getOrCreateMailbox(name string) (jmap.ID, error) {
 		currentPath := strings.Join(parts[:i+1], "/")
 		id, err = c.getMailboxID(currentPath)
 		if err != nil {
+			if !errors.Is(err, errMailboxNotFound) {
+				return "", err
+			}
 			createdID, errCreate := c.createMailboxLevel(context.Background(), currentPath, parts[i], parentID)
 			if errCreate != nil {
 				return "", errCreate
@@ -319,38 +358,65 @@ func (c *client) MarkAsUnread(messageIDs []mailemail.ID) error {
 	return c.setSeen(messageIDs, false)
 }
 
+func (c *client) SetFlagged(messageIDs []mailemail.ID, flagged bool) error {
+	what := "unflagged"
+	if flagged {
+		what = "flagged"
+	}
+	return c.setKeyword(messageIDs, "$flagged", flagged, what)
+}
+
 // setSeen sets or clears the $seen keyword, which is JMAP's read flag.
 func (c *client) setSeen(messageIDs []mailemail.ID, seen bool) error {
+	state := "unread"
+	if seen {
+		state = "read"
+	}
+	return c.setKeyword(messageIDs, "$seen", seen, "marked "+state)
+}
+
+// setKeyword sets or clears one JMAP keyword on every message, in one
+// Email/set. The server's notUpdated map names the messages it
+// refused, and those come back as a PartialMoveError -- what did
+// happen is reconciled by the caller, never silently counted with
+// what did not. what is the verb the refused messages did not get.
+func (c *client) setKeyword(messageIDs []mailemail.ID, keyword string, value bool, what string) error {
 	if len(messageIDs) == 0 {
 		return nil
 	}
 	if err := c.init(); err != nil {
 		return err
 	}
-	state := "unread"
-	if seen {
-		state = "read"
-	}
 	updates := make(map[jmap.ID]jmap.Patch)
 	for _, id := range messageIDs {
-		updates[jmap.ID(id)] = jmap.Patch{"keywords/$seen": seen}
+		updates[jmap.ID(id)] = jmap.Patch{"keywords/" + keyword: value}
 	}
 	req := &jmap.Request{}
 	req.Invoke(&email.Set{
 		Account: c.accID,
 		Update:  updates,
 	})
-	resp, err := executeJMAPOpWithRetry(context.Background(), "mark as "+state, func() (*jmap.Response, error) {
+	resp, err := executeJMAPOpWithRetry(context.Background(), "set keyword "+keyword, func() (*jmap.Response, error) {
 		return c.client.Do(req)
 	})
 	if err != nil {
 		return err
 	}
-	var lastErr error
+	if setErr := setOutcomeError(resp); setErr != nil {
+		return setErr
+	}
+	var failed []mailemail.ID
+	var firstErr error
 	forEachNotUpdated(resp, func(failedID jmap.ID, errSet *jmap.SetError) {
-		lastErr = fmt.Errorf("failed to mark %s as %s: %s", failedID, state, safeStr(errSet.Description))
+		failed = append(failed, mailemail.ID(failedID))
+		if firstErr == nil {
+			firstErr = fmt.Errorf("failed to set %s on %s: %s", keyword, failedID, safeStr(errSet.Description))
+		}
 	})
-	return lastErr
+	if len(failed) > 0 {
+		return &mailclient.PartialMoveError{Failed: failed, Err: firstErr, What: what}
+	}
+	return nil
 }
 
 const maxJMAPAttempts = 4
@@ -521,6 +587,11 @@ func (c *client) getIdentityID() (jmap.ID, error) {
 	if err != nil {
 		return "", err
 	}
+	// A method-level error is not "no identity found for this address":
+	// the server never answered the question.
+	if err := methodOutcomeError(resp, "Identity/get", (*identity.GetResponse)(nil)); err != nil {
+		return "", err
+	}
 
 	var identityID jmap.ID
 	sendAddr := c.account.GetSendAddress()
@@ -581,15 +652,35 @@ func syncJMAPReadState(cacheDir cachedir.Account, list []*email.Email) error {
 	return nil
 }
 
+// syncJMAPFlaggedState records the $flagged keyword the server reported
+// for list into the cache index, beside the read state above.
+func syncJMAPFlaggedState(cacheDir cachedir.Account, list []*email.Email) error {
+	flagged := make(map[mailemail.ID]bool, len(list))
+	for _, em := range list {
+		flagged[mailemail.ID(em.ID)] = em.Keywords["$flagged"]
+	}
+	if err := msg.SetFlaggedBatch(cacheDir, flagged); err != nil {
+		slog.Error("Failed to save flagged state after JMAP sync", slog.Any("error", err))
+		return fmt.Errorf("failed to save flagged state: %w", err)
+	}
+	return nil
+}
+
 func (c *client) queryFolderEmailIDs(mbID jmap.ID, limit int) ([]jmap.ID, error) {
-	req := &jmap.Request{}
-	req.Invoke(&email.Query{
+	q := &email.Query{
 		Account: c.accID,
 		Filter: &email.FilterCondition{
 			InMailbox: mbID,
 		},
-		Limit: uint64(limit),
-	})
+		Sort: []*email.SortComparator{
+			{Property: "receivedAt", IsAscending: false},
+		},
+	}
+	if limit > 0 {
+		q.Limit = uint64(limit)
+	}
+	req := &jmap.Request{}
+	req.Invoke(q)
 
 	resp, err := executeJMAPOpWithRetry(context.Background(), "query folder email IDs", func() (*jmap.Response, error) {
 		return c.client.Do(req)
@@ -598,12 +689,7 @@ func (c *client) queryFolderEmailIDs(mbID jmap.ID, limit int) ([]jmap.ID, error)
 		return nil, err
 	}
 
-	for _, inv := range resp.Responses {
-		if qr, ok := inv.Args.(*email.QueryResponse); ok {
-			return qr.IDs, nil
-		}
-	}
-	return nil, nil
+	return queryResponseIDs(resp)
 }
 
 func (c *client) fetchEmailDetails(ids []jmap.ID, properties []string) ([]*email.Email, error) {
@@ -617,26 +703,38 @@ func (c *client) fetchEmailDetailsContext(ctx context.Context, ids []jmap.ID, pr
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	reqGet := &jmap.Request{Context: ctx}
-	reqGet.Invoke(&email.Get{
-		Account:    c.accID,
-		IDs:        ids,
-		Properties: properties,
-	})
+	out := make([]*email.Email, 0, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		chunk := ids[start:min(start+500, len(ids))]
+		reqGet := &jmap.Request{Context: ctx}
+		reqGet.Invoke(&email.Get{
+			Account:    c.accID,
+			IDs:        chunk,
+			Properties: properties,
+		})
 
-	respGet, err := executeJMAPOpWithRetry(ctx, "fetch email details", func() (*jmap.Response, error) {
-		return c.client.Do(reqGet)
-	})
-	if err != nil {
-		return nil, err
-	}
+		respGet, err := executeJMAPOpWithRetry(ctx, "fetch email details", func() (*jmap.Response, error) {
+			return c.client.Do(reqGet)
+		})
+		if err != nil {
+			return nil, err
+		}
 
-	for _, inv := range respGet.Responses {
-		if gr, ok := inv.Args.(*email.GetResponse); ok {
-			return gr.List, nil
+		matched := false
+		for _, inv := range respGet.Responses {
+			switch r := inv.Args.(type) {
+			case *email.GetResponse:
+				out = append(out, r.List...)
+				matched = true
+			case *jmap.MethodError:
+				return nil, fmt.Errorf("email/get: %s", r.Error())
+			}
+		}
+		if !matched {
+			return nil, fmt.Errorf("failed to retrieve email details")
 		}
 	}
-	return nil, fmt.Errorf("failed to retrieve email details")
+	return out, nil
 }
 
 func ensureMessagesDir(cacheDir string) error {
@@ -695,6 +793,9 @@ func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]mailem
 		slog.Warn("some messages in folder could not be downloaded",
 			slog.String("folder", folderName), slog.Any("error", err))
 	}
+	if err := syncJMAPFlaggedState(cacheDir, emailList); err != nil {
+		slog.Warn("flagged state not synced after JMAP folder listing", slog.Any("error", err))
+	}
 
 	if err := folderindex.ReplaceAll(cacheDir, folderName, idStrings); err != nil {
 		slog.Error("Failed to save folder index", slog.Any("error", err))
@@ -741,6 +842,14 @@ func (c *client) inboxName() string {
 }
 
 func (c *client) BackendType() string { return "jmap" }
+
+// Capabilities declares that JMAP folders carry a server role, which
+// GetLabelItems fills in. Every other fact is the conventional default:
+// system folders are discovered from the listing, spam is the configured
+// folder, removal trashs the original, and IDs survive a move.
+func (c *client) Capabilities() mailclient.Capabilities {
+	return mailclient.Capabilities{FoldersHaveRoles: true}
+}
 
 // InboxFolder is the account's inbox, as the server names it.
 func (c *client) InboxFolder() label.Folder {

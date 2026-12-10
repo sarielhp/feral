@@ -1,0 +1,67 @@
+Date: Tue, 24 Nov 2026 09:00:00 +0000
+MIME-Version: 1.0
+Message-ID: <08-attachments@screens.example>
+From: Files <files@example.org>
+To: ann@example.com
+Subject: Many attachments
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+Attached.
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 1 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 2 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 3 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 4 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 5 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 6 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 7 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 8 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="Quarterly report draft 9 with a very long descriptive filename (final) (2).pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+--b--

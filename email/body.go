@@ -53,8 +53,8 @@ func renderHTMLToText(htmlStr string) (string, error) {
 	htmlStr, endMarker := markAnchorEnds(htmlStr)
 	cmd := exec.CommandContext(ctx, "w3m", "-dump", "-cols", fmt.Sprintf("%d", cols), "-T", "text/html", "-no-cookie", "-o", "display_link_number=1")
 	cmd.Stdin = strings.NewReader(htmlStr)
-	var out bytes.Buffer
-	cmd.Stdout = &out
+	out := &limitedBuffer{limit: maxMIMEPartBytes}
+	cmd.Stdout = out
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -74,6 +74,25 @@ const (
 	maxMIMEDepth     = 10
 	maxMIMEPartBytes = 25 * 1024 * 1024 // 25MB ceiling per part payload
 )
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.limit - l.buf.Len()
+	if rem > 0 {
+		n := len(p)
+		if n > rem {
+			n = rem
+		}
+		l.buf.Write(p[:n])
+	}
+	return len(p), nil
+}
+
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // DecodePartBody decodes base64 or quoted-printable body content bounded to maxMIMEPartBytes.
 func DecodePartBody(r io.Reader, encoding string) ([]byte, error) {
@@ -164,7 +183,7 @@ func ExtractPlainBodyText(msg *mail.Message) (string, error) {
 	// raw OSC8 sequence could make a link's displayed text lie about its
 	// real target -- bypassing this app's own URL-detection regex entirely,
 	// since a pre-formed sequence is never "found" as a bare URL.
-	return StripEscapeSequences(UnwrapURLDefenseInText(text)), nil
+	return DrawOutlookReactions(StripEscapeSequences(UnwrapURLDefenseInText(text))), nil
 }
 
 func extractRawPlainBodyText(msg *mail.Message) (string, error) {
@@ -299,7 +318,7 @@ func ExtractHTMLBodyText(msg *mail.Message) (string, error) {
 	if mediaType == "text/html" {
 		return string(bodyBytes), nil
 	}
-	return fmt.Sprintf("<html><body><pre>%s</pre></body></html>", string(bodyBytes)), nil
+	return fmt.Sprintf("<html><body><pre>%s</pre></body></html>", html.EscapeString(string(bodyBytes))), nil
 }
 
 // HTMLForDisplay returns HTML content to display in a browser for raw MIME

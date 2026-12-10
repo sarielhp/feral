@@ -69,7 +69,9 @@ func judgeSignatures(sigs []Signature) judgement {
 }
 
 // signedBy reports whether any good signature's key carries address.
-func signedBy(sigs []Signature, address string) bool {
+// When requireValidUID is true and the key's UIDs were loaded from gpg, only
+// UIDs with full or ultimate validity ("f"/"u") are accepted.
+func signedBy(sigs []Signature, address string, requireValidUID bool) bool {
 	address = strings.ToLower(strings.TrimSpace(address))
 	if address == "" {
 		return false
@@ -78,9 +80,23 @@ func signedBy(sigs []Signature, address string) bool {
 		if sig.Outcome != OutcomeGood {
 			continue
 		}
-		uids := sig.UIDs
-		if len(uids) == 0 {
-			uids = []string{sig.UserID}
+		var uids []string
+		if sig.UIDsLoaded {
+			if requireValidUID {
+				uids = sig.ValidUIDs
+			} else {
+				uids = sig.UIDs
+			}
+		} else {
+			uids = sig.UIDs
+			// The GOODSIG user ID stands in only for a synthetic transcript
+			// that never looked the key up. A lookup that was attempted and
+			// failed leaves no verified UID to fall back to: taking the
+			// unvalidated GOODSIG identity there would skip requireValidUID
+			// and promote the signature to valid on gpg's word alone.
+			if len(uids) == 0 && !sig.UIDLookupFailed {
+				uids = []string{sig.UserID}
+			}
 		}
 		for _, uid := range uids {
 			if strings.ToLower(uidAddress(uid)) == address {
@@ -112,7 +128,7 @@ func senderAddress(raw []byte) string {
 	if err != nil {
 		return ""
 	}
-	addr, err := mail.ParseAddress(msg.Header.Get("From"))
+	addr, err := email.ParseAddress(msg.Header.Get("From"))
 	if err != nil {
 		return ""
 	}
@@ -132,26 +148,36 @@ func withSignerUIDs(ctx context.Context, s Status) Status {
 		if key == "" {
 			key = sig.Fingerprint
 		}
-		sig.UIDs = keyUIDs(ctx, key)
+		sig.UIDs, sig.ValidUIDs, sig.UIDsLoaded = keyUIDs(ctx, key)
+		sig.UIDLookupFailed = !sig.UIDsLoaded
 	}
 	return s
 }
 
-// keyUIDs lists the user ids on a key that are not revoked.
-func keyUIDs(ctx context.Context, fingerprint string) []string {
+// keyUIDs lists the non-bad user ids on a key (allUIDs) and those with full or
+// ultimate validity (validUIDs). Revoked, expired, invalid, disabled, or
+// never-trusted UIDs are excluded from both.
+func keyUIDs(ctx context.Context, fingerprint string) (allUIDs, validUIDs []string, loaded bool) {
 	res, err := execGPG(ctx, nil, "--with-colons", "--fixed-list-mode", "--list-keys", "--", fingerprint)
 	if err != nil || res.ExitErr != nil || res.LimitErr != nil {
-		return nil
+		return nil, nil, false
 	}
-	var uids []string
 	for _, line := range strings.Split(string(res.Stdout), "\n") {
 		fields := strings.Split(strings.TrimRight(line, "\r"), ":")
-		if len(fields) < 10 || fields[0] != "uid" || fields[1] == "r" {
+		if len(fields) < 10 || fields[0] != "uid" {
 			continue
 		}
-		uids = append(uids, unescapeColons(fields[9]))
+		switch fields[1] {
+		case "r", "e", "i", "d", "n":
+			continue
+		}
+		uid := unescapeColons(fields[9])
+		allUIDs = append(allUIDs, uid)
+		if fields[1] == "f" || fields[1] == "u" {
+			validUIDs = append(validUIDs, uid)
+		}
 	}
-	return uids
+	return allUIDs, validUIDs, true
 }
 
 // unescapeColons undoes gpg's \xNN escaping of a colon-listing field.

@@ -37,9 +37,15 @@ type Email struct {
 	// wrote -- Sent or Drafts. It is folder context, not a fact of the
 	// message, so it is never written to the parsed-summary cache: the same
 	// message is authored in Sent and not in INBOX.
-	IsAuthored    bool `json:"-"`
-	IsRead        bool
-	IsReplied     bool
+	IsAuthored bool `json:"-"`
+	IsRead     bool
+	IsReplied  bool
+	// Flagged is the server-side star/flag (Gmail's STARRED label, JMAP's
+	// $flagged keyword, Outlook's flag status). It is not in the message
+	// bytes, so a summary parsed from them alone never sets it: the cache
+	// index carries it (cache/msg Info.Flagged) and backends sync it from
+	// the server, as they sync read state.
+	Flagged       bool
 	HasICS        bool
 	HasAttachment bool
 	MessageID     HeaderID
@@ -62,6 +68,9 @@ type Email struct {
 	// include an unread one. It is view state, derived when the list is
 	// built, so it is never written to the parsed-summary cache.
 	ThreadHiddenUnread bool `json:"-"`
+	// ThreadDetached marks an unread message shown outside its thread that
+	// belongs to a multi-message thread. View state only.
+	ThreadDetached bool `json:"-"`
 }
 
 // ThreadNode is one message in a thread tree, together with its parent and its

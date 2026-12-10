@@ -1,0 +1,30 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Runs every fuzz target -- a `func FuzzX` in a fuzz_test.go -- for a while
+# each, niced, one after another. A crasher lands under its package's
+# testdata/fuzz, where every ordinary `go test` replays it: fix the code and
+# commit the input, never loosen the property. Not part of the gate.
+#
+#   tools/fuzz [duration]      (default 60s per target; e.g. 10m overnight)
+root = File.expand_path('..', __dir__)
+Dir.chdir(root)
+
+DURATION = ARGV.fetch(0, '60s')
+abort "Usage: tools/fuzz [duration, e.g. 60s or 10m]; got #{DURATION.inspect}" unless DURATION.match?(/\A\d+[smh]\z/)
+
+# fuzz_targets are [package, target] for every target in the repository.
+def fuzz_targets
+  Dir.glob('**/fuzz_test.go').sort.flat_map do |file|
+    package = "./#{File.dirname(file)}"
+    File.read(file).scan(/^func (Fuzz\w+)\(/).flatten.map { |target| [package, target] }
+  end
+end
+
+failed = fuzz_targets.reject do |package, target|
+  puts "== #{package} #{target} (#{DURATION})"
+  system('nice', '-n', '19', 'go', 'test', package, '-run', '^$', '-fuzz', "^#{target}$",
+         '-fuzztime', DURATION, '-parallel', '4')
+end
+abort "fuzz: failing #{failed.map { |p, t| "#{p} #{t}" }.join(', ')}" unless failed.empty?
+puts 'fuzz: every target passed'

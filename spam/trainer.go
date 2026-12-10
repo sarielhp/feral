@@ -8,12 +8,17 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/sarielhp/feral/cfg_g"
 )
 
 const bogofilterTimeout = 30 * time.Second
 
 // TrainHam registers an email as legitimate (HAM) in the local Bogofilter database.
 func TrainHam(emailBytes []byte) error {
+	if cfg_g.LocalWritesForbidden() {
+		return fmt.Errorf("bogofilter ham training: %w", cfg_g.ErrLocalWriteForbidden)
+	}
 	return trainBogofilter(emailBytes, "-n", "ham")
 }
 

@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -22,13 +24,17 @@ func TestOpenAttachmentFile_HTMLUsesConfiguredBrowser(t *testing.T) {
 	t.Cleanup(func() { openBrowserFile, openSystemFile = prevB, prevS })
 
 	m := newTuiModel(&mailclient.MockMailClient{Cfg: &cfg_g.Config{Prefs: cfg_g.Prefs{Browser: "my-browser"}}}, "INBOX", nil)
-	m.openAttachmentFile(email.Attachment{Filename: "message_body.html", ContentType: "text/html"}, "/tmp/x.html")
-	m.openAttachmentFile(email.Attachment{Filename: "report.pdf", ContentType: "application/pdf"}, "/tmp/r.pdf")
+	htmlPath := filepath.Join(t.TempDir(), "x.html")
+	if err := os.WriteFile(htmlPath, []byte("<html><body>hi</body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.openAttachmentFile(email.Attachment{Filename: "message_body.html", ContentType: "text/html"}, htmlPath)
+	_ = m.openAttachmentFile(email.Attachment{Filename: "report.pdf", ContentType: "application/pdf"}, "/tmp/r.pdf")
 
 	select {
 	case got := <-browserCalls:
-		if got != [2]string{"/tmp/x.html", "my-browser"} {
-			t.Errorf("browser opened %v, want /tmp/x.html with my-browser", got)
+		if got != [2]string{htmlPath, "my-browser"} {
+			t.Errorf("browser opened %v, want %s with my-browser", got, htmlPath)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the HTML attachment did not reach the configured browser")

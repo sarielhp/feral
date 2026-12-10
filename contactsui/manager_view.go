@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/sarielhp/feral/contacts"
+	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -138,8 +139,8 @@ func (m *Manager) rowText(sc contacts.ScoredContact) string {
 	if sc.Frequency > 0 {
 		extra = fmt.Sprintf("%d×", sc.Frequency)
 	}
-	return fmt.Sprintf("%-26s %-34s %-12s %-14s %s", Truncate(sc.Label(), 26), Truncate(addr, 34),
-		Truncate(sc.DisplayAlias(), 12), Truncate(source, 14), extra)
+	return fmt.Sprintf("%s %s %s %s %s", terminal.Fit(sc.Label(), 26), terminal.Fit(addr, 34),
+		terminal.Fit(sc.DisplayAlias(), 12), terminal.Fit(source, 14), extra)
 }
 
 func (m *Manager) detailLines(width int) []string {

@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
@@ -90,5 +92,76 @@ func TestTransferServiceRefusesAReadOnlySide(t *testing.T) {
 		if mock, ok := dst.(*mailclient.MockMailClient); ok && len(mock.UploadedEmails) != 0 {
 			t.Errorf("%s read-only: %d uploaded; want none", tc.name, len(mock.UploadedEmails))
 		}
+	}
+}
+
+// A source that does not remove by deleting gives the original up to its
+// trash folder instead: the counterpart of the mbox file rewrite above,
+// chosen by the declared capability rather than the backend's name.
+func TestTransferServiceMoveAcrossTrashesOnServerSource(t *testing.T) {
+	src := &mailclient.MockMailClient{
+		BackendTypeVal: "gmail",
+		Labels:         []string{"INBOX", "Trash"},
+		RawMessages:    map[email.ID][]byte{"m1": []byte(spoolMessages)},
+		Cfg:            &cfg_g.Config{SelectedAccount: "src", AccountCache: cachedir.At(t.TempDir())},
+	}
+	dst := &mailclient.MockMailClient{
+		BackendTypeVal: "jmap",
+		Cfg:            &cfg_g.Config{SelectedAccount: "dst", AccountCache: cachedir.At(t.TempDir())},
+	}
+
+	moved, err := TransferService{}.MoveAcross(src, dst, label.FromServer("INBOX"), []email.ID{"m1"}, label.FromServer("INBOX"))
+	if err != nil || len(moved) != 1 || moved[0] != "m1" {
+		t.Fatalf("MoveAcross = %v, %v; want m1 moved", moved, err)
+	}
+	if len(src.MovedEmails) != 1 || src.MovedEmails[0].DestLabel != "Trash" || src.MovedEmails[0].SourceLabel != "INBOX" {
+		t.Errorf("removal moves = %+v; want one move of the original to Trash", src.MovedEmails)
+	}
+	if len(src.DeletedMessages) != 0 {
+		t.Errorf("DeletedMessages = %v; want none: a server source trashs, never deletes", src.DeletedMessages)
+	}
+}
+
+func TestTransferServiceCopyAcross(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "spool")
+	if err := os.WriteFile(path, []byte(spoolMessages), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acc := cfg_acc.AccountConfig{Name: "spool", Type: "mbox", Path: path, ReadOnly: true}
+	cfg := &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: filepath.Join(dir, "cache"), ConfigDir: dir}}
+	src, err := mailops.NewMailClient(acc, cfg, report.Discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := src.FetchAndDownloadEmails(src.InboxFolder(), "")
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("read: %v, %v", ids, err)
+	}
+	dst := &mailclient.MockMailClient{
+		BackendTypeVal: "gmail",
+		Cfg:            &cfg_g.Config{SelectedAccount: "home", AccountCache: cachedir.At(t.TempDir())},
+	}
+
+	copied, existed, err := TransferService{}.CopyAcross(src, dst, ids[:1], label.FromServer("INBOX"))
+	if err != nil || len(copied) != 1 || existed != 0 || copied[0] != ids[0] {
+		t.Fatalf("CopyAcross = %v, %d, %v; want [%s], 0, nil", copied, existed, err, ids[0])
+	}
+	if len(dst.UploadedEmails) != 1 {
+		t.Errorf("uploaded = %d; want 1", len(dst.UploadedEmails))
+	}
+	// Copying the same message again hits dedup and reports existed=1.
+	if storeErr := msg.Store(dst.Cfg.AccountCache, "up-1", dst.UploadedEmails[0].RawBytes, time.Time{}); storeErr != nil {
+		t.Fatal(storeErr)
+	}
+	dst.DownloadedIDs = map[string][]email.ID{"INBOX": {"up-1"}}
+	copied, existed, err = TransferService{}.CopyAcross(src, dst, ids[:1], label.FromServer("INBOX"))
+	if err != nil || len(copied) != 0 || existed != 1 {
+		t.Fatalf("second CopyAcross = %v, %d, %v; want [], 1, nil", copied, existed, err)
+	}
+	// Read-only destination is refused before any upload.
+	roDst := mailclient.NewReadOnlyMailClient(dst, "home")
+	if _, _, copyErr := (TransferService{}).CopyAcross(src, roDst, ids[:1], label.FromServer("INBOX")); copyErr == nil || !strings.Contains(copyErr.Error(), "read-only") {
+		t.Errorf("read-only dst err = %v; want refusal", copyErr)
 	}
 }

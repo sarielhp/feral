@@ -3,6 +3,7 @@ package gmail
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,7 +29,8 @@ func IsInsufficientScopeError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if gErr, ok := err.(*googleapi.Error); ok {
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) {
 		for _, e := range gErr.Errors {
 			if e.Reason == "insufficientPermissions" || e.Reason == "forbidden" {
 				return true
@@ -140,8 +142,13 @@ func resolveLabelIDByNameContext(ctx context.Context, srv *gmailapi.Service, _ *
 			return l.Id, nil
 		}
 	}
-	return "", fmt.Errorf("label %q not found on Gmail", labelName)
+	return "", fmt.Errorf("label %q: %w", labelName, errLabelNotFound)
 }
+
+// errLabelNotFound is a label list that succeeded and did not name the label,
+// as distinct from a list that failed: only the first says the label is not
+// there.
+var errLabelNotFound = errors.New("label not found on Gmail")
 
 // downloadMissingSpamEmails fetches and caches missing emails concurrently from Gmail Spam folder.
 func downloadMissingSpamEmails(rep report.Reporter, srv *gmailapi.Service, config *Config, missingIDs []string, purpose string) error {
@@ -179,7 +186,7 @@ func downloadMissingSpamEmailsWithContext(ctx context.Context, rep report.Report
 			default:
 			}
 
-			resMsg, err := srv.Users.Messages.Get("me", msgID).Format("raw").Do()
+			resMsg, err := srv.Users.Messages.Get("me", msgID).Format("raw").Context(ctx).Do()
 			if err != nil {
 				errChan <- fmt.Errorf("failed to download message %s: %w", msgID, err)
 				return

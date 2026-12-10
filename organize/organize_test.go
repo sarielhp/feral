@@ -186,9 +186,11 @@ func TestResolveArchiveTargetGmailFallback(t *testing.T) {
 	config := &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: tempDir}, Policy: cfg_g.Policy{ReceivedFolder: "INBOX"}}
 
 	client := &mailclient.MockMailClient{
-		Labels:         []string{"Inbox", "Spam", "Sent"},
-		Cfg:            config,
-		BackendTypeVal: "gmail",
+		Labels: []string{"Inbox", "Spam", "Sent"},
+		Cfg:    config,
+		CapabilitiesVal: mailclient.Capabilities{
+			WellKnownFolders: mailclient.WellKnownFolders{Archive: "Archive"},
+		},
 	}
 
 	got, err := organize.ResolveArchiveTarget(client)
@@ -211,8 +213,10 @@ func TestResolveDraftsTarget(t *testing.T) {
 	}
 
 	gmailClient := &mailclient.MockMailClient{
-		Labels:         []string{"INBOX"},
-		BackendTypeVal: "gmail",
+		Labels: []string{"INBOX"},
+		CapabilitiesVal: mailclient.Capabilities{
+			WellKnownFolders: mailclient.WellKnownFolders{Drafts: "DRAFTS"},
+		},
 	}
 	gotGmail, err := organize.ResolveDraftsTarget(gmailClient)
 	if err != nil || gotGmail.String() != "DRAFTS" {
@@ -231,8 +235,10 @@ func TestResolveSentTarget(t *testing.T) {
 	}
 
 	gmailClient := &mailclient.MockMailClient{
-		Labels:         []string{"INBOX"},
-		BackendTypeVal: "gmail",
+		Labels: []string{"INBOX"},
+		CapabilitiesVal: mailclient.Capabilities{
+			WellKnownFolders: mailclient.WellKnownFolders{Sent: "SENT"},
+		},
 	}
 	gotGmail, err := organize.ResolveSentTarget(gmailClient)
 	if err != nil || gotGmail.String() != "SENT" {
@@ -254,10 +260,15 @@ func TestIsAuthoredFolder(t *testing.T) {
 		}
 	}
 
-	// Gmail must not query labels and return true for SENT and DRAFTS.
+	// A backend that declares its authored spellings must not query
+	// labels and returns true for SENT and DRAFTS under any of them.
 	gmailClient := &mailclient.MockMailClient{
-		FailOn:         map[string]error{"GetMatchingLabels": errors.New("network error")},
-		BackendTypeVal: "gmail",
+		FailOn: map[string]error{"GetMatchingLabels": errors.New("network error")},
+		CapabilitiesVal: mailclient.Capabilities{AuthoredFolderNames: []string{
+			"Sent", "Sent Mail", "Draft", "Drafts",
+			"[Gmail]/Sent", "[Gmail]/Sent Mail", "[Gmail]/Draft", "[Gmail]/Drafts",
+			"[Google Mail]/Sent", "[Google Mail]/Sent Mail", "[Google Mail]/Draft", "[Google Mail]/Drafts",
+		}},
 	}
 	for _, folder := range []string{"SENT", "sent", "DRAFT", "draft", "DRAFTS", "drafts",
 		"Sent Mail", "[Gmail]/Sent Mail", "[Gmail]/Drafts", "[Google Mail]/Sent Mail", "[Google Mail]/Drafts"} {
@@ -294,28 +305,39 @@ func TestIsAuthoredFolder(t *testing.T) {
 }
 
 // ResolveSpamTarget names the folder each backend's ReportSpam files into, so
-// a move out of it can be named: Gmail's label, Outlook's fixed folder, the
-// configured folder elsewhere.
+// a move out of it can be named: a backend-fixed folder from its declared
+// well-known names, the configured folder elsewhere, and none at all for a
+// single-folder account.
 func TestResolveSpamTarget(t *testing.T) {
 	tests := []struct {
-		backend, configured, want string
-		wantErr                   bool
+		name       string
+		caps       mailclient.Capabilities
+		configured string
+		want       string
+		wantErr    bool
+		wantErrMsg string
 	}{
-		{backend: "gmail", configured: "[Gmail]/Spam", want: "SPAM"},
-		{backend: "outlook", configured: "Junk", want: "Junk Email"},
-		{backend: "jmap", configured: "Junk Mail", want: "Junk Mail"},
-		{backend: "jmap", want: "Spam"},
-		{backend: "mbox", wantErr: true},
+		{name: "fixed SPAM label", caps: mailclient.Capabilities{WellKnownFolders: mailclient.WellKnownFolders{Spam: "SPAM"}},
+			configured: "[Gmail]/Spam", want: "SPAM"},
+		{name: "fixed Junk Email", caps: mailclient.Capabilities{WellKnownFolders: mailclient.WellKnownFolders{Spam: "Junk Email"}},
+			configured: "Junk", want: "Junk Email"},
+		{name: "configured folder", configured: "Junk Mail", want: "Junk Mail"},
+		{name: "default Spam", want: "Spam"},
+		{name: "single folder", caps: mailclient.Capabilities{SingleFolder: true}, wantErr: true,
+			wantErrMsg: "an mbox account has no spam folder"},
 	}
 	for _, tt := range tests {
-		client := &mailclient.MockMailClient{BackendTypeVal: tt.backend,
+		client := &mailclient.MockMailClient{CapabilitiesVal: tt.caps,
 			Cfg: &cfg_g.Config{Policy: cfg_g.Policy{SpamFolder: tt.configured}}}
 		got, err := organize.ResolveSpamTarget(client)
 		if (err != nil) != tt.wantErr {
-			t.Fatalf("%s: err = %v, want error %v", tt.backend, err, tt.wantErr)
+			t.Fatalf("%s: err = %v, want error %v", tt.name, err, tt.wantErr)
+		}
+		if tt.wantErrMsg != "" && err.Error() != tt.wantErrMsg {
+			t.Errorf("%s: err = %q, want %q", tt.name, err, tt.wantErrMsg)
 		}
 		if got.String() != tt.want {
-			t.Errorf("%s (%q): got %q, want %q", tt.backend, tt.configured, got, tt.want)
+			t.Errorf("%s (%q): got %q, want %q", tt.name, tt.configured, got, tt.want)
 		}
 	}
 }

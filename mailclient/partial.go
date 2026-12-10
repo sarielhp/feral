@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// PartialMoveError reports that a batch move partly succeeded.
+// PartialMoveError reports that a batch operation partly succeeded.
 //
 // A batch backend does not fail as a unit. JMAP's Email/set returns a
 // per-message notUpdated map, so a request for forty messages can move
@@ -18,18 +18,32 @@ import (
 // refreshed the index.
 //
 // Failed names the messages the server refused. Everything else in the batch is
-// on the server's new side of the move and must be reconciled locally, even
-// though the operation as a whole reports an error.
+// on the server's new side of the operation and must be reconciled locally,
+// even though the operation as a whole reports an error.
+//
+// What names the operation in the message -- "moved" for a move, the
+// default, "flagged" or "unflagged" for SetFlagged -- so a refusal is
+// not reported as a message that was not moved when nothing was ever
+// asked to move. The type keeps its move name: it is the one partial
+// shape every caller already reconciles from, and a flag is a label
+// change of exactly the same kind.
 type PartialMoveError struct {
 	Failed []email.ID
 	Err    error
+	// What is the verb the refused messages did not get, past tense:
+	// "flagged", "unflagged", "marked read". Empty means "moved".
+	What string
 }
 
 func (e *PartialMoveError) Error() string {
-	if len(e.Failed) == 1 {
-		return fmt.Sprintf("%v (1 message not moved: %s)", e.Err, e.Failed[0])
+	what := e.What
+	if what == "" {
+		what = "moved"
 	}
-	return fmt.Sprintf("%v (%d messages not moved: %s)", e.Err, len(e.Failed), strings.Join(email.IDStrings(e.Failed), ", "))
+	if len(e.Failed) == 1 {
+		return fmt.Sprintf("%v (1 message not %s: %s)", e.Err, what, e.Failed[0])
+	}
+	return fmt.Sprintf("%v (%d messages not %s: %s)", e.Err, len(e.Failed), what, strings.Join(email.IDStrings(e.Failed), ", "))
 }
 
 func (e *PartialMoveError) Unwrap() error { return e.Err }
@@ -55,4 +69,17 @@ func movedDespite(all []email.ID, err error) []email.ID {
 		}
 	}
 	return moved
+}
+
+// AcceptedIDs reports the IDs of a batch an operation accepted: every
+// ID when err is nil, the ones a *PartialMoveError does not name when
+// it partly succeeded, and none when err is any other failure -- which
+// may mean the request never reached the server. It is movedDespite
+// for callers outside this package, such as a command reporting only
+// what a flag change actually did.
+func AcceptedIDs(all []email.ID, err error) []email.ID {
+	if err == nil {
+		return all
+	}
+	return movedDespite(all, err)
 }

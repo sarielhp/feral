@@ -2,7 +2,6 @@ package tui
 
 import (
 	zone "github.com/lrstanley/bubblezone"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -40,9 +39,6 @@ func (m *tuiModel) resolveViewableAttachment() *email.Attachment {
 
 func (m *tuiModel) renderDetailView(topBar string) string {
 	width := m.width
-	if m.menuOpen {
-		width = m.width - 19
-	}
 	viewableAtt := m.resolveViewableAttachment()
 	isWideSplit := width >= 100 && viewableAtt != nil
 	leftWidth := width
@@ -79,7 +75,7 @@ func (m *tuiModel) renderDetailView(topBar string) string {
 		bodyStr = lipgloss.JoinHorizontal(lipgloss.Top, leftBodyStr, rightPane)
 	}
 	if m.menuOpen {
-		bodyStr = lipgloss.JoinHorizontal(lipgloss.Top, renderMenu(m), bodyStr)
+		bodyStr = overlayMenuOnBody(m, bodyStr)
 	}
 
 	var parts []string
@@ -119,17 +115,17 @@ func (m *tuiModel) renderIndexView(topBar string) string {
 	} else {
 		bodyStr = renderIndex(m)
 	}
-	slog.Info("View renderIndex returned",
-		slog.Int("width", m.width),
-		slog.Int("height", m.height),
-		slog.Int("len", len(bodyStr)),
-		slog.String("content", bodyStr),
-	)
+	// The move picker's rows cover the list body's bottom rows, above
+	// the prompt on the bottom line: nothing shifts, and a notice the
+	// prompt just raised stays under them, above the prompt.
+	if m.inMovePrompt {
+		bodyStr = m.coverWithMovePicker(bodyStr)
+	}
 	if m.attachmentDrawer {
 		bodyStr = strings.Join([]string{bodyStr, renderAttachmentDrawer(m)}, "\n")
 	}
 	if m.menuOpen {
-		bodyStr = lipgloss.JoinHorizontal(lipgloss.Top, renderMenu(m), bodyStr)
+		bodyStr = overlayMenuOnBody(m, bodyStr)
 	}
 	parts = append(parts, bodyStr)
 	if m.undoSpamBanner != "" && time.Since(m.lastSpammedTime) < 3*time.Second {
@@ -181,6 +177,9 @@ func (m *tuiModel) view() string {
 // consult any overlay state.
 func (m *tuiModel) renderBaseScreen() string {
 	topBar := renderTopBar(m)
+	if m.triageOpen {
+		return m.renderTriageView(topBar)
+	}
 	if m.mode == modeDetail {
 		return m.renderDetailView(topBar)
 	}

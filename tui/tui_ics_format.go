@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sarielhp/feral/calendar"
+	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/tui/render"
 
 	"github.com/charmbracelet/lipgloss"
@@ -81,7 +82,11 @@ func formatRRuleLimit(count int, until string) string {
 }
 
 func formatHumanRRule(raw string) string {
-	raw = strings.TrimPrefix(raw, "RRULE:")
+	// The raw rule is sender text and the unknown-frequency fallback below
+	// returns it verbatim, as do the BYDAY names; sanitize once, up front,
+	// so every path out of here is clean even for a rule that bypassed
+	// calendar's parse-time sanitizers.
+	raw = email.SanitizeLine(strings.TrimPrefix(raw, "RRULE:"))
 	parts := strings.Split(raw, ";")
 	params := make(map[string]string)
 	for _, p := range parts {
@@ -109,23 +114,36 @@ func formatHumanRRule(raw string) string {
 	return freqStr
 }
 
+// icsShownTimes are an event's times as the viewer shows them: a time given
+// in UTC (a trailing Z, which Google's invitations and feral's own meeting
+// files use) is an instant and is shown on the reader's clock; a time given
+// in a named zone keeps it, as the sender wrote it.
+func icsShownTimes(ev *calendar.ICSEvent) (time.Time, time.Time) {
+	start, end := ev.StartParsed, ev.EndParsed
+	if !ev.IsAllDay && start.Location() == time.UTC {
+		start, end = start.In(readerZone()), end.In(readerZone())
+	}
+	return start, end
+}
+
 func formatICSEventTime(ev *calendar.ICSEvent) string {
 	if ev.IsAllDay {
 		return ev.StartParsed.Format("Monday, Jan 02, 2006") + " (All Day)"
 	}
-	if ev.StartParsed.Format("2006-01-02") == ev.EndParsed.Format("2006-01-02") {
-		dur := ev.EndParsed.Sub(ev.StartParsed)
+	start, end := icsShownTimes(ev)
+	if start.Format("2006-01-02") == end.Format("2006-01-02") {
+		dur := end.Sub(start)
 		durStr := formatICSDuration(dur)
 		return fmt.Sprintf("%s • %s - %s (%s)",
-			ev.StartParsed.Format("Monday, Jan 02, 2006"),
-			ev.StartParsed.Format("15:04"),
-			ev.EndParsed.Format("15:04 MST"),
+			start.Format("Monday, Jan 02, 2006"),
+			start.Format("15:04"),
+			end.Format("15:04 MST"),
 			durStr,
 		)
 	}
 	return fmt.Sprintf("%s - %s",
-		ev.StartParsed.Format("Jan 02, 2006 15:04"),
-		ev.EndParsed.Format("Jan 02, 2006 15:04 MST"),
+		start.Format("Jan 02, 2006 15:04"),
+		end.Format("Jan 02, 2006 15:04 MST"),
 	)
 }
 

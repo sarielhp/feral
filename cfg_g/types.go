@@ -23,6 +23,9 @@ type Paths struct {
 	CacheRoot   string
 	ConfigDir   string
 	MuttAliases string
+	// SyncDir is the directory `config sync` exports to, as written
+	// (home-relative, expanded at use); empty when this machine does not sync.
+	SyncDir string
 }
 
 // Policy is what the user has decided should happen to mail: which folders
@@ -60,6 +63,11 @@ type Prefs struct {
 	GitHubURL         string
 	// TuiWatch runs the new-mail watcher for as long as the TUI is open.
 	TuiWatch bool
+	// TuiKeyHints shows the key-hint line at the bottom of the message list.
+	TuiKeyHints bool
+	// DetachUnread keeps unread messages detached at the newest end of the
+	// threaded index until they are read and idle for 30s (or refreshed).
+	DetachUnread bool
 }
 
 // Config is one run's settings: the four groups above, plus the session state
@@ -179,12 +187,17 @@ type FileConfig struct {
 	SaveSentCopy       *bool                    `json:"save_sent_copy,omitempty"`
 	GitHubURL          string                   `json:"github_url,omitempty"`
 	TuiWatch           *bool                    `json:"tui_watch,omitempty"`
+	TuiKeyHints        *bool                    `json:"tui_key_hints,omitempty"`
+	DetachUnread       *bool                    `json:"detach_unread,omitempty"`
 	MuttAliases        string                   `json:"mutt_aliases,omitempty"`
 	DefaultSendAccount string                   `json:"default_send_account,omitempty"`
 	MyEmails           []string                 `json:"my_emails,omitempty"`
 	// DefaultAccount names the account a command acts on when it names none
 	// (`account default`). Empty means the first account.
 	DefaultAccount string `json:"default_account,omitempty"`
+	// SyncDir is the directory `config sync` exports to, kept as written so
+	// that each machine finds its copy under its own home.
+	SyncDir string `json:"sync_dir,omitempty"`
 	// Links are the other names feral runs under (see Link). A pointer, so
 	// that a config.json without the key -- one the aliases migration has not
 	// reached -- differs from one with no links.
@@ -208,6 +221,15 @@ func (c *Config) IsSaveSentCopyEnabled() bool {
 		}
 	}
 	return c.SaveSentCopy
+}
+
+// CacheDir returns the selected account's cache directory, or the zero value
+// when c is nil or no account cache was assigned.
+func (c *Config) CacheDir() cachedir.Account {
+	if c == nil {
+		return cachedir.Account{}
+	}
+	return c.AccountCache
 }
 
 // GetSelectedAccountDisplayName returns the display name of the selected account, or SelectedAccount if not found.

@@ -25,10 +25,30 @@ type subjectSuggestedMsg struct {
 	err     error
 }
 
+// subjectSuggestionRefusal is why no subject may be generated now, or
+// "" when one may: under --read-only or --dry-run the message would be
+// sent to the LLM endpoint, which a read-only session never does --
+// the gate the thread summary and the reply draft already apply.
+func (m *tuiModel) subjectSuggestionRefusal() string {
+	if m.isDryRun() {
+		return "--dry-run: would send this message to the LLM to write a subject; nothing sent"
+	}
+	if m.sessionReadOnly() || m.isAccountReadOnly() {
+		return "subject generation refused under --read-only: the message would be sent to the LLM endpoint"
+	}
+	if m.compose != nil && m.accountRefusesChanges(m.compose.AccountName) {
+		return "subject generation refused: the sending account is read-only and the message would be sent to the LLM endpoint"
+	}
+	return ""
+}
+
 // canSuggestSubject reports whether an empty subject can be written by the
 // model: the config allows it, and there is a body or an attachment to write
 // it from.
 func (m *tuiModel) canSuggestSubject() bool {
+	if m.subjectSuggestionRefusal() != "" {
+		return false
+	}
 	cfg := m.Config()
 	if cfg == nil {
 		cfg = m.cfg
@@ -42,6 +62,11 @@ func (m *tuiModel) canSuggestSubject() bool {
 // startSubjectSuggestion asks the model for a subject. When forSend is true,
 // keys are swallowed meanwhile (except Esc) and confirmation is prompted on return.
 func (m *tuiModel) startSubjectSuggestion(forSend bool) (tea.Model, tea.Cmd) {
+	if refusal := m.subjectSuggestionRefusal(); refusal != "" {
+		m.saveStatus = refusal
+		m.saveStatusTime = time.Now()
+		return m, nil
+	}
 	if m.compose.suggestingSubject {
 		// One request per session: a send asked for meanwhile takes over the
 		// pending one, whose reply then asks for confirmation.

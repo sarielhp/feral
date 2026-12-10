@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 )
 
@@ -54,8 +55,8 @@ func signerShort(signer string) string {
 	if idx := strings.IndexByte(signer, '<'); idx >= 0 {
 		name, addr = strings.TrimSpace(signer[:idx]), strings.TrimSpace(signer[idx:])
 	}
-	if runes := []rune(name); len(runes) > 24 {
-		name = strings.TrimRight(string(runes[:24]), " ") + "…"
+	if terminal.Cells(name) > 25 {
+		name = strings.TrimRight(terminal.Truncate(name, 25), " "+terminal.Ellipsis) + terminal.Ellipsis
 	}
 	return strings.TrimSpace(name + " " + addr)
 }

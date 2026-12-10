@@ -1,7 +1,7 @@
 // Package when reads a point in time as a person types it on the command
-// line -- "2026-11-20 08:00", "+2h", "tomorrow 8am" -- in the local time
-// zone. Sending later and snoozing both ask "when?", and both read the answer
-// here, so the two accept the same forms.
+// line -- "2026-11-20 08:00", "+2h", "tomorrow 8am", "monday 9am" -- in the
+// local time zone. Sending later and snoozing both ask "when?", and both
+// read the answer here, so the two accept the same forms.
 //
 // Nothing here reads the clock: every function takes now, so a caller can
 // test what a form means at any moment, and so a form is read once, against
@@ -18,7 +18,7 @@ import (
 )
 
 // Forms lists the accepted forms, for help text and error messages.
-const Forms = `"2026-11-20 08:00", "+2h", "+30m", "+1d", "today 17:00" or "tomorrow 8am"`
+const Forms = `"2026-11-20 08:00", "+2h", "+30m", "+1d", "today 17:00", "tomorrow 8am" or "monday 9am"`
 
 // ErrPast is a time that is not after now.
 var ErrPast = errors.New("that time is not in the future")
@@ -52,6 +52,9 @@ func Parse(s string, now time.Time) (time.Time, error) {
 	if day, clock, ok := strings.Cut(text, " "); ok && (day == "today" || day == "tomorrow") {
 		return parseDayClock(s, day, clock, now)
 	}
+	if t, ok, err := parseWeekday(s, text, now); ok {
+		return t, err
+	}
 	for _, layout := range absoluteLayouts {
 		if t, err := time.ParseInLocation(layout, text, now.Location()); err == nil {
 			return t, nil
@@ -74,6 +77,49 @@ func Future(s string, now time.Time) (time.Time, error) {
 
 func unknown(s string) error {
 	return fmt.Errorf("%w %q: use %s", ErrUnknownForm, s, Forms)
+}
+
+// weekdayNames is every weekday a form may name, full or three letters.
+var weekdayNames = map[string]time.Weekday{
+	"sunday": time.Sunday, "sun": time.Sunday,
+	"monday": time.Monday, "mon": time.Monday,
+	"tuesday": time.Tuesday, "tue": time.Tuesday, "tues": time.Tuesday,
+	"wednesday": time.Wednesday, "wed": time.Wednesday,
+	"thursday": time.Thursday, "thu": time.Thursday, "thur": time.Thursday, "thurs": time.Thursday,
+	"friday": time.Friday, "fri": time.Friday,
+	"saturday": time.Saturday, "sat": time.Saturday,
+}
+
+// parseWeekday reads "monday 9am", "mon 09:00", a bare "monday" (that
+// weekday at 9am) and their "next " forms. The weekday named is the one
+// this week, today included, as parseDayClock reads "today": a time
+// already past today is left for Future to refuse. "next" asks for the
+// occurrence after today's, never today's own. ok is false when text
+// names no weekday, for the caller to fall through to the other forms.
+func parseWeekday(orig, text string, now time.Time) (time.Time, bool, error) {
+	next := false
+	if rest, ok := strings.CutPrefix(text, "next "); ok {
+		next, text = true, rest
+	}
+	day, clock, hasClock := strings.Cut(text, " ")
+	weekday, isWeekday := weekdayNames[day]
+	if !isWeekday {
+		return time.Time{}, false, nil
+	}
+	hour, minute := 9, 0
+	if hasClock {
+		h, m, ok := parseClock(clock)
+		if !ok {
+			return time.Time{}, true, unknown(orig)
+		}
+		hour, minute = h, m
+	}
+	days := (int(weekday) - int(now.Weekday()) + 7) % 7
+	if next && days == 0 {
+		days = 7
+	}
+	y, mo, d := now.Date()
+	return time.Date(y, mo, d+days, hour, minute, 0, 0, now.Location()), true, nil
 }
 
 // parseRelative reads "2h", "30m", "1d", "1w" or a run of them ("1d2h"). Days

@@ -135,6 +135,11 @@ func CommitAccountRename(configPath, from, to string) error {
 	if err != nil {
 		return err
 	}
+	// As the loader does: a config.json in a newer format is refused, never
+	// edited and rewritten by this build.
+	if err = checkSharedFormat(configPath, data); err != nil {
+		return err
+	}
 	var top map[string]json.RawMessage
 	if err = json.Unmarshal(data, &top); err != nil {
 		return damagedFile(configPath, err)

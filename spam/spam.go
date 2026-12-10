@@ -19,7 +19,6 @@ import (
 	"net/mail"
 	"os/exec"
 	"strings"
-	"time"
 )
 
 func trainSingleHamEmail(rep report.Reporter, downloadDir cachedir.Account, id email.ID, verbose bool) (bool, bool) {
@@ -56,14 +55,11 @@ func trainHamEmails(rep report.Reporter, downloadDir cachedir.Account, ids []ema
 	successCount, alreadyLearnedCount, ignoredCount := 0, 0, 0
 	dbUpdated := false
 
-	for idx, id := range ids {
+	for _, id := range ids {
 		if trainedMap[string(id)] {
 			alreadyLearnedCount++
 			markHam(downloadDir, id)
 			continue
-		}
-		if idx > 0 {
-			time.Sleep(100 * time.Millisecond)
 		}
 		trained, ignored := trainSingleHamEmail(rep, downloadDir, id, verbose)
 		if ignored {
@@ -248,11 +244,14 @@ func relocateMarkedSpam(rep report.Reporter, client interface {
 		return nil
 	}
 
-	if config.ReadOnly {
+	if config.ReadOnly || mailclient.ClientRefuses(client) {
 		rep.Printf("[DRY-RUN] Would mark message %s as spam and move to %s\n", targetID, config.SpamFolder)
 		return nil
 	}
 
+	// The cache found the message under its folder-index key; the server
+	// knows the folder by its own spelling.
+	folderName = folderindex.SourceName(client, folderName)
 	rep.Infof("Moving message to spam filter on server...\n")
 	if err := client.ReportSpam([]email.ID{email.ID(msgID)}, label.FromServer(folderName)); err != nil {
 		return fmt.Errorf("failed to move message to spam: %w", err)
@@ -335,6 +334,19 @@ type classifierClient interface {
 func classifyAsSpam(rep report.Reporter, client classifierClient, config *cfg_g.Config, targetID string) (Training, error) {
 	if err := client.Validate(); err != nil {
 		return Training{}, err
+	}
+	// A mark on an account that refuses server changes would only be
+	// simulated, so nothing may be trained or recorded for it -- exactly
+	// the refusal `spam mark` makes under the global --read-only.
+	if mailclient.ClientRefuses(client) || (config != nil && (config.ReadOnly || config.DryRun)) {
+		account := ""
+		if cfg := client.Config(); cfg != nil {
+			account = string(cfg.SelectedAccount)
+		}
+		if account == "" && config != nil {
+			account = string(config.SelectedAccount)
+		}
+		return Training{}, fmt.Errorf("account %q is read-only; refusing to mark %s as spam", account, targetID)
 	}
 
 	msgID, _, err := cache.FindCachedEmailByID(client.Config().AccountCache, targetID)

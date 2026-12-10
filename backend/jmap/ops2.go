@@ -2,6 +2,7 @@ package jmap
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -94,8 +95,9 @@ func (c *client) loadCandidates(messageIDs []myme.ID) (map[myme.ID]candidateInfo
 		fromHeader := parsed.Header.Get("From")
 		sender := myme.ParseEmailAddress(fromHeader)
 		subject := myme.DecodeHeader(dec, parsed.Header.Get("Subject"))
+		listID := myme.ParseListID(parsed.Header.Get("List-Id"))
 
-		if matchedRule := cfg_acc.MatchRules(c.config.Rules, sender, subject); matchedRule != nil {
+		if matchedRule := cfg_acc.MatchRules(c.config.Rules, cfg_acc.RuleInput{Sender: sender, Subject: subject, ListID: listID}); matchedRule != nil {
 			candidates[id] = candidateInfo{rule: *matchedRule, sender: sender, subject: subject}
 			matchedIDs = append(matchedIDs, id)
 		} else {
@@ -113,96 +115,165 @@ func toJmapIDs(ids []myme.ID) []jmap.ID {
 	return out
 }
 
+const jmapBatchLimit = 500
+
 func (c *client) fetchCurrentMailboxIDs(jmapIDs []jmap.ID) (map[string]map[string]bool, error) {
-	req := &jmap.Request{}
-	req.Invoke(&email.Get{
-		Account:    c.accID,
-		IDs:        jmapIDs,
-		Properties: []string{"mailboxIds"},
-	})
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-
-	var getResp *email.GetResponse
-	for _, inv := range resp.Responses {
-		if gr, ok := inv.Args.(*email.GetResponse); ok {
-			getResp = gr
+	out := make(map[string]map[string]bool, len(jmapIDs))
+	for start := 0; start < len(jmapIDs); start += jmapBatchLimit {
+		chunk := jmapIDs[start:min(start+jmapBatchLimit, len(jmapIDs))]
+		req := &jmap.Request{}
+		req.Invoke(&email.Get{
+			Account:    c.accID,
+			IDs:        chunk,
+			Properties: []string{"mailboxIds"},
+		})
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	out := make(map[string]map[string]bool)
-	if getResp == nil {
-		return out, nil
-	}
-	for _, em := range getResp.List {
-		mbs := make(map[string]bool, len(em.MailboxIDs))
-		for mbID := range em.MailboxIDs {
-			mbs[string(mbID)] = true
+		// A method-level error must reach CheckAndApplyRules like a
+		// transport failure does, instead of handing back an empty map
+		// after which rule moves are applied blind.
+		if err := methodOutcomeError(resp, "Email/get", (*email.GetResponse)(nil)); err != nil {
+			return nil, err
 		}
-		out[string(em.ID)] = mbs
+		for _, inv := range resp.Responses {
+			if gr, ok := inv.Args.(*email.GetResponse); ok {
+				for _, em := range gr.List {
+					mbs := make(map[string]bool, len(em.MailboxIDs))
+					for mbID := range em.MailboxIDs {
+						mbs[string(mbID)] = true
+					}
+					out[string(em.ID)] = mbs
+				}
+			}
+		}
 	}
 	return out, nil
 }
 
+func (c *client) sendRulePatchBatches(updates map[jmap.ID]jmap.Patch) map[jmap.ID]bool {
+	failedSet := make(map[jmap.ID]bool)
+	keys := make([]jmap.ID, 0, len(updates))
+	for k := range updates {
+		keys = append(keys, k)
+	}
+	for start := 0; start < len(keys); start += jmapBatchLimit {
+		chunkKeys := keys[start:min(start+jmapBatchLimit, len(keys))]
+		chunkMap := make(map[jmap.ID]jmap.Patch, len(chunkKeys))
+		for _, k := range chunkKeys {
+			chunkMap[k] = updates[k]
+		}
+		req := &jmap.Request{}
+		req.Invoke(&email.Set{Account: c.accID, Update: chunkMap})
+		resp, err := c.client.Do(req)
+		if err == nil {
+			// A method-level error refuses the whole chunk without naming an
+			// ID; read only per ID, every message in it counted as moved.
+			err = setOutcomeError(resp)
+		}
+		if err != nil {
+			if c.config.Verbose {
+				c.rep.Warnf("    JMAP Rule: Batch move failed: %v\n", err)
+			}
+			for _, k := range chunkKeys {
+				failedSet[k] = true
+			}
+			continue
+		}
+		forEachNotUpdated(resp, func(failedID jmap.ID, errSet *jmap.SetError) {
+			failedSet[failedID] = true
+			if c.config.Verbose {
+				c.rep.Warnf("    JMAP Rule: Move failed for %s: %s\n", failedID, safeStr(errSet.Description))
+			}
+		})
+	}
+	return failedSet
+}
+
 func (c *client) applyRuleMoves(matchedIDs []myme.ID, candidates map[myme.ID]candidateInfo, currentMailboxIDs map[string]map[string]bool, remainingIDs []myme.ID) []myme.ID {
+	updates := make(map[jmap.ID]jmap.Patch)
+	moved := make([]myme.ID, 0, len(matchedIDs))
 	for _, id := range matchedIDs {
-		remainingIDs = c.applySingleRuleMove(id, candidates[id], currentMailboxIDs[string(id)], remainingIDs)
+		candidate := candidates[id]
+		targetID, err := c.getOrCreateMailbox(candidate.rule.Label)
+		if err != nil {
+			if c.config.Verbose {
+				c.rep.Warnf("    JMAP Rule: Failed to resolve/create mailbox %q: %v\n", candidate.rule.Label, err)
+			}
+			remainingIDs = append(remainingIDs, id)
+			continue
+		}
+		mbs := currentMailboxIDs[string(id)]
+		if len(mbs) == 1 && mbs[string(targetID)] {
+			if c.config.Verbose {
+				c.rep.Infof("JMAP Rule match has 0 effect (already exclusively in %q) for message %s. Keeping message as-is.\n", candidate.rule.Label, id)
+			}
+			remainingIDs = append(remainingIDs, id)
+			continue
+		}
+		updates[jmap.ID(id)] = jmap.Patch{"mailboxIds": map[string]bool{string(targetID): true}}
+		moved = append(moved, id)
+	}
+	if len(updates) == 0 {
+		return remainingIDs
+	}
+
+	failedSet := c.sendRulePatchBatches(updates)
+	for _, id := range moved {
+		if failedSet[jmap.ID(id)] {
+			remainingIDs = append(remainingIDs, id)
+			continue
+		}
+		candidate := candidates[id]
+		ruleDesc := candidate.rule.Sender
+		if candidate.rule.Subject != "" {
+			ruleDesc = fmt.Sprintf("subject: %s*", candidate.rule.Subject)
+		} else if candidate.rule.List != "" {
+			ruleDesc = "list " + candidate.rule.List
+		}
+		c.rep.Successf("JMAP Rule Applied: Message %s (%q) matching '%s' moved to %q\n", id, candidate.subject, ruleDesc, candidate.rule.Label)
 	}
 	return remainingIDs
 }
 
-func (c *client) applySingleRuleMove(id myme.ID, candidate candidateInfo, mbs map[string]bool, remainingIDs []myme.ID) []myme.ID {
-	targetID, err := c.getOrCreateMailbox(candidate.rule.Label)
-	if err != nil {
-		if c.config.Verbose {
-			c.rep.Warnf("    JMAP Rule: Failed to resolve/create mailbox %q: %v\n", candidate.rule.Label, err)
+func (c *client) updateMailboxesBatch(messageIDs []myme.ID, patchFn func(myme.ID) jmap.Patch, destLabelName string) error {
+	messageIDs = myme.DedupeIDs(messageIDs)
+	var failed []myme.ID
+	var opErr error
+	for start := 0; start < len(messageIDs); start += jmapBatchLimit {
+		chunk := messageIDs[start:min(start+jmapBatchLimit, len(messageIDs))]
+		updates := make(map[jmap.ID]jmap.Patch, len(chunk))
+		for _, id := range chunk {
+			updates[jmap.ID(id)] = patchFn(id)
 		}
-		return append(remainingIDs, id)
-	}
-
-	if len(mbs) == 1 && mbs[string(targetID)] {
-		if c.config.Verbose {
-			c.rep.Infof("JMAP Rule match has 0 effect (already exclusively in %q) for message %s. Keeping message as-is.\n", candidate.rule.Label, id)
+		req := &jmap.Request{}
+		req.Invoke(&email.Set{Account: c.accID, Update: updates})
+		resp, err := c.client.Do(req)
+		if err == nil {
+			err = setOutcomeError(resp)
 		}
-		return append(remainingIDs, id)
-	}
-
-	req := &jmap.Request{}
-	req.Invoke(&email.Set{
-		Account: c.accID,
-		Update: map[jmap.ID]jmap.Patch{
-			jmap.ID(id): {"mailboxIds": map[string]bool{string(targetID): true}},
-		},
-	})
-	resp, err := c.client.Do(req)
-	if err != nil {
-		if c.config.Verbose {
-			c.rep.Warnf("    JMAP Rule: Move failed for message %s: %v\n", id, err)
+		if err != nil {
+			// The chunk was refused wholesale and no later chunk is sent:
+			// everything from this chunk on failed, and the chunks the
+			// server already confirmed must still be reconciled by the
+			// caller, so they are not named here.
+			failed = append(failed, messageIDs[start:]...)
+			return &mailclient.PartialMoveError{Failed: failed, Err: err}
 		}
-		return append(remainingIDs, id)
-	}
-
-	isSuccess := true
-	forEachNotUpdated(resp, func(failedID jmap.ID, errSet *jmap.SetError) {
-		if failedID == jmap.ID(id) {
-			isSuccess = false
-			if c.config.Verbose {
-				c.rep.Warnf("    JMAP Rule: Move failed: %s\n", safeStr(errSet.Description))
+		forEachNotUpdated(resp, func(id jmap.ID, errSet *jmap.SetError) {
+			msg := fmt.Sprintf("failed to move message %s to JMAP mailbox %s: %s (type: %s)", id, destLabelName, safeStr(errSet.Description), errSet.Type)
+			c.rep.Errorf("    %s\n", msg)
+			failed = append(failed, myme.ID(id))
+			if opErr == nil {
+				opErr = fmt.Errorf("%s", msg)
 			}
-		}
-	})
-
-	if isSuccess {
-		ruleDesc := candidate.rule.Sender
-		if candidate.rule.Subject != "" {
-			ruleDesc = fmt.Sprintf("subject: %s*", candidate.rule.Subject)
-		}
-		c.rep.Successf("JMAP Rule Applied: Message %s (%q) matching '%s' moved to %q\n", id, candidate.subject, ruleDesc, candidate.rule.Label)
-		return remainingIDs
+		})
 	}
-	return append(remainingIDs, id)
+	if opErr == nil {
+		return nil
+	}
+	return &mailclient.PartialMoveError{Failed: failed, Err: opErr}
 }
 
 // setMailboxOperation is the shared helper for MoveEmail and CopyEmail.
@@ -219,41 +290,8 @@ func (c *client) setMailboxOperation(messageIDs []myme.ID, destLabelName string,
 	if err != nil {
 		return err
 	}
-
-	updates := make(map[jmap.ID]jmap.Patch, len(messageIDs))
 	patch := buildPatch(destID)
-	for _, id := range messageIDs {
-		updates[jmap.ID(id)] = patch
-	}
-
-	req := &jmap.Request{}
-	req.Invoke(&email.Set{
-		Account: c.accID,
-		Update:  updates,
-	})
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-
-	// Email/set answers per message, so a batch can partly succeed. Naming only
-	// the first failure told the caller an error happened and nothing about
-	// which messages it happened to -- and the caller then skipped local
-	// reconciliation for the whole batch, including the messages that moved.
-	var opErr error
-	var failed []myme.ID
-	forEachNotUpdated(resp, func(id jmap.ID, errSet *jmap.SetError) {
-		msg := fmt.Sprintf("failed to move message %s to JMAP mailbox %s: %s (type: %s)", id, destLabelName, safeStr(errSet.Description), errSet.Type)
-		c.rep.Errorf("    %s\n", msg)
-		failed = append(failed, myme.ID(id))
-		if opErr == nil {
-			opErr = fmt.Errorf("%s", msg)
-		}
-	})
-	if opErr == nil {
-		return nil
-	}
-	return &mailclient.PartialMoveError{Failed: failed, Err: opErr}
+	return c.updateMailboxesBatch(messageIDs, func(myme.ID) jmap.Patch { return patch }, destLabelName)
 }
 
 // buildMovePatch constructs a JMAP patch that adds destID and removes sourceID
@@ -322,27 +360,10 @@ func (c *client) ReportSpam(messageIDs []myme.ID, _ label.Folder) error {
 		return err
 	}
 
-	updates := make(map[jmap.ID]jmap.Patch, len(messageIDs))
-	for _, id := range messageIDs {
-		updates[jmap.ID(id)] = jmap.Patch{
-			"mailboxIds": map[string]bool{string(spamID): true},
-		}
+	patch := jmap.Patch{
+		"mailboxIds": map[string]bool{string(spamID): true},
 	}
-
-	req := &jmap.Request{}
-	req.Invoke(&email.Set{
-		Account: c.accID,
-		Update:  updates,
-	})
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-
-	forEachNotUpdated(resp, func(id jmap.ID, errSet *jmap.SetError) {
-		c.rep.Errorf("    Failed to move message %s to JMAP Spam: %s (type: %s)\n", id, safeStr(errSet.Description), errSet.Type)
-	})
-	return nil
+	return c.updateMailboxesBatch(messageIDs, func(myme.ID) jmap.Patch { return patch }, spamFolder)
 }
 
 func (c *client) MoveToInbox(messageIDs []myme.ID, source label.Folder) error {
@@ -371,29 +392,12 @@ func (c *client) MoveToInbox(messageIDs []myme.ID, source label.Folder) error {
 		c.rep.Warnf("    Warning: failed to get or create JMAP mailbox %q: %v\n", c.config.UnspamLearn, errUnspam)
 	}
 
-	updates := make(map[jmap.ID]jmap.Patch, len(messageIDs))
-	for _, id := range messageIDs {
-		mailboxIDs := map[string]bool{string(inboxID): true}
-		if unspamID != "" {
-			mailboxIDs[string(unspamID)] = true
-		}
-		updates[jmap.ID(id)] = jmap.Patch{"mailboxIds": mailboxIDs}
+	mailboxIDs := map[string]bool{string(inboxID): true}
+	if unspamID != "" {
+		mailboxIDs[string(unspamID)] = true
 	}
-
-	req := &jmap.Request{}
-	req.Invoke(&email.Set{
-		Account: c.accID,
-		Update:  updates,
-	})
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-
-	forEachNotUpdated(resp, func(id jmap.ID, errSet *jmap.SetError) {
-		c.rep.Errorf("    Failed to move message %s to JMAP Inbox: %s (type: %s)\n", id, safeStr(errSet.Description), errSet.Type)
-	})
-	return nil
+	patch := jmap.Patch{"mailboxIds": mailboxIDs}
+	return c.updateMailboxesBatch(messageIDs, func(myme.ID) jmap.Patch { return patch }, inboxName)
 }
 
 func (c *client) resolveUnspamMailbox() (jmap.ID, error) {
@@ -412,23 +416,42 @@ func (c *client) DeleteMessages(messageIDs []myme.ID, _ label.Folder) error {
 	if err := c.init(); err != nil {
 		return err
 	}
-	ids := make([]jmap.ID, len(messageIDs))
-	for i, id := range messageIDs {
-		ids[i] = jmap.ID(id)
-	}
-	req := &jmap.Request{}
-	req.Invoke(&email.Set{Account: c.accID, Destroy: ids})
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("JMAP destroy request failed: %w", err)
-	}
+	messageIDs = myme.DedupeIDs(messageIDs)
+	var failed []myme.ID
 	var firstErr error
-	forEachNotDestroyedEmail(resp, func(id jmap.ID, errSet *jmap.SetError) {
-		if firstErr == nil {
-			firstErr = fmt.Errorf("JMAP could not destroy %s: %s", id, safeStr(errSet.Description))
+	for start := 0; start < len(messageIDs); start += jmapBatchLimit {
+		chunk := messageIDs[start:min(start+jmapBatchLimit, len(messageIDs))]
+		ids := make([]jmap.ID, len(chunk))
+		for i, id := range chunk {
+			ids[i] = jmap.ID(id)
 		}
-	})
-	return firstErr
+		req := &jmap.Request{}
+		req.Invoke(&email.Set{Account: c.accID, Destroy: ids})
+		resp, err := c.client.Do(req)
+		if err != nil {
+			err = fmt.Errorf("JMAP destroy request failed: %w", err)
+		} else {
+			err = setOutcomeError(resp)
+		}
+		if err != nil {
+			// The chunk was refused wholesale and no later chunk is sent:
+			// everything from this chunk on failed, and the chunks the
+			// server already destroyed must still be purged from the
+			// indexes by the caller, so they are not named here.
+			failed = append(failed, messageIDs[start:]...)
+			return &mailclient.PartialMoveError{Failed: failed, Err: err}
+		}
+		forEachNotDestroyedEmail(resp, func(id jmap.ID, errSet *jmap.SetError) {
+			failed = append(failed, myme.ID(id))
+			if firstErr == nil {
+				firstErr = fmt.Errorf("JMAP could not destroy %s: %s", id, safeStr(errSet.Description))
+			}
+		})
+	}
+	if firstErr != nil {
+		return &mailclient.PartialMoveError{Failed: failed, Err: firstErr}
+	}
+	return nil
 }
 
 func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (myme.ID, error) {
@@ -477,6 +500,9 @@ func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (myme.ID, 
 // says which.
 func (c *client) importedEmailID(resp *jmap.Response, rawBytes []byte, destMailboxID jmap.ID) (id string, existing bool, err error) {
 	for _, inv := range resp.Responses {
+		if merr, ok := inv.Args.(*jmap.MethodError); ok {
+			return "", false, fmt.Errorf("JMAP Email/import failed: %s", merr.Error())
+		}
 		r, ok := inv.Args.(*email.ImportResponse)
 		if !ok {
 			continue
@@ -537,19 +563,17 @@ func (c *client) linkExistingEmailToMailbox(rawBytes []byte, destMailboxID jmap.
 		return "", err
 	}
 
-	var queryResp *email.QueryResponse
-	for _, inv := range resp.Responses {
-		if qr, ok := inv.Args.(*email.QueryResponse); ok {
-			queryResp = qr
-			break
-		}
+	// Not "no such message": a failed or missing answer means the server
+	// did not look.
+	queryIDs, err := queryResponseIDs(resp)
+	if err != nil {
+		return "", err
 	}
-
-	if queryResp == nil || len(queryResp.IDs) == 0 {
+	if len(queryIDs) == 0 {
 		return "", nil
 	}
 
-	targetID := queryResp.IDs[0]
+	targetID := queryIDs[0]
 	setReq := &jmap.Request{}
 	setReq.Invoke(&email.Set{
 		Account: c.accID,
@@ -558,6 +582,11 @@ func (c *client) linkExistingEmailToMailbox(rawBytes []byte, destMailboxID jmap.
 		},
 	})
 	setResp, err := c.client.Do(setReq)
+	if err == nil {
+		// Without this a serverFail left the message where it was while it
+		// was reported filed in the destination.
+		err = setOutcomeError(setResp)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -641,6 +670,11 @@ func (c *client) alreadySubmitted(emailID jmap.ID) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// A method-level error names the server's refusal; without this it
+	// read as the generic no-response error below.
+	if err := methodOutcomeError(resp, "EmailSubmission/query", (*emailsubmission.QueryResponse)(nil)); err != nil {
+		return false, err
+	}
 	for _, inv := range resp.Responses {
 		if qr, ok := inv.Args.(*emailsubmission.QueryResponse); ok {
 			return len(qr.IDs) > 0, nil
@@ -700,9 +734,9 @@ func (c *client) parseRecipients(rawBytes []byte) ([]*emailsubmission.Address, e
 		if hdrVal == "" {
 			continue
 		}
-		addrs, err := mail.ParseAddressList(hdrVal)
+		addrs, err := myme.ParseAddresses(hdrVal)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("parsing %s header for submission: %w", hdrName, err)
 		}
 		for _, addr := range addrs {
 			addrLower := strings.ToLower(addr.Address)
@@ -772,22 +806,44 @@ func (c *client) submitEmail(createdEmailID, identityID jmap.ID, rcptTo []*email
 		},
 	})
 	resp, err := c.client.Do(req)
+	var reqErr *jmap.RequestError
+	if errors.As(err, &reqErr) && mailclient.ServerMayHaveActed(reqErr.Status) {
+		return fmt.Errorf("failed JMAP email submission: %w: %w", mailclient.ErrSendOutcomeUnknown, err)
+	}
 	if err != nil {
 		return fmt.Errorf("failed JMAP email submission: %w", err)
 	}
+	return submissionOutcome(resp)
+}
 
+// submissionOutcome is the failure an EmailSubmission/set answer carries: a
+// submission the server did not create, a method-level error, or no answer
+// at all. Read only for notCreated, a serverFail reported a message sent that
+// never left. An answer with neither Created nor NotCreated confirms no
+// submission either -- and whether one happened is unknown, so it is marked
+// as an ambiguous send outcome rather than a plain refusal.
+func submissionOutcome(resp *jmap.Response) error {
+	answered := false
+	created := false
 	for _, inv := range resp.Responses {
-		r, ok := inv.Args.(*emailsubmission.SetResponse)
-		if !ok || len(r.NotCreated) == 0 {
-			continue
-		}
-		for id, jErr := range r.NotCreated {
-			desc := ""
-			if jErr.Description != nil {
-				desc = *jErr.Description
+		switch r := inv.Args.(type) {
+		case *jmap.MethodError:
+			return fmt.Errorf("JMAP EmailSubmission/set failed: %s", r.Error())
+		case *emailsubmission.SetResponse:
+			answered = true
+			for id, jErr := range r.NotCreated {
+				return fmt.Errorf("failed to submit email %s: %s (%s)", id, jErr.Type, safeStr(jErr.Description))
 			}
-			return fmt.Errorf("failed to submit email %s: %s (%s)", id, jErr.Type, desc)
+			if _, ok := r.Created["sub1"]; ok {
+				created = true
+			}
 		}
+	}
+	if !answered {
+		return fmt.Errorf("JMAP server sent no EmailSubmission/set response")
+	}
+	if !created {
+		return fmt.Errorf("JMAP EmailSubmission/set created no submission: %w", mailclient.ErrSendOutcomeUnknown)
 	}
 	return nil
 }

@@ -1,14 +1,12 @@
 package cache
 
 import (
-	"encoding/json"
 	"fmt"
-	"github.com/sarielhp/feral/cache/cachedir"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/email"
 )
@@ -16,36 +14,11 @@ import (
 // FindCachedEmailByID resolves ref -- a message ID as the user typed it, full
 // or short -- to a cached message, and names the folder index holding it.
 func FindCachedEmailByID(account cachedir.Account, ref string) (email.ID, string, error) {
-	downloadDir := account.Path()
 	foundID, err := resolveCachedRef(account, strings.TrimSpace(ref))
 	if err != nil {
 		return "", "", err
 	}
-
-	idxDir := filepath.Join(downloadDir, "indexes")
-	entries, err := os.ReadDir(idxDir)
-	if err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			data, rErr := os.ReadFile(filepath.Join(idxDir, e.Name()))
-			if rErr != nil {
-				continue
-			}
-			var ids []email.ID
-			if err := json.Unmarshal(data, &ids); err != nil {
-				continue
-			}
-			for _, id := range ids {
-				if id == foundID {
-					return foundID, strings.TrimSuffix(e.Name(), ".json"), nil
-				}
-			}
-		}
-	}
-
-	return foundID, "", nil
+	return foundID, folderindex.FindKeyForID(account, foundID), nil
 }
 
 // resolveCachedRef finds the one cached message ref names.
@@ -56,6 +29,11 @@ func FindCachedEmailByID(account cachedir.Account, ref string) (email.ID, string
 // rather than resolved to whichever the map iteration happened to reach first,
 // which differed from run to run.
 func resolveCachedRef(account cachedir.Account, ref string) (email.ID, error) {
+	if ref != "" {
+		if ok, _ := msg.Exists(account, email.ID(ref)); ok {
+			return email.ID(ref), nil
+		}
+	}
 	var exact email.ID
 	var short []email.ID
 	msg.ForEachID(account, func(id email.ID) bool {

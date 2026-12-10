@@ -12,6 +12,15 @@ import (
 // dialogs' help and the attachment help share one query, since only one of
 // them is open at a time, and every way of opening or closing one resets it.
 
+// helpRow is one key binding of the small helps (the save dialogs', the
+// attachment drawer's): the key (or keys) and what they do. The main help
+// is the index in tui_help_index.go; these one-page helps keep this shape
+// and share the search below.
+type helpRow struct {
+	keys string
+	desc string
+}
+
 // helpQuery is the search typed into a help screen: its text, and whether
 // keys still go to it.
 type helpQuery struct {

@@ -3,6 +3,7 @@ package snooze
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,13 @@ import (
 // FolderName is the folder a snoozed message waits in, created on its
 // account the first time one is snoozed there.
 const FolderName = "Snoozed"
+
+// OwnFolderName is where a snoozed message waits on an account whose server
+// runs a Snoozed folder of its own (FolderNameFor).
+const OwnFolderName = "Snoozed by feral"
+
+// serverSnoozeRole is the JMAP role of a server's own snooze mailbox.
+const serverSnoozeRole = "snoozed"
 
 // ErrPast is a snooze time that is not after now.
 var ErrPast = errors.New("a snooze must end in the future")
@@ -104,13 +112,19 @@ func prepare(c Client, req Request) (label.Folder, error) {
 
 // writable refuses an account whose moves would only be simulated -- under
 // --read-only or --dry-run, or one marked read-only -- because the record
-// would describe a move that never happened, and a local mbox file, which
-// has one folder.
+// would describe a move that never happened, and an account with a single
+// folder, which has nowhere to snooze a message to.
 func writable(c Client) error {
-	if c.BackendType() == "mbox" {
+	if c.Capabilities().SingleFolder {
 		return errors.New("an mbox account has only its inbox; there is nowhere to snooze a message to")
 	}
 	cfg := c.Config()
+	if mailclient.ClientRefuses(c) {
+		if cfg != nil {
+			return fmt.Errorf("account %s is read-only; nothing was snoozed", cfg.SelectedAccount)
+		}
+		return errors.New("the account is read-only; nothing was snoozed")
+	}
 	if cfg == nil {
 		return nil
 	}
@@ -123,27 +137,89 @@ func writable(c Client) error {
 	return nil
 }
 
+// FolderEnsurer is what creating a folder needs of an account.
+type FolderEnsurer interface {
+	mailclient.LabelReader
+	mailclient.BackendInfo
+	EnsureLabelExists(name label.Folder) error
+}
+
 // EnsureFolder finds the account's snooze folder by its exact name, in any
 // case, and creates it when there is none. A folder that merely ends in the
-// name -- Projects/Snoozed -- is someone else's and is not used.
+// name -- Projects/Snoozed -- is someone else's and is not used, and so is a
+// Snoozed folder the server runs itself (FolderNameFor).
 func EnsureFolder(c Client) (label.Folder, error) {
+	return EnsureFolderFor(c, FolderName, OwnFolderName, serverSnoozeRole)
+}
+
+// EnsureFolderFor is EnsureFolder for a caller's own folder: preferred,
+// unless the server runs a folder of that exact name with role (any
+// non-empty role when role is empty), and then alternate. The screener's
+// folder (screener.EnsureFolder) is resolved exactly as the snooze folder
+// is, so the rule lives in one place.
+func EnsureFolderFor(c FolderEnsurer, preferred, alternate, role string) (label.Folder, error) {
 	names, err := c.GetMatchingLabels("")
 	if err != nil {
 		return label.Folder{}, fmt.Errorf("list folders: %w", err)
 	}
+	want, err := folderNameForRole(c, names, preferred, alternate, role)
+	if err != nil {
+		return label.Folder{}, err
+	}
 	for _, name := range names {
-		if strings.EqualFold(name, FolderName) {
+		if strings.EqualFold(name, want) {
 			return label.FromServer(name), nil
 		}
 	}
-	folder, err := label.ForCreate(FolderName)
+	folder, err := label.ForCreate(want)
 	if err != nil {
 		return label.Folder{}, err
 	}
 	if err := c.EnsureLabelExists(folder); err != nil {
-		return label.Folder{}, fmt.Errorf("create folder %s: %w", FolderName, err)
+		return label.Folder{}, fmt.Errorf("create folder %s: %w", want, err)
 	}
 	return folder, nil
+}
+
+// FolderLister is what choosing the snooze folder reads.
+type FolderLister interface {
+	mailclient.LabelReader
+	mailclient.BackendInfo
+}
+
+// FolderNameFor is the name of the folder snoozed mail waits in on c's
+// account: FolderName, unless the account's Snoozed folder is the server's
+// own -- Fastmail's has the JMAP role "snoozed" and belongs to its snooze
+// feature, and what that does with a message filed there with no snooze time
+// of Fastmail's is not known -- and then OwnFolderName. It reads and creates
+// nothing.
+func FolderNameFor(c FolderLister) (string, error) {
+	return FolderNameForRole(c, FolderName, OwnFolderName, serverSnoozeRole)
+}
+
+// FolderNameForRole is FolderNameFor for a caller's own folder: preferred,
+// unless the server runs a folder of that exact name with role (any
+// non-empty role when role is empty), and then alternate. It reads and
+// creates nothing.
+func FolderNameForRole(c FolderLister, preferred, alternate, role string) (string, error) {
+	names, err := c.GetMatchingLabels("")
+	if err != nil {
+		return "", fmt.Errorf("list folders: %w", err)
+	}
+	return folderNameForRole(c, names, preferred, alternate, role)
+}
+
+func folderNameForRole(c FolderLister, names []string, preferred, alternate, role string) (string, error) {
+	// Only a backend whose folders carry roles names a role to look for,
+	// and asking its listing may cost a request per label.
+	if !c.Capabilities().FoldersHaveRoles || !slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, preferred) }) {
+		return preferred, nil
+	}
+	items, err := c.GetLabelItems()
+	if err != nil {
+		return "", fmt.Errorf("list folders: %w", err)
+	}
+	return label.NameAvoidingServerRole(preferred, alternate, role, items), nil
 }
 
 func snoozeOne(c Client, req Request, folder label.Folder, item Item) (Entry, error) {

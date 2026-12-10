@@ -9,6 +9,7 @@ import (
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/terminal"
 )
 
 func (m *tuiModel) startSaveMessage() (tea.Model, tea.Cmd) {
@@ -63,7 +64,7 @@ func (m *tuiModel) startSaveMessageToDisk(id email.ID) (tea.Model, tea.Cmd) {
 		if err != nil {
 			return messageReadyToSaveMsg{err: fmt.Errorf("could not retrieve the message: %w", err)}
 		}
-		return messageReadyToSaveMsg{stem: messageFileStem(raw), raw: raw}
+		return messageReadyToSaveMsg{name: messageFileName(id, raw), raw: raw}
 	}
 }
 
@@ -86,7 +87,6 @@ func (m *tuiModel) flipSaveMode() (tea.Model, tea.Cmd) {
 	if m.savingMessageToDisk {
 		m.fileBrowserOpen = false
 		m.savingMessageToDisk = false
-		m.pendingSaveStem = ""
 		m.lastSaveTargetFolder = true
 		return m.promptSaveMessageToFolderWithID(targetID)
 	}
@@ -208,7 +208,6 @@ func (m *tuiModel) kSaveToDisk(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *tuiModel) cancelSaveToDisk() {
 	m.fileBrowserOpen = false
 	m.savingMessageToDisk = false
-	m.pendingSaveStem = ""
 	m.savingMessageID = ""
 }
 
@@ -319,9 +318,7 @@ func (m *tuiModel) saveFolderInfoLines(boxW int, headerStyle, pathStyle lipgloss
 		msgLabel = em.Subject
 	}
 	maxLabelW := boxW - 18
-	if len([]rune(msgLabel)) > maxLabelW && maxLabelW > 3 {
-		msgLabel = string([]rune(msgLabel)[:maxLabelW-3]) + "..."
-	}
+	msgLabel = terminal.Truncate(msgLabel, max(4, maxLabelW))
 	lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("#aaaaaa")).Render(" Saving Message: "+msgLabel))
 
 	currentFolder := ""
@@ -332,18 +329,24 @@ func (m *tuiModel) saveFolderInfoLines(boxW int, headerStyle, pathStyle lipgloss
 		currentFolder = m.currentF
 	}
 	maxFolderW := boxW - 18
-	if len([]rune(currentFolder)) > maxFolderW && maxFolderW > 3 {
-		currentFolder = string([]rune(currentFolder)[:maxFolderW-3]) + "..."
-	}
+	currentFolder = terminal.Truncate(currentFolder, max(4, maxFolderW))
 	lines = append(lines, pathStyle.Render(" Target Folder:  "+currentFolder))
-	lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("#334466")).Render(strings.Repeat("─", max(10, boxW-4))))
-
-	if m.inFolderSearch {
-		prompt := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffdd44")).Render(" Filter: /")
-		val := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).Render(m.folderSearch + "█")
-		lines = append(lines, prompt+val)
-	}
+	lines = append(lines, m.saveFolderRuleLines(boxW)...)
 	return lines
+}
+
+// saveFolderRuleLines are the lines both folder pickers draw under their
+// headers: the rule under the target folder and, while the tree is being
+// searched, the filter being typed. The save dialog and the rule picker's
+// header differ only in the line above these.
+func (m *tuiModel) saveFolderRuleLines(boxW int) []string {
+	lines := []string{lipgloss.NewStyle().Foreground(lipgloss.Color("#334466")).Render(strings.Repeat("─", max(10, boxW-4)))}
+	if !m.inFolderSearch {
+		return lines
+	}
+	prompt := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffdd44")).Render(" Filter: /")
+	val := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).Render(m.folderSearch + "█")
+	return append(lines, prompt+val)
 }
 
 func renderFolderEntryRow(e label.TreeEntry, isSel bool, boxW int) string {
@@ -366,7 +369,9 @@ func renderFolderEntryRow(e label.TreeEntry, isSel bool, boxW int) string {
 
 	treeIndent := e.Prefix + arrow
 	folderName := e.Text
-	if e.Node != nil && e.Node.MessagesUnread > 0 {
+	if e.Node != nil && e.Node.CountsUnknown {
+		folderName += " (…)"
+	} else if e.Node != nil && e.Node.MessagesUnread > 0 {
 		folderName += fmt.Sprintf(" (%d)", e.Node.MessagesUnread)
 	}
 
@@ -374,14 +379,12 @@ func renderFolderEntryRow(e label.TreeEntry, isSel bool, boxW int) string {
 	if maxNameW < 10 {
 		maxNameW = 10
 	}
-	avail := max(4, maxNameW-len([]rune(prefix))-len([]rune(treeIndent))-len([]rune(icon)))
-	if len([]rune(folderName)) > avail && avail > 3 {
-		folderName = string([]rune(folderName)[:avail-3]) + "..."
-	}
+	avail := max(4, maxNameW-terminal.Cells(prefix)-terminal.Cells(treeIndent)-terminal.Cells(icon))
+	folderName = terminal.Truncate(folderName, avail)
 
 	if isSel {
 		style := lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("#333366")).Foreground(lipgloss.Color("#ffffff"))
-		line := fmt.Sprintf("%s%s%s%-*s", prefix, treeIndent, icon, avail, folderName)
+		line := prefix + treeIndent + icon + terminal.Pad(folderName, avail)
 		return style.Render(line)
 	}
 	treeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#556688"))

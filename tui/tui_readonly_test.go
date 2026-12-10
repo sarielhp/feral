@@ -46,6 +46,46 @@ func TestTUI_ReadOnly_TopBarAndAccountOverlay(t *testing.T) {
 	}
 }
 
+// The read-only tag stays in the title at every width: the folder
+// name shortens first, then "[READ-ONLY]" shortens to "[RO]", and
+// neither is dropped outright -- at 60 columns the tag used to
+// vanish entirely, and at 40 the whole title still fits its width.
+func TestTUI_ReadOnly_TopBarMarkerAtEveryWidth(t *testing.T) {
+	for _, width := range []int{40, 60, 80, 120} {
+		cfg := &cfg_g.Config{ReadOnly: true, SelectedAccount: "Personal", Accounts: []cfg_acc.AccountConfig{
+			{Name: "Personal", DisplayName: "Personal", Type: "gmail", ReadOnly: true},
+		}, Paths: cfg_g.Paths{CacheRoot: t.TempDir()}, AccountCache: cachedir.At(t.TempDir())}
+		mockClient := &mailclient.MockMailClient{Cfg: cfg, LabelItems: []cfg_acc.Item{
+			{Name: "INBOX", FullName: "INBOX"},
+		}}
+		m := newTuiModel(mockClient, "INBOX", nil)
+		m.width, m.height = width, 24
+		for range 30 {
+			m.rawEmails = append(m.rawEmails, email.Email{Subject: "x"})
+		}
+		plain := email.StripEscapeSequences(renderTopBar(m))
+		if !strings.Contains(plain, "[RO]") && !strings.Contains(plain, "[READ-ONLY]") {
+			t.Errorf("width %d: read-only marker lost: %q", width, plain)
+		}
+		if width >= 80 && !strings.Contains(plain, "[READ-ONLY]") {
+			t.Errorf("width %d: room for the full tag, got the short one: %q", width, plain)
+		}
+		if w := len([]rune(plain)); w > width {
+			t.Errorf("width %d: top bar is %d cells: %q", width, w, plain)
+		}
+		if width == 60 {
+			// The folder gave way first, and the unread count --
+			// ahead of the folder's tail, not cut off by it -- stayed.
+			if strings.Contains(plain, "INBOX") {
+				t.Errorf("width 60: folder was not shortened first: %q", plain)
+			}
+			if !strings.Contains(plain, "30 unread") {
+				t.Errorf("width 60: unread count lost: %q", plain)
+			}
+		}
+	}
+}
+
 func TestTUI_ReadOnly_ActionKeysIntercepted(t *testing.T) {
 	cfg := &cfg_g.Config{ReadOnly: true, Accounts: []cfg_acc.AccountConfig{
 		{Name: "Personal", Type: "gmail", ReadOnly: true},
@@ -64,30 +104,22 @@ func TestTUI_ReadOnly_ActionKeysIntercepted(t *testing.T) {
 	// Archive key 'E'
 	m2, _ := m.archiveCurrentEmail()
 	mMod := m2.(*tuiModel)
-	if !mMod.showError || mMod.err == nil || !strings.Contains(mMod.err.Error(), "Read-Only Mode: Action simulated") {
-		t.Errorf("expected read-only error banner on archive, got showError=%v err=%v", mMod.showError, mMod.err)
-	}
+	assertReadOnlyNotice(t, mMod, "Simulated: would archive 1 message — nothing changed")
 
 	// Spam key 's'
 	m2, _ = m.spamCurrentEmail()
 	mMod = m2.(*tuiModel)
-	if !mMod.showError || mMod.err == nil || !strings.Contains(mMod.err.Error(), "Read-Only Mode: Action simulated") {
-		t.Errorf("expected read-only error banner on spam, got showError=%v err=%v", mMod.showError, mMod.err)
-	}
+	assertReadOnlyNotice(t, mMod, "Simulated: would mark as spam 1 message — nothing changed")
 
 	// Delete key 'd'
 	m2, _ = m.deleteCurrentEmail()
 	mMod = m2.(*tuiModel)
-	if !mMod.showError || mMod.err == nil || !strings.Contains(mMod.err.Error(), "Read-Only Mode: Action simulated") {
-		t.Errorf("expected read-only error banner on delete, got showError=%v err=%v", mMod.showError, mMod.err)
-	}
+	assertReadOnlyNotice(t, mMod, "Simulated: would delete 1 message — nothing changed")
 
 	// Unspam key 'U'
 	m2, _ = m.unspamCurrentEmail()
 	mMod = m2.(*tuiModel)
-	if !mMod.showError || mMod.err == nil || !strings.Contains(mMod.err.Error(), "Read-Only Mode: Action simulated") {
-		t.Errorf("expected read-only error banner on unspam, got showError=%v err=%v", mMod.showError, mMod.err)
-	}
+	assertReadOnlyNotice(t, mMod, "Simulated: would unspam 1 message — nothing changed")
 }
 
 func TestTUI_ReadOnly_SendBlocked(t *testing.T) {
@@ -179,9 +211,7 @@ func TestTUI_FolderReadOnly_LockKeyToggle(t *testing.T) {
 	// Action key 'd' must be blocked while locked
 	m3, _ := mMod.deleteCurrentEmail()
 	mMod3 := m3.(*tuiModel)
-	if !mMod3.showError || mMod3.err == nil || !strings.Contains(mMod3.err.Error(), "Read-Only Mode: Action simulated") {
-		t.Errorf("expected delete to be blocked while locked, got: %v", mMod3.err)
-	}
+	assertReadOnlyNotice(t, mMod3, "Simulated: would delete 1 message — nothing changed")
 
 	// Press 'L' again to unlock
 	m4, _ := mMod.kIndexActions(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
@@ -212,9 +242,11 @@ func TestTUI_ReadOnly_BulkMarkReadRefused(t *testing.T) {
 		if cmd != nil {
 			t.Errorf("read=%v: a command was dispatched under read-only", read)
 		}
-		if !mMod.showError || mMod.err == nil || !strings.Contains(mMod.err.Error(), "Read-Only Mode") {
-			t.Errorf("read=%v: expected the read-only banner, got showError=%v err=%v", read, mMod.showError, mMod.err)
+		want := "Simulated: would mark read 2 messages — nothing changed"
+		if !read {
+			want = "Simulated: would mark unread 2 messages — nothing changed"
 		}
+		assertReadOnlyNotice(t, mMod, want)
 		for _, e := range mMod.emails {
 			if e.IsRead {
 				t.Errorf("read=%v: %s changed although the action was refused", read, e.ID)

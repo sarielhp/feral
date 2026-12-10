@@ -2,8 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/sarielhp/feral/app"
@@ -129,7 +127,7 @@ func promptSetupAccountDetails(session *Session, provider, name string) (cfg_acc
 		if session != nil && session.Config != nil {
 			configDir = session.Config.ConfigDir
 		}
-		return setupGmailAccount(name, configDir)
+		return setupGmailAccount(session, name, configDir)
 	case "outlook":
 		return setupOutlookAccount(name)
 	default:
@@ -172,7 +170,7 @@ func setupJMAPAccount(name string) (cfg_acc.AccountConfig, error) {
 	return acc, nil
 }
 
-func setupGmailAccount(name string, configDir string) (cfg_acc.AccountConfig, error) {
+func setupGmailAccount(session *Session, name string, configDir string) (cfg_acc.AccountConfig, error) {
 	acc := cfg_acc.AccountConfig{
 		Name:           name,
 		Type:           "gmail",
@@ -194,19 +192,8 @@ func setupGmailAccount(name string, configDir string) (cfg_acc.AccountConfig, er
 	acc.Username = username
 
 	if configDir != "" {
-		credPath := filepath.Join(configDir, "credentials.json")
-		if _, err := os.Stat(credPath); os.IsNotExist(err) {
-			fmt.Println()
-			fmt.Println("Gmail OAuth requires credentials.json from Google Cloud Console.")
-			fmt.Println("See docs/setup/gmail.md for step-by-step instructions.")
-			path, errPrompt := promptUser("Path to downloaded credentials.json (Enter to skip)", "")
-			if errPrompt == nil && strings.TrimSpace(path) != "" {
-				if copyErr := copyCredentialsFile(strings.TrimSpace(path), credPath); copyErr != nil {
-					fmt.Printf("%s Could not copy credentials.json: %v\n", app.PrefixWarn, copyErr)
-				} else {
-					fmt.Printf("%s Saved credentials.json to %s\n", app.PrefixSuccess, credPath)
-				}
-			}
+		if err := guideGmailCredentials(session, configDir, username); err != nil {
+			return acc, err
 		}
 	}
 
@@ -311,14 +298,6 @@ func verifySetupAccount(session *Session, acc cfg_acc.AccountConfig) error {
 		}
 	}
 	return nil
-}
-
-func copyCredentialsFile(src, dst string) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, 0600)
 }
 
 func promptYesNo(prompt string, defaultYes bool) bool {

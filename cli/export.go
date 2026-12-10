@@ -32,7 +32,7 @@ func ExportCmd(session *Session) clihelp.Command {
 		Examples: []clihelp.Example{
 			{Line: "feral msg export 18fb1234abcd > thread.mbox", Description: "Export full thread to mbox file via stdout"},
 			{Line: "feral msg export -o thread.mbox 18fb1234abcd", Description: "Export full thread directly to mbox file"},
-			{Line: "feral msg export --format eml -o ./emails/ 18fb1234abcd", Description: "Export each message in thread to individual .eml files"},
+			{Line: "feral msg export --format eml -o ./emails/ 18fb1234abcd", Description: "One .eml per message: 001_<date>_<id>.eml"},
 			{Line: "feral msg export --single 18fb1234abcd | git am", Description: "Pipe single message patch directly into git am"},
 			{Line: "feral msg export --dry-run 18fb1234abcd", Description: "Preview thread messages and sizes without writing"},
 		},

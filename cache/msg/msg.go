@@ -25,21 +25,40 @@ type Info struct {
 	Scanned  bool
 	Evidence Evidence
 	Override Override
+	// Flagged is the server-side star/flag as the cache last learned it:
+	// synced from the server on a folder listing, or recorded by
+	// SetFlagged after the server accepted a change. Like the override
+	// it belongs to the message, not to a folder, so no move clears it.
+	Flagged bool
 }
 
 type dirCache struct {
-	mu       sync.RWMutex
-	m        map[string]message_info.Compact
-	path     string
-	loaded   bool
+	mu     sync.RWMutex
+	m      map[string]message_info.Compact
+	path   string
+	loaded bool
+	// loadErr is the last failure to read message_info.bin for a reason
+	// other than damage. While it is set the index is not loaded -- not
+	// empty -- so readers report it and no writer rewrites the whole index
+	// from a map that was never read: that map's records, including the
+	// user's overrides, would be destroyed on disk.
+	loadErr  error
 	entries  int64
 	lastMod  time.Time
 	lastSize int64
 }
 
+// errNotInCache marks a lookup that found no record, as opposed to a load
+// failure: Exists answers the first with (false, nil) and must return the
+// second.
+var errNotInCache = errors.New("not found in message_info")
+
 var dirCaches sync.Map
 
 func getDirCache(downloadDir string) *dirCache {
+	if downloadDir != "" {
+		downloadDir = filepath.Clean(downloadDir)
+	}
 	v, _ := dirCaches.LoadOrStore(downloadDir, &dirCache{})
 	return v.(*dirCache)
 }
@@ -48,98 +67,151 @@ func binPath(downloadDir string) string {
 	return filepath.Join(downloadDir, "message_info.bin")
 }
 
-func ensureLoaded(downloadDir string) {
-	dc := getDirCache(downloadDir)
-	binP := binPath(downloadDir)
-
+func isCacheFresh(dc *dirCache, binP string) bool {
 	dc.mu.RLock()
-	if dc.loaded && dc.path == binP {
-		fi, err := os.Stat(binP)
-		if err == nil && dc.lastMod.Equal(fi.ModTime()) && dc.lastSize == fi.Size() {
-			dc.mu.RUnlock()
-			return
-		}
-		if os.IsNotExist(err) && dc.lastSize == 0 {
-			dc.mu.RUnlock()
-			return
-		}
+	defer dc.mu.RUnlock()
+	if !dc.loaded || dc.path != binP || dc.loadErr != nil {
+		return false
 	}
-	dc.mu.RUnlock()
-
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	loadDirCacheLocked(dc, downloadDir, binP)
+	fi, err := os.Stat(binP)
+	if err == nil {
+		return dc.lastMod.Equal(fi.ModTime()) && dc.lastSize == fi.Size()
+	}
+	return os.IsNotExist(err) && dc.lastSize == 0
 }
 
-func loadDirCacheLocked(dc *dirCache, downloadDir, binP string) {
-	fi, err := os.Stat(binP)
-	if err != nil {
-		if os.IsNotExist(err) && !dc.loaded {
-			dc.m = make(map[string]message_info.Compact)
-			dc.path = binP
-			dc.loaded = true
-			dc.entries = 0
-			dc.lastMod = time.Time{}
-			dc.lastSize = 0
-		}
-		return
+func ensureLoaded(downloadDir string) error {
+	dc := getDirCache(downloadDir)
+	binP := binPath(downloadDir)
+	if isCacheFresh(dc, binP) {
+		return nil
 	}
 
-	if dc.loaded && dc.path == binP && dc.lastMod.Equal(fi.ModTime()) && dc.lastSize == fi.Size() {
-		return
+	dc.mu.Lock()
+	needRecovery, err := loadDirCacheLocked(dc, downloadDir, binP)
+	dc.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !needRecovery {
+		return nil
+	}
+
+	// Acquire dirlock before dc.mu so lock ordering is strictly dirlock -> dc.mu.
+	defer guard(downloadDir)()
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	return recoverDamagedDirCacheLocked(dc, downloadDir, binP)
+}
+
+func resetEmptyCacheLocked(dc *dirCache, binP string) {
+	dc.m = make(map[string]message_info.Compact)
+	dc.path = binP
+	dc.loaded = true
+	dc.loadErr = nil
+	dc.entries = 0
+	dc.lastMod = time.Time{}
+	dc.lastSize = 0
+}
+
+// statOrMigrateLocked stats binP, running the pre-bin migration first when
+// there is no bin at all: a cache holding only message_index.json and its
+// bodies is exactly the layout migrateOldCache exists for, and must migrate
+// rather than load as empty. A nil FileInfo with a nil error means no bin
+// exists and the migration produced none (no old cache, or none with bodies).
+func statOrMigrateLocked(downloadDir, binP string) (os.FileInfo, error) {
+	fi, err := os.Stat(binP)
+	if err == nil {
+		return fi, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, err
+	}
+	migrateOldCache(downloadDir, binP)
+	fi, err = os.Stat(binP)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return fi, nil
+}
+
+// loadDirCacheLocked reads binP into dc when needed. It returns true when
+// message_info.bin appears damaged and needs locked recovery outside dc.mu.
+// A failure to read it for any other reason is kept in dc.loadErr and
+// returned: the cache is left unloaded (a previously loaded map stays, marked
+// stale by loadErr), never reset to an empty one, because a writer acting on
+// an empty map would rewrite the index and destroy every record in it.
+func loadDirCacheLocked(dc *dirCache, downloadDir, binP string) (bool, error) {
+	fi, err := statOrMigrateLocked(downloadDir, binP)
+	if err != nil {
+		dc.loadErr = fmt.Errorf("stat message_info %s: %w", binP, err)
+		return false, dc.loadErr
+	}
+	if fi == nil {
+		resetEmptyCacheLocked(dc, binP)
+		return false, nil
+	}
+
+	if dc.loaded && dc.loadErr == nil && dc.path == binP && dc.lastMod.Equal(fi.ModTime()) && dc.lastSize == fi.Size() {
+		return false, nil
 	}
 
 	m, err := message_info.ReadFromFile(binP)
 	if errors.Is(err, message_info.ErrDamaged) {
-		m, err = recoverDamagedMessageInfo(downloadDir, binP)
-		if err == nil {
-			if fi2, statErr := os.Stat(binP); statErr == nil {
-				fi = fi2
-			}
-		}
+		return true, nil
 	}
 	if err != nil {
 		slog.Error("Failed to read message_info", slog.String("path", binP), slog.Any("error", err))
-		if !dc.loaded {
-			dc.m = make(map[string]message_info.Compact)
-			dc.path = binP
-			dc.loaded = true
-		}
-		return
+		dc.loadErr = fmt.Errorf("reading message_info %s: %w", binP, err)
+		return false, dc.loadErr
 	}
+	dc.loadErr = nil
 	if len(m) == 0 && !dc.loaded {
 		migrateOldCache(downloadDir, binP)
-		m2, err2 := message_info.ReadFromFile(binP)
-		if err2 == nil {
+		if m2, err2 := message_info.ReadFromFile(binP); err2 == nil {
 			m = m2
 			if fi2, statErr := os.Stat(binP); statErr == nil {
 				fi = fi2
 			}
 		}
 	}
+	applyLoadedMapLocked(dc, binP, m, fi)
+	return false, nil
+}
+
+func applyLoadedMapLocked(dc *dirCache, binP string, m map[string]message_info.Compact, fi os.FileInfo) {
 	dc.m = m
 	dc.path = binP
 	dc.loaded = true
-	dc.lastMod = fi.ModTime()
-	dc.lastSize = fi.Size()
+	dc.loadErr = nil
+	if fi != nil {
+		dc.lastMod = fi.ModTime()
+		dc.lastSize = fi.Size()
+	}
 	dc.entries = int64(len(m))
+}
+
+// syncDirCacheLocked loads or recovers binP while caller holds both guard and dc.mu.
+// The error it returns is the load failure kept in dc.loadErr: a caller that
+// would act on the loaded map must not proceed past it.
+func syncDirCacheLocked(dc *dirCache, downloadDir string) error {
+	binP := binPath(downloadDir)
+	needRecovery, err := loadDirCacheLocked(dc, downloadDir, binP)
+	if err != nil {
+		return err
+	}
+	if needRecovery {
+		return recoverDamagedDirCacheLocked(dc, downloadDir, binP)
+	}
+	return nil
 }
 
 // recoverDamagedMessageInfo re-reads binP under the cross-process directory
 // lock and, if it is still damaged there, truncates it to what that fresh
 // read salvages.
-//
-// ensureLoaded's own read of binP takes no lock at all -- reads never have,
-// since they only had to tolerate an occasional torn read before H6 added a
-// write to this path. Re-reading under the lock here, rather than trusting
-// that first unlocked read, matters because the "damage" it saw can be
-// nothing more than another process's append still in flight: a read
-// landing mid-write can look exactly like corruption. By the time this lock
-// is acquired, that write may have completed and the file may no longer be
-// damaged at all -- rewriting from the earlier, stale, incomplete salvage in
-// that case would permanently discard whatever the other process just
-// legitimately appended, racing a real writer to overwrite its own recent
-// work.
 func recoverDamagedMessageInfo(downloadDir, binP string) (map[string]message_info.Compact, error) {
 	defer guard(downloadDir)()
 
@@ -151,10 +223,49 @@ func recoverDamagedMessageInfo(downloadDir, binP string) (map[string]message_inf
 	slog.Error("message_info damaged; truncating to last valid record",
 		slog.String("path", binP), slog.Int("recordsSalvaged", len(m)))
 	if rwErr := message_info.RewriteFile(binP, m); rwErr != nil {
-		slog.Error("failed to rewrite damaged message_info", slog.String("path", binP), slog.Any("error", rwErr))
+		// The salvaged map is not a clean index while the garbage is still
+		// on disk: a record appended after it would be unreachable on the
+		// next read and lost at the next compaction. Return the failure so
+		// the caller keeps the load error and the next load retries the
+		// recovery before anything appends.
+		return nil, fmt.Errorf("rewriting damaged message_info %s: %w", binP, rwErr)
 	}
 	return m, nil
 }
+
+// recoverDamagedDirCacheLocked re-reads binP under the cross-process directory
+// lock and, if it is still damaged there, truncates it to what that fresh
+// read salvages. Caller must hold guard(downloadDir) and dc.mu.
+func recoverDamagedDirCacheLocked(dc *dirCache, downloadDir, binP string) error {
+	fi, statErr := os.Stat(binP)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			resetEmptyCacheLocked(dc, binP)
+			return nil
+		}
+		dc.loadErr = fmt.Errorf("stat message_info %s: %w", binP, statErr)
+		return dc.loadErr
+	}
+	m, err := recoverDamagedMessageInfo(downloadDir, binP)
+	if err != nil {
+		slog.Error("Failed to read message_info", slog.String("path", binP), slog.Any("error", err))
+		dc.loadErr = fmt.Errorf("reading message_info %s: %w", binP, err)
+		return dc.loadErr
+	}
+	if fi2, sErr := os.Stat(binP); sErr == nil {
+		fi = fi2
+	}
+	applyLoadedMapLocked(dc, binP, m, fi)
+	return nil
+}
+
+// legacyCacheFiles are the top-level files of the pre-message_info.bin
+// layout that migrateOldCache supersedes and that no current code reads from
+// an account cache: folder_index.json, replaced by the indexes/ directory,
+// and an account-cache trained_message_ids.json, replaced by the ledger
+// beside the configuration (train.MessageIDPath). The list is closed: a new
+// legacy name is added here, deliberately, never by sweeping a pattern.
+var legacyCacheFiles = []string{"folder_index.json", "trained_message_ids.json"}
 
 func migrateOldCache(downloadDir, binP string) {
 	oldIndex := filepath.Join(downloadDir, "message_index.json")
@@ -198,29 +309,27 @@ func migrateOldCache(downloadDir, binP string) {
 		}
 	}
 
+	// Only what this migration supersedes goes: the old index and the old
+	// classifications, plus the closed list below. Never a sweep of *.json --
+	// current files live in this same directory (cache_meta.json,
+	// replied_cache.json, the trained_uids ledgers, splice_journal.json and
+	// the rest), and a migration that never read them must not delete them.
 	os.Remove(filepath.Join(downloadDir, "message_index.json"))
 	os.RemoveAll(filepath.Join(downloadDir, "classifications"))
-	if files, err := os.ReadDir(downloadDir); err == nil {
-		for _, f := range files {
-			if !f.IsDir() && filepath.Ext(f.Name()) == ".json" {
-				if f.Name() != "labels_cache.json" && f.Name() != "seen_cache.json" && f.Name() != "folder_index.json" {
-					os.Remove(filepath.Join(downloadDir, f.Name()))
-				}
-			}
-		}
-	} else {
-		os.Remove(filepath.Join(downloadDir, "trained_uids.json"))
-		os.Remove(filepath.Join(downloadDir, "trained_uids_ham.json"))
-		os.Remove(filepath.Join(downloadDir, "trained_message_ids.json"))
+	for _, name := range legacyCacheFiles {
+		os.Remove(filepath.Join(downloadDir, name))
 	}
 
 	slog.Info("Migration complete", slog.Int("entries", entryCount))
 }
 
 func lookupPath(downloadDir string, id email.ID) (string, error) {
-	info := getCompact(downloadDir, id)
+	info, err := getCompactErr(downloadDir, id)
+	if err != nil {
+		return "", err
+	}
 	if info == nil {
-		return "", fmt.Errorf("message %s not found in message_info", id)
+		return "", fmt.Errorf("message %s %w", id, errNotInCache)
 	}
 	y := info.Date / 10000
 	m := (info.Date / 100) % 100
@@ -230,43 +339,71 @@ func lookupPath(downloadDir string, id email.ID) (string, error) {
 }
 
 func getCompact(downloadDir string, id email.ID) *message_info.Compact {
-	ensureLoaded(downloadDir)
+	c, _ := getCompactErr(downloadDir, id)
+	return c
+}
+
+// getCompactErr is getCompact with the load failure kept: a nil record with
+// a nil error is a genuine miss, a non-nil error is an index that could not
+// be read, and the caller must not treat the second as the first.
+func getCompactErr(downloadDir string, id email.ID) (*message_info.Compact, error) {
+	if err := ensureLoaded(downloadDir); err != nil {
+		return nil, err
+	}
 	dc := getDirCache(downloadDir)
 	dc.mu.RLock()
 	defer dc.mu.RUnlock()
 	if c, ok := dc.m[string(id)]; ok {
-		return &c
+		return &c, nil
 	}
-	return nil
+	return nil, nil
 }
 
-func setCompact(downloadDir string, id email.ID, info message_info.Compact) error {
+func modifyCompact(downloadDir string, id email.ID, edit func(old *message_info.Compact) (message_info.Compact, bool, error)) error {
 	defer guard(downloadDir)()
-	ensureLoaded(downloadDir)
 	dc := getDirCache(downloadDir)
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
+	if err := syncDirCacheLocked(dc, downloadDir); err != nil {
+		return err
+	}
 
-	dc.m[string(id)] = info
-	dc.entries++
-	ratio := float64(dc.entries-int64(len(dc.m))) / float64(dc.entries)
-	needsCompact := dc.entries > 1000 && ratio > 0.25
+	var oldPtr *message_info.Compact
+	if c, ok := dc.m[string(id)]; ok {
+		oldCopy := c
+		oldPtr = &oldCopy
+	}
+	updated, write, err := edit(oldPtr)
+	if err != nil || !write {
+		return err
+	}
+	return writeCompactLocked(dc, downloadDir, id, updated)
+}
 
+func writeCompactLocked(dc *dirCache, downloadDir string, id email.ID, info message_info.Compact) error {
 	p := binPath(downloadDir)
 	if err := message_info.AppendToFile(p, string(id), info); err != nil {
 		return fmt.Errorf("append message_info: %w", err)
 	}
+	dc.m[string(id)] = info
+	dc.entries++
 	if fi, err := os.Stat(p); err == nil {
 		dc.lastMod = fi.ModTime()
 		dc.lastSize = fi.Size()
 	}
-
-	if needsCompact {
+	ratio := float64(dc.entries-int64(len(dc.m))) / float64(dc.entries)
+	if dc.entries > 1000 && ratio > 0.25 {
 		if err := compactMapLocked(downloadDir, dc); err != nil {
 			slog.Error("Failed to compact message_info", slog.Any("error", err))
 		}
 	}
 	return nil
+}
+
+func setCompact(downloadDir string, id email.ID, info message_info.Compact) error {
+	return modifyCompact(downloadDir, id, func(_ *message_info.Compact) (message_info.Compact, bool, error) {
+		return info, true, nil
+	})
 }
 
 // guard acquires the cross-process cache lock. A failure is tolerated: the
@@ -282,6 +419,9 @@ func guard(downloadDir string) func() {
 
 // compactMapLocked requires the caller to hold dc.mu.
 func compactMapLocked(downloadDir string, dc *dirCache) error {
+	if dc.loadErr != nil {
+		return dc.loadErr
+	}
 	p := binPath(downloadDir)
 	if err := message_info.RewriteFile(p, dc.m); err != nil {
 		return fmt.Errorf("compact message_info: %w", err)
@@ -329,7 +469,10 @@ func Exists(account cachedir.Account, msgID email.ID) (bool, error) {
 	downloadDir := account.Path()
 	p, err := lookupPath(downloadDir, msgID)
 	if err != nil {
-		return false, nil
+		if errors.Is(err, errNotInCache) {
+			return false, nil
+		}
+		return false, err
 	}
 	_, err = os.Stat(p)
 	if os.IsNotExist(err) {
@@ -359,25 +502,37 @@ func restored(old *message_info.Compact, date uint32) message_info.Compact {
 func Store(account cachedir.Account, msgID email.ID, rawBytes []byte, receivedDate time.Time) error {
 	downloadDir := account.Path()
 	dateVal := uint32(receivedDate.Year()*10000 + int(receivedDate.Month())*100 + receivedDate.Day())
-	if err := setCompact(downloadDir, msgID, restored(getCompact(downloadDir, msgID), dateVal)); err != nil {
-		return err
-	}
-	p, err := lookupPath(downloadDir, msgID)
-	if err != nil {
-		return err
-	}
-	// setCompact already reentrantly takes and releases this same guard for
-	// the index write; holding it across the body write too closes the
-	// window StoreBatch.Store already closes -- two writers of the same
-	// message (a TUI action racing a scheduled scan against a shared
-	// account cache is the documented pattern) no longer share one unlocked
-	// ".tmp" name and interleave into a truncated or mixed body (M6).
+	dateDir := fmt.Sprintf("%04d/%02d/%02d", receivedDate.Year(), int(receivedDate.Month()), receivedDate.Day())
+	dirPath := filepath.Join(downloadDir, "messages", dateDir)
+
 	defer guard(downloadDir)()
-	if err := dirlock.AtomicWrite(p, rawBytes, 0600); err != nil {
+	// Fail before writing the body when the index cannot be loaded: the
+	// record that would name it can only be appended to a readable index,
+	// and a body with no record is an orphan no listing shows.
+	if err := ensureLoaded(downloadDir); err != nil {
 		return err
 	}
-	if psp, err := parsedSummaryPath(downloadDir, msgID); err == nil {
-		_ = os.Remove(psp)
+	if err := os.MkdirAll(dirPath, 0700); err != nil {
+		return err
+	}
+	emlPath := filepath.Join(dirPath, string(msgID)+".eml")
+	if err := dirlock.AtomicWrite(emlPath, rawBytes, 0600); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(dirPath, string(msgID)+".summary.json"))
+
+	var staleDate uint32
+	if err := modifyCompact(downloadDir, msgID, func(old *message_info.Compact) (message_info.Compact, bool, error) {
+		if old != nil && old.Date != 0 && old.Date != dateVal {
+			staleDate = old.Date
+		}
+		return restored(old, dateVal), true, nil
+	}); err != nil {
+		return err
+	}
+	if staleDate != 0 {
+		y, m, d := staleDate/10000, (staleDate/100)%100, staleDate%100
+		_ = os.Remove(filepath.Join(downloadDir, "messages", fmt.Sprintf("%04d/%02d/%02d", y, m, d), string(msgID)+".eml"))
 	}
 	return nil
 }
@@ -415,10 +570,12 @@ func DeleteBatch(account cachedir.Account, msgIDs []email.ID) (int, error) {
 	}
 
 	defer guard(downloadDir)()
-	ensureLoaded(downloadDir)
 	dc := getDirCache(downloadDir)
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
+	if err := syncDirCacheLocked(dc, downloadDir); err != nil {
+		return 0, err
+	}
 
 	var deletedCount int
 	changed := false
@@ -444,7 +601,8 @@ func DeleteBatch(account cachedir.Account, msgIDs []email.ID) (int, error) {
 	}
 	if changed {
 		if err := compactMapLocked(downloadDir, dc); err != nil {
-			slog.Warn("failed to compact message_info after delete", slog.Any("error", err))
+			dc.loaded = false
+			return deletedCount, err
 		}
 	}
 	return deletedCount, nil
@@ -461,15 +619,22 @@ type StoreBatch struct {
 }
 
 // NewStoreBatch initializes a bulk cache writer that acquires the cache lock
-// and batches metadata index updates across multiple stored messages.
+// and batches metadata index updates across multiple stored messages. It
+// fails before any body is written when the message index cannot be loaded,
+// as Store does: a body with no record is an orphan no listing shows.
 func NewStoreBatch(account cachedir.Account) (*StoreBatch, error) {
 	downloadDir := account.Path()
 	if downloadDir == "" {
 		return nil, errors.New("downloadDir cannot be empty")
 	}
+	release := guard(downloadDir)
+	if err := ensureLoaded(downloadDir); err != nil {
+		release()
+		return nil, err
+	}
 	return &StoreBatch{
 		downloadDir: downloadDir,
-		releaseLock: guard(downloadDir),
+		releaseLock: release,
 		dirsCreated: make(map[string]bool),
 	}, nil
 }
@@ -517,10 +682,12 @@ func (b *StoreBatch) Close() error {
 		return nil
 	}
 
-	ensureLoaded(b.downloadDir)
 	dc := getDirCache(b.downloadDir)
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
+	if err := syncDirCacheLocked(dc, b.downloadDir); err != nil {
+		return err
+	}
 
 	for i, e := range b.entries {
 		if old, ok := dc.m[e.ID]; ok {
@@ -607,7 +774,7 @@ func StoreSummary(account cachedir.Account, msgID email.ID, summary string) erro
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return err
 	}
-	return os.WriteFile(p, []byte(summary), 0600)
+	return dirlock.AtomicWrite(p, []byte(summary), 0600)
 }
 
 func parsedSummaryPath(downloadDir string, msgID email.ID) (string, error) {
@@ -635,11 +802,7 @@ func StoreParsedSummary(account cachedir.Account, msgID email.ID, data []byte) e
 	if err != nil {
 		return err
 	}
-	tmpPath := fmt.Sprintf("%s.tmp-%d", p, os.Getpid())
-	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, p)
+	return dirlock.AtomicWrite(p, data, 0600)
 }
 
 func infoFromCompact(c message_info.Compact) *Info {
@@ -651,6 +814,7 @@ func infoFromCompact(c message_info.Compact) *Info {
 		Scanned:  c.Flags&message_info.FlagScanned != 0,
 		Evidence: Evidence{Checks: Checks(c.Checks), BogoScore: c.BogoScore, Stamp: c.Stamp},
 		Override: Override(c.Override),
+		Flagged:  c.Flags&message_info.FlagFlagged != 0,
 	}
 }
 
@@ -666,7 +830,10 @@ func parsedSummaryPathFromCompact(downloadDir string, msgID email.ID, c message_
 // from a single index snapshot without redundant disk stats.
 func ReadParsedSummaryAndInfo(account cachedir.Account, msgID email.ID) ([]byte, *Info, error) {
 	downloadDir := account.Path()
-	c := getCompact(downloadDir, msgID)
+	c, err := getCompactErr(downloadDir, msgID)
+	if err != nil {
+		return nil, nil, err
+	}
 	if c == nil {
 		return nil, nil, fmt.Errorf("message %s not in cache", msgID)
 	}
@@ -682,7 +849,10 @@ func ReadParsedSummaryAndInfo(account cachedir.Account, msgID email.ID) ([]byte,
 // message is not in the cache.
 func GetInfo(account cachedir.Account, msgID email.ID) (*Info, error) {
 	downloadDir := account.Path()
-	c := getCompact(downloadDir, msgID)
+	c, err := getCompactErr(downloadDir, msgID)
+	if err != nil {
+		return nil, err
+	}
 	if c == nil {
 		return nil, fmt.Errorf("message %s not in cache", msgID)
 	}
@@ -709,24 +879,27 @@ func ForEachID(account cachedir.Account, fn func(id email.ID) bool) {
 func ForgetAllEvidence(account cachedir.Account) error {
 	downloadDir := account.Path()
 	defer guard(downloadDir)()
-	ensureLoaded(downloadDir)
 	dc := getDirCache(downloadDir)
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	for id, c := range dc.m {
-		dc.m[id] = c.WithoutEvidence()
+	if err := syncDirCacheLocked(dc, downloadDir); err != nil {
+		return err
 	}
-	dc.entries = int64(len(dc.m))
 
-	// The lock stays held through the rewrite: releasing it here handed dc.m to
-	// RewriteFile for iteration while another goroutine could be writing to it,
-	// which is a data race and can abort the process with
-	// "concurrent map iteration and map write".
+	next := make(map[string]message_info.Compact, len(dc.m))
+	for id, c := range dc.m {
+		next[id] = c.WithoutEvidence()
+	}
+
 	p := binPath(downloadDir)
-	err := message_info.RewriteFile(p, dc.m)
+	if err := message_info.RewriteFile(p, next); err != nil {
+		return err
+	}
+	dc.m = next
+	dc.entries = int64(len(next))
 	if fi, sErr := os.Stat(p); sErr == nil {
 		dc.lastMod = fi.ModTime()
 		dc.lastSize = fi.Size()
 	}
-	return err
+	return nil
 }

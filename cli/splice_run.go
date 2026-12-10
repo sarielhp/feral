@@ -145,7 +145,11 @@ func (p *splicePlan) dryRun(ids []email.ID) map[label.Folder]bool {
 		if p.skipSelf(i, len(ids), it) {
 			continue
 		}
-		exists := transfer.InDest(p.dest, it.dest, it.id, it.parsed, destCache)
+		matchID := email.ID("")
+		if p.sameAccount() {
+			matchID = it.id
+		}
+		exists := transfer.InDest(p.dest, it.dest, matchID, it.parsed, destCache)
 		printSpliceSuccess(p.session.out(), i, len(ids), it.id, it.parsed.Subject)
 		fmt.Fprintf(p.session.out(), "    %s\n       →   %s\n", p.srcDisplay(), p.destDisplay(it.dest))
 		note := app.ColorCyan.Sprint("(would move to destination)")
@@ -227,6 +231,10 @@ func (p *splicePlan) moveSameAccount(ids []email.ID) (map[label.Folder]bool, err
 
 	done := 0
 	for dest, group := range groups {
+		if mailclient.Refuses(p.src) {
+			p.reportMoved(group, dest, subjects, &done, len(ids))
+			continue
+		}
 		if err := p.src.EnsureLabelExists(dest); err != nil {
 			return touched, fmt.Errorf("failed to ensure destination folder %q: %w", dest, err)
 		}
@@ -246,11 +254,15 @@ func (p *splicePlan) moveSameAccount(ids []email.ID) (map[label.Folder]bool, err
 
 func (p *splicePlan) reportMoved(chunk []email.ID, dest label.Folder, subjects map[email.ID]string, done *int, total int) {
 	out := p.session.out()
+	note := app.ColorGreen.Sprint("(atomic server move)")
+	if mailclient.Refuses(p.src) {
+		note = app.ColorCyan.Sprint("(would move to destination)")
+	}
 	for idx, id := range chunk {
 		*done++
 		printSpliceSuccess(out, *done-1, total, id, subjects[id])
 		fmt.Fprintf(out, "    %s\n       →   %s\n", p.srcDisplay(), p.destDisplay(dest))
-		fmt.Fprintf(out, "    %s\n", app.ColorGreen.Sprint("(atomic server move)"))
+		fmt.Fprintf(out, "    %s\n", note)
 		if idx < len(chunk)-1 {
 			fmt.Fprintln(out, "---------------")
 		}
@@ -258,6 +270,11 @@ func (p *splicePlan) reportMoved(chunk []email.ID, dest label.Folder, subjects m
 }
 
 func (p *splicePlan) moveCrossAccount(ids []email.ID) (map[label.Folder]bool, error) {
+	if !p.copyOnly {
+		if err := transfer.RefuseReadOnlySource(p.src); err != nil {
+			return nil, err
+		}
+	}
 	mover, err := transfer.NewMover(p.src, p.dest, p.source, transfer.Options{
 		Remove:   trashRemover(p.session, p.src),
 		Reporter: p.session.status(),

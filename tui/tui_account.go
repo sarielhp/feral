@@ -12,7 +12,9 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/llm"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -105,7 +107,9 @@ func (m *tuiModel) resolveClientForSwitch(acc cfg_acc.AccountConfig) (mailclient
 	if m.bk == nil || cfgToUse == nil {
 		return nil, nil
 	}
-	return m.bk.clients().ForAccount(cfgToUse, acc)
+	cfgCopy := *cfgToUse
+	cfgCopy.SelectedAccount = cfg_g.NameOf(acc)
+	return m.bk.clients().ForAccount(&cfgCopy, acc)
 }
 
 func (m *tuiModel) initReadStateForAccount() {
@@ -134,10 +138,20 @@ func (m *tuiModel) resetStateForAccountSwitch() {
 	m.indexStart = 0
 	m.showList()
 	m.detail = ""
-	m.detailH = ""
+	m.clearDetailHeaders()
 	m.detailCrypto = nil
 	m.attachments = nil
+	m.rightVpAttFilename = ""
+	m.icsEvents = nil
+	m.icsEvent = nil
+	m.icsEventIdx = 0
 	m.attachmentDrawer = false
+	m.summaryQueue = nil
+	m.summaryCache = make(map[email.ID]string)
+	m.summaryParsedCache = make(map[email.ID]llm.ParsedSummary)
+	m.waitingUserSummaryID = ""
+	m.currentSummarizingID = ""
+	m.summaryInFlight = false
 	m.folderSearch = ""
 	m.inFolderSearch = false
 	m.closeTree()
@@ -192,13 +206,6 @@ func (m *tuiModel) loadAccountFolderCache() {
 func (m *tuiModel) switchAccount(acc cfg_acc.AccountConfig) (tea.Model, tea.Cmd) {
 	slog.Info("switchAccount called", slog.String("accountName", acc.Name), slog.String("displayName", acc.GetDisplayName()))
 
-	if m.Config() != nil {
-		m.Config().SelectedAccount = cfg_g.NameOf(acc)
-	}
-	if m.cfg != nil {
-		m.cfg.SelectedAccount = cfg_g.NameOf(acc)
-	}
-
 	newClient, err := m.resolveClientForSwitch(acc)
 	if err != nil {
 		m.err = err
@@ -211,6 +218,11 @@ func (m *tuiModel) switchAccount(acc cfg_acc.AccountConfig) (tea.Model, tea.Cmd)
 	m.recordVisit(m.currentF, "")
 	if newClient != nil {
 		m.client = newClient
+	} else if m.Config() != nil {
+		m.Config().SelectedAccount = cfg_g.NameOf(acc)
+	}
+	if m.cfg != nil {
+		m.cfg.SelectedAccount = cfg_g.NameOf(acc)
 	}
 
 	m.initReadStateForAccount()
@@ -357,9 +369,9 @@ func renderAccountOverlay(m *tuiModel) string {
 
 			var desc string
 			if user != "" && user != name {
-				desc = fmt.Sprintf("%-4s %-14s %s%s  (%s)%s", numStr, name, typeBadge, roBadge, user, activeBullet)
+				desc = fmt.Sprintf("%-4s %s %s%s  (%s)%s", numStr, terminal.Pad(name, 14), typeBadge, roBadge, user, activeBullet)
 			} else {
-				desc = fmt.Sprintf("%-4s %-14s %s%s%s", numStr, name, typeBadge, roBadge, activeBullet)
+				desc = fmt.Sprintf("%-4s %s %s%s%s", numStr, terminal.Pad(name, 14), typeBadge, roBadge, activeBullet)
 			}
 
 			row := prefix + rowStyle.Render(desc)

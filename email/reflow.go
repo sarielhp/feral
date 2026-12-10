@@ -56,20 +56,26 @@ func canJoinParagraphLines(prev, curr string) bool {
 	if tPrev == "" || tCurr == "" {
 		return false
 	}
-	if isBulletOrHeader(prev) || isBulletOrHeader(curr) {
-		return false
-	}
-	if strings.HasSuffix(tPrev, ":") {
-		return false
-	}
 	qPrev := ExtractQuotePrefix(prev)
 	qCurr := ExtractQuotePrefix(curr)
 	if qPrev != qCurr {
 		return false
 	}
-
-	noQuotePrev := strings.TrimPrefix(prev, qPrev)
-	noQuoteCurr := strings.TrimPrefix(curr, qCurr)
+	// What a line says is judged without its quote marks: a lone ">" is the
+	// blank line between quoted paragraphs, and "> - item" or "> On ...
+	// wrote:" is a bullet or an attribution like its unquoted form. Judged
+	// with the marks, a quoted reply ran its paragraphs together.
+	noQuotePrev := unquoted(prev, qPrev)
+	noQuoteCurr := unquoted(curr, qCurr)
+	if strings.TrimSpace(noQuotePrev) == "" || strings.TrimSpace(noQuoteCurr) == "" {
+		return false
+	}
+	if isBulletOrHeader(noQuotePrev) || isBulletOrHeader(noQuoteCurr) {
+		return false
+	}
+	if strings.HasSuffix(tPrev, ":") {
+		return false
+	}
 
 	indentPrev := getLeadingIndent(noQuotePrev)
 	indentCurr := getLeadingIndent(noQuoteCurr)
@@ -82,6 +88,15 @@ func canJoinParagraphLines(prev, curr string) bool {
 	}
 
 	return true
+}
+
+// unquoted is line without its quote prefix q, which ExtractQuotePrefix may
+// report with a trailing space the line itself lacks (a lone ">").
+func unquoted(line, q string) string {
+	if rest, ok := strings.CutPrefix(line, q); ok {
+		return rest
+	}
+	return strings.TrimPrefix(strings.TrimLeft(line, " \t"), strings.TrimRight(q, " "))
 }
 
 // ReflowParagraphs connects short lines of the same paragraph if the next line

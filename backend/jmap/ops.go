@@ -14,10 +14,10 @@ import (
 	"github.com/sarielhp/feral/report"
 	"mime"
 	"net/mail"
-	"net/url"
 	"strings"
 
 	"git.sr.ht/~rockorager/go-jmap"
+	jmapmail "git.sr.ht/~rockorager/go-jmap/mail"
 	"git.sr.ht/~rockorager/go-jmap/mail/email"
 	"git.sr.ht/~rockorager/go-jmap/mail/emailsubmission"
 )
@@ -37,31 +37,7 @@ func (c *client) DeleteAllSpam() error {
 		return err
 	}
 
-	destroyedCount, err := c.eachMailboxBatch(spamID, func(ids []jmap.ID) (int, error) {
-		c.rep.Infof("Permanently destroying %d message(s) in JMAP Spam folder...\n", len(ids))
-
-		reqDestroy := &jmap.Request{}
-		reqDestroy.Invoke(&email.Set{
-			Account: c.accID,
-			Destroy: ids,
-		})
-
-		respDestroy, doErr := c.client.Do(reqDestroy)
-		if doErr != nil {
-			return 0, doErr
-		}
-
-		destroyed := 0
-		for _, inv := range respDestroy.Responses {
-			if r, ok := inv.Args.(*email.SetResponse); ok {
-				destroyed += len(r.Destroyed)
-				for id, errSet := range r.NotDestroyed {
-					c.rep.Errorf("    Failed to destroy message %s: %s\n", id, safeStr(errSet.Description))
-				}
-			}
-		}
-		return destroyed, nil
-	})
+	destroyedCount, err := c.eachMailboxBatch(spamID, c.destroySpamBatch)
 	if err != nil {
 		return err
 	}
@@ -73,6 +49,33 @@ func (c *client) DeleteAllSpam() error {
 
 	c.rep.Successf("Successfully purged %d spam emails permanently from JMAP server.\n", destroyedCount)
 	return nil
+}
+
+// destroySpamBatch permanently destroys one batch of the Spam folder and
+// returns how many the server destroyed. A method-level error is an error:
+// read only per ID, a serverFail destroyed nothing and the purge reported
+// the folder "already empty".
+func (c *client) destroySpamBatch(ids []jmap.ID) (int, error) {
+	c.rep.Infof("Permanently destroying %d message(s) in JMAP Spam folder...\n", len(ids))
+	req := &jmap.Request{}
+	req.Invoke(&email.Set{Account: c.accID, Destroy: ids})
+	resp, err := c.client.Do(req)
+	if err == nil {
+		err = setOutcomeError(resp)
+	}
+	if err != nil {
+		return 0, err
+	}
+	destroyed := 0
+	for _, inv := range resp.Responses {
+		if r, ok := inv.Args.(*email.SetResponse); ok {
+			destroyed += len(r.Destroyed)
+			for id, errSet := range r.NotDestroyed {
+				c.rep.Errorf("    Failed to destroy message %s: %s\n", id, safeStr(errSet.Description))
+			}
+		}
+	}
+	return destroyed, nil
 }
 
 func (c *client) MoveAllSpam(dest label.Folder) error {
@@ -103,7 +106,7 @@ func (c *client) MoveAllSpam(dest label.Folder) error {
 		}
 		c.rep.Infof("Moving %d message(s) from JMAP Spam folder to '%s'...\n", len(ids), destLabel)
 		if moveErr := c.MoveEmail(ids, label.FromServer(spamFolder), dest); moveErr != nil {
-			return len(ids) - failedCount(moveErr), moveErr
+			return len(ids) - failedCount(moveErr, len(ids)), moveErr
 		}
 		return len(ids), nil
 	})
@@ -117,13 +120,15 @@ func (c *client) MoveAllSpam(dest label.Folder) error {
 }
 
 // failedCount reports how many messages a move refused, so the batch walker can
-// tell "nothing moved" from "most moved, some refused".
-func failedCount(err error) int {
+// tell "nothing moved" from "most moved, some refused". When err is a
+// non-partial failure (such as a network error), all messages in the batch are
+// treated as unmoved.
+func failedCount(err error, batchSize int) int {
 	var partial *mailclient.PartialMoveError
 	if errors.As(err, &partial) {
 		return len(partial.Failed)
 	}
-	return 0
+	return batchSize
 }
 
 type politicalEmailResult struct {
@@ -385,6 +390,9 @@ func (c *client) deleteUnsubscribed(idsToDelete []string, act bool) {
 		Destroy: destroyIDs,
 	})
 	resp, err := c.client.Do(reqDestroy)
+	if err == nil {
+		err = setOutcomeError(resp)
+	}
 	if err != nil {
 		c.rep.Errorf("    Failed to delete unsubscribed messages: %v\n", err)
 		return
@@ -394,33 +402,32 @@ func (c *client) deleteUnsubscribed(idsToDelete []string, act bool) {
 	})
 }
 
-func parseMailtoURL(to, subject string, body []byte) (string, string, []byte) {
+func parseMailtoURL(to, subject string, body []byte) (string, string, []byte, error) {
 	if !strings.HasPrefix(strings.ToLower(to), "mailto:") {
-		return to, subject, body
+		return myme.SanitizeHeaderValue(to), myme.SanitizeHeaderValue(subject), body, nil
 	}
-	u, err := url.Parse(to)
+	draft, err := myme.ParseMailto(to)
 	if err != nil {
-		return to, subject, body
+		return "", "", nil, err
 	}
-	toEmail := u.Path
-	if toEmail == "" {
-		toEmail = u.Opaque
+	mailSubject := draft.Subject
+	if mailSubject == "" {
+		mailSubject = myme.SanitizeHeaderValue(subject)
 	}
-	mailSubject := subject
-	mailBody := body
-	if s := u.Query().Get("subject"); s != "" {
-		mailSubject = s
+	mailBody := []byte(draft.Body)
+	if len(mailBody) == 0 {
+		mailBody = body
 	}
-	if b := u.Query().Get("body"); b != "" {
-		mailBody = []byte(b)
-	}
-	return toEmail, mailSubject, mailBody
+	return draft.To, mailSubject, mailBody, nil
 }
 
 func (c *client) getDraftsMailboxID() (jmap.ID, error) {
 	draftsID, err := c.getMailboxID("Drafts")
 	if err == nil {
 		return draftsID, nil
+	}
+	if !errors.Is(err, errMailboxNotFound) {
+		return "", err
 	}
 	draftsID, err = c.getMailboxID(c.inboxName())
 	if err != nil {
@@ -429,21 +436,28 @@ func (c *client) getDraftsMailboxID() (jmap.ID, error) {
 	return draftsID, nil
 }
 
-func (c *client) createJMAPDraftEmail(draftsID jmap.ID, subject string, body []byte) (jmap.ID, error) {
+func (c *client) createJMAPDraftEmail(draftsID jmap.ID, toEmail, subject string, body []byte) (jmap.ID, error) {
+	draft := &email.Email{
+		Subject:    subject,
+		MailboxIDs: map[jmap.ID]bool{draftsID: true},
+		BodyValues: map[string]*email.BodyValue{
+			"body1": {Value: string(body)},
+		},
+		TextBody: []*email.BodyPart{
+			{PartID: "body1", Type: "text/plain"},
+		},
+	}
+	if from := c.account.GetSendAddress(); from != "" {
+		draft.From = []*jmapmail.Address{{Email: from}}
+	}
+	if toEmail != "" {
+		draft.To = []*jmapmail.Address{{Email: toEmail}}
+	}
 	reqEmail := &jmap.Request{}
 	reqEmail.Invoke(&email.Set{
 		Account: c.accID,
 		Create: map[jmap.ID]*email.Email{
-			"draft1": {
-				Subject:    subject,
-				MailboxIDs: map[jmap.ID]bool{draftsID: true},
-				BodyValues: map[string]*email.BodyValue{
-					"body1": {Value: string(body)},
-				},
-				TextBody: []*email.BodyPart{
-					{PartID: "body1", Type: "text/plain"},
-				},
-			},
+			"draft1": draft,
 		},
 	})
 
@@ -453,6 +467,9 @@ func (c *client) createJMAPDraftEmail(draftsID jmap.ID, subject string, body []b
 	}
 
 	for _, inv := range respEmail.Responses {
+		if merr, ok := inv.Args.(*jmap.MethodError); ok {
+			return "", fmt.Errorf("JMAP Email/set failed: %s", merr.Error())
+		}
 		if r, ok := inv.Args.(*email.SetResponse); ok {
 			if errSet, failed := r.NotCreated["draft1"]; failed {
 				return "", fmt.Errorf("failed to create JMAP draft email: %s", safeStr(errSet.Description))
@@ -491,14 +508,9 @@ func (c *client) submitJMAPEmail(createdEmailID jmap.ID, toEmail string) error {
 		return err
 	}
 
-	for _, inv := range respSub.Responses {
-		if r, ok := inv.Args.(*emailsubmission.SetResponse); ok {
-			if errSet, failed := r.NotCreated["sub1"]; failed {
-				return fmt.Errorf("JMAP EmailSubmission failed: %s", safeStr(errSet.Description))
-			}
-		}
-	}
-	return nil
+	// The submission is the step that sends: mirror submitEmail's check,
+	// so a method-level error (or no answer) is not reported as sent.
+	return submissionOutcome(respSub)
 }
 
 func (c *client) SendMail(to string, subject string, body []byte) error {
@@ -506,14 +518,17 @@ func (c *client) SendMail(to string, subject string, body []byte) error {
 		return err
 	}
 
-	toEmail, mailSubject, mailBody := parseMailtoURL(to, subject, body)
+	toEmail, mailSubject, mailBody, err := parseMailtoURL(to, subject, body)
+	if err != nil {
+		return err
+	}
 
 	draftsID, err := c.getDraftsMailboxID()
 	if err != nil {
 		return err
 	}
 
-	createdEmailID, err := c.createJMAPDraftEmail(draftsID, mailSubject, mailBody)
+	createdEmailID, err := c.createJMAPDraftEmail(draftsID, toEmail, mailSubject, mailBody)
 	if err != nil {
 		return err
 	}

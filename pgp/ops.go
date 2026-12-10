@@ -172,13 +172,21 @@ func encrypt(ctx context.Context, data []byte, req encryptRequest) ([]byte, erro
 
 // HasPublicKey reports whether the keyring holds a key for recipient, so an
 // encrypt can fail with "no key for bob@example.com" before it fails with gpg's
-// less specific message.
-func HasPublicKey(ctx context.Context, recipient string) bool {
+// less specific message. An error -- gpg unavailable, or an answer cut off --
+// is distinguished from a keyring that simply holds no such key, so callers
+// fail closed on the right reason instead of reporting a missing key.
+func HasPublicKey(ctx context.Context, recipient string) (bool, error) {
 	if recipient == "" {
-		return false
+		return false, nil
 	}
 	res, err := execGPG(ctx, nil, "--list-keys", "--", recipientSpec(recipient))
-	return err == nil && res.ExitErr == nil
+	if err != nil {
+		return false, err
+	}
+	if res.LimitErr != nil {
+		return false, errors.New("list keys: " + res.LimitErr.Error())
+	}
+	return res.ExitErr == nil, nil
 }
 
 // recipientSpec turns an address into gpg's exact-match form, "<addr>". A

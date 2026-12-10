@@ -1,18 +1,23 @@
 package tui
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +31,7 @@ import (
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/llm"
 	"github.com/sarielhp/feral/mailclient"
 )
 
@@ -43,36 +49,47 @@ import (
 // fsmPaths is the transition table: the keys that reach each screen from the
 // message list a fresh model opens on.
 var fsmPaths = map[screen][]string{
-	scrList:           {},
-	scrMessage:        {"enter"},
-	scrListSearch:     {"/"},
-	scrMessageSearch:  {"enter", "/"},
-	scrFolderTree:     {"f"},
-	scrFolderSearch:   {"f", "/"},
-	scrPipePrompt:     {"|"},
-	scrTagPattern:     {"T"},
-	scrTagPrefix:      {";"},
-	scrSaveName:       {"t", ";", "v"},
-	scrMovePrompt:     {"t", ";", "a"},
-	scrSnoozePrompt:   {"H"},
-	scrRemoteSearch:   {"ctrl+f"},
-	scrQuitConfirm:    {"esc"},
-	scrHelp:           {"f1"},
-	scrHelpSearch:     {"f1", "/"},
-	scrCompose:        {"c"},
-	scrSaveToFolder:   {"s"},
-	scrMenu:           {"m"},
-	scrSpamMenu:       {"f5"},
-	scrDiag:           {"ctrl+d"},
-	scrDeadlines:      {"D"},
-	scrBlock:          {"B"},
-	scrUnsubscribe:    {"X"},
-	scrAliases:        {"f6"},
-	scrAccounts:       {"f3"},
-	scrSort:           {"o"},
-	scrSavedSearches:  {"f7"},
-	scrRecent:         {"f8"},
-	scrAttachmentList: {"/", "a", "t", "t", "a", "c", "h", "enter", "v"},
+	scrList:          {},
+	scrMessage:       {"enter"},
+	scrListSearch:    {"/"},
+	scrMessageSearch: {"enter", "/"},
+	scrFolderTree:    {"f"},
+	scrFolderSearch:  {"f", "/"},
+	scrPipePrompt:    {"|"},
+	scrTagPattern:    {"T"},
+	scrTagPrefix:     {";"},
+	scrSaveName:      {"t", ";", "v"},
+	scrMovePrompt:    {"t", ";", "a"},
+	scrSnoozePrompt:  {"H"},
+	// The follow-up prompt applies only to sent mail: home selects the
+	// oldest visible message (m1, from s1), which the fsm account's
+	// username names as its own.
+	scrFollowupPrompt:  {"home", "Q"},
+	scrRemoteSearch:    {"ctrl+f"},
+	scrQuitConfirm:     {"esc"},
+	scrHelp:            {"f1"},
+	scrHelpSearch:      {"ctrl+p"},
+	scrCompose:         {"c"},
+	scrSendLaterPrompt: {"c", "ctrl+y"},
+	scrSaveToFolder:    {"s"},
+	scrMenu:            {"m"},
+	scrSpamMenu:        {"f5"},
+	scrDiag:            {"ctrl+d"},
+	scrDeadlines:       {"D"},
+	scrBlock:           {"B"},
+	scrRemoveConfirm:   {"d"},
+	scrUnsubscribe:     {"X"},
+	scrAliases:         {"f6"},
+	scrAccounts:        {"f3"},
+	scrSort:            {"o"},
+	scrSavedSearches:   {"f7"},
+	scrRecent:          {"f8"},
+	scrAttachmentList:  {"/", "a", "t", "t", "a", "c", "h", "enter", "v"},
+	scrTriage:          {"I"},
+	scrAttFinder:       {"A"},
+	scrRuleForm:        {"K"},
+	scrRuleFolderPick:  {"K", "tab", "tab", "ctrl+g"},
+	scrScreener:        {";", "n"},
 }
 
 // fsmKeys is what the random walk presses. In-process nothing can escape, so
@@ -81,10 +98,10 @@ var fsmPaths = map[screen][]string{
 var fsmKeys = func() []string {
 	keys := []string{
 		"up", "down", "left", "right", "enter", "esc", "tab", "pgup", "pgdown", "home", "end",
-		"backspace", " ", "shift+left", "shift+right", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
-		"f8", "ctrl+a", "ctrl+u", "ctrl+d", "ctrl+f", "ctrl+q", "ctrl+c",
+		"backspace", " ", "shift+left", "shift+right", "shift+tab", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
+		"f8", "ctrl+a", "ctrl+u", "ctrl+d", "ctrl+f", "ctrl+p", "ctrl+q", "ctrl+c", "ctrl+y", "ctrl+r", "ctrl+t",
 	}
-	for _, r := range "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/~!;+-?|.,=שלום" {
+	for _, r := range "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/~!;+-?|.,=<>*שלום" {
 		keys = append(keys, string(r))
 	}
 	return keys
@@ -95,10 +112,11 @@ func fsmKey(name string) tea.KeyMsg {
 		"up": tea.KeyUp, "down": tea.KeyDown, "left": tea.KeyLeft, "right": tea.KeyRight,
 		"enter": tea.KeyEnter, "esc": tea.KeyEsc, "tab": tea.KeyTab, "pgup": tea.KeyPgUp,
 		"pgdown": tea.KeyPgDown, "home": tea.KeyHome, "end": tea.KeyEnd, "backspace": tea.KeyBackspace,
-		" ": tea.KeySpace, "shift+left": tea.KeyShiftLeft, "shift+right": tea.KeyShiftRight,
+		" ": tea.KeySpace, "shift+left": tea.KeyShiftLeft, "shift+right": tea.KeyShiftRight, "shift+tab": tea.KeyShiftTab,
 		"f1": tea.KeyF1, "f2": tea.KeyF2, "f3": tea.KeyF3, "f4": tea.KeyF4, "f5": tea.KeyF5,
 		"f6": tea.KeyF6, "f7": tea.KeyF7, "f8": tea.KeyF8, "ctrl+a": tea.KeyCtrlA, "ctrl+u": tea.KeyCtrlU,
-		"ctrl+d": tea.KeyCtrlD, "ctrl+f": tea.KeyCtrlF, "ctrl+q": tea.KeyCtrlQ, "ctrl+c": tea.KeyCtrlC,
+		"ctrl+d": tea.KeyCtrlD, "ctrl+f": tea.KeyCtrlF, "ctrl+p": tea.KeyCtrlP, "ctrl+q": tea.KeyCtrlQ, "ctrl+c": tea.KeyCtrlC,
+		"ctrl+y": tea.KeyCtrlY, "ctrl+r": tea.KeyCtrlR, "ctrl+t": tea.KeyCtrlT,
 	}
 	if kt, ok := named[name]; ok {
 		return tea.KeyMsg{Type: kt}
@@ -109,8 +127,25 @@ func fsmKey(name string) tea.KeyMsg {
 // fsmMailbox is the mock account: nested folders, a thread, a Hebrew subject,
 // HTML, and a message with a PDF and a calendar invitation.
 type fsmMailbox struct {
-	client *mailclient.MockMailClient
-	dir    string
+	// client is the current program's backend, a copy of template made at
+	// each reset; template itself is never handed to a program.
+	client   *mailclient.MockMailClient
+	template *mailclient.MockMailClient
+	dir      string
+}
+
+// fresh gives the next program a backend of its own. A command a walk left
+// running past its wait still holds the previous one, and used to race the
+// reset that replaced the shared mock's Cfg under it.
+func (b *fsmMailbox) fresh(cfg *cfg_g.Config) *mailclient.MockMailClient {
+	t := b.template
+	downloaded := make(map[string][]email.ID, len(t.DownloadedIDs))
+	for folder, ids := range t.DownloadedIDs {
+		downloaded[folder] = slices.Clone(ids)
+	}
+	b.client = &mailclient.MockMailClient{RawMessages: maps.Clone(t.RawMessages), DownloadedIDs: downloaded,
+		Labels: slices.Clone(t.Labels), LabelItems: slices.Clone(t.LabelItems), Cfg: cfg}
+	return b.client
 }
 
 func fsmRaw(i int, subject, extra, body string) []byte {
@@ -181,7 +216,7 @@ func newFSMMailbox(t *testing.T) *fsmMailbox {
 		client.Labels = append(client.Labels, f)
 		client.LabelItems = append(client.LabelItems, cfg_acc.Item{Name: f[strings.LastIndex(f, "/")+1:], FullName: f, IsLabel: true})
 	}
-	return &fsmMailbox{client: client, dir: dir}
+	return &fsmMailbox{client: client, template: client, dir: dir}
 }
 
 // fsmFrames is the frame View must record for each drawn screen: the mouse
@@ -189,13 +224,14 @@ func newFSMMailbox(t *testing.T) *fsmMailbox {
 // not there.
 var fsmFrames = map[screen]string{
 	scrList: frameBase, scrMessage: frameBase, scrLoading: frameLoading, scrHelp: frameHelp, scrHelpSearch: frameHelp,
-	scrAliases: frameAliases, scrCompose: frameCompose, scrContacts: frameContacts,
+	scrAliases: frameAliases, scrCompose: frameCompose, scrSendLaterPrompt: frameCompose, scrDraftPrompt: frameCompose, scrContacts: frameContacts,
 	scrAccounts: frameAccount, scrDeadlines: frameDeadlines, scrFileBrowser: frameFiles,
 	scrSaveToFolder: frameTree, scrAttachmentList: frameAttList, scrICS: frameICS,
 	scrAttachment: frameAttModal, scrAttachmentHelp: frameAttHelp, scrSummary: frameSummary,
 	scrDiag: frameDiag, scrSavedSearches: frameVirtual, scrRecent: frameRecent,
-	scrFolderTree: frameTree, scrBlock: frameBlock, scrUnsubscribe: frameUnsub, scrSort: frameSort, scrSpamMenu: frameSpam,
-	scrQuitConfirm: frameQuit, scrSaveHelp: frameSaveHelp,
+	scrFolderTree: frameTree, scrBlock: frameBlock, scrRemoveConfirm: frameConfirm, scrUnsubscribe: frameUnsub, scrSort: frameSort, scrSpamMenu: frameSpam,
+	scrQuitConfirm: frameQuit, scrSaveHelp: frameSaveHelp, scrTriage: frameTriage, scrAttFinder: frameAttFinder,
+	scrRuleForm: frameRuleBox, scrRuleFolderPick: frameTree, scrScreener: frameScreener,
 }
 
 // fsmDriver feeds a model keys and the messages its commands produce.
@@ -221,12 +257,15 @@ func (d *fsmDriver) reset() {
 		Paths:        cfg_g.Paths{CacheRoot: d.box.dir, ConfigDir: cfgDir},
 		AccountCache: cachedir.At(d.box.dir),
 		Prefs:        cfg_g.Prefs{Browser: "/nonexistent/browser", Editor: "/nonexistent/editor"},
-		Accounts:     []cfg_acc.AccountConfig{{Name: "fsm", Type: "imap"}},
+		// A writable type: the mock accepts every change, and a screen
+		// that asks before changing (send later) must be reachably open,
+		// which an imap account -- read-only by construction -- refuses.
+		Accounts: []cfg_acc.AccountConfig{{Name: "fsm", Type: "gmail", Username: "s1@fsm.example"}},
 	}
-	d.box.client.Cfg = cfg
+	client := d.box.fresh(cfg)
 	// The folders resolve, so archive, delete and their undo (z) act on the
 	// mock instead of failing before they start.
-	d.m = newTuiModel(d.box.client, "INBOX", &Backend{Folders: stubFolders{
+	d.m = newTuiModel(client, "INBOX", &Backend{Folders: stubFolders{
 		ArchiveFn: fixedFolder("Archive"), TrashFn: fixedFolder("Trash"), SpamFn: fixedFolder("Spam")}})
 	d.m.width, d.m.height = 120, 40
 	d.trail = nil
@@ -365,6 +404,11 @@ func fsmIsolate(t *testing.T) {
 	previousPost := unsubscribePost
 	unsubscribePost = func(string) error { return nil }
 	t.Cleanup(func() { unsubscribePost = previousPost })
+	previousMeeting := extractMeeting
+	extractMeeting = func(context.Context, cfg_g.LLMConfig, llm.MeetingSource) (llm.Meeting, error) {
+		return llm.Meeting{}, llm.ErrNoMeeting
+	}
+	t.Cleanup(func() { extractMeeting = previousMeeting })
 	logger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	t.Cleanup(func() { slog.SetDefault(logger) })
@@ -404,18 +448,52 @@ func guardWorkingTree(t *testing.T) {
 	})
 }
 
+func sortedFSMTargets() []screen {
+	targets := make([]screen, 0, len(fsmPaths))
+	for target := range fsmPaths {
+		targets = append(targets, target)
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i] < targets[j] })
+	return targets
+}
+
 // Every screen in the table is reached by its keys, so the table -- and the
 // random walks that start from it -- describe the program as it is.
 func TestFSM_EveryScreenReachable(t *testing.T) {
 	fsmIsolate(t)
-	box := newFSMMailbox(t)
-	for target, path := range fsmPaths {
-		d := newFSMDriver(t, box)
-		for _, k := range path {
-			d.press(k)
-		}
-		if got := d.m.keyScreen(); got != target {
-			t.Errorf("%s: keys %q reached %s", target, path, got)
+	targets := sortedFSMTargets()
+	type outcome struct {
+		target screen
+		path   []string
+		got    screen
+	}
+	outcomes := make([]outcome, len(targets))
+	workers := min(runtime.NumCPU(), len(targets))
+	jobs := make(chan int, len(targets))
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				target := targets[idx]
+				path := fsmPaths[target]
+				d := newFSMDriver(t, newFSMMailbox(t))
+				for _, k := range path {
+					d.press(k)
+				}
+				outcomes[idx] = outcome{target: target, path: path, got: d.m.keyScreen()}
+			}
+		}()
+	}
+	wg.Wait()
+	for _, o := range outcomes {
+		if o.got != o.target {
+			t.Errorf("%s: keys %q reached %s", o.target, o.path, o.got)
 		}
 	}
 }
@@ -424,7 +502,6 @@ func TestFSM_EveryScreenReachable(t *testing.T) {
 // be in, and nothing panics.
 func TestFSM_RandomWalkFromEveryScreen(t *testing.T) {
 	fsmIsolate(t)
-	box := newFSMMailbox(t)
 	steps := 150
 	if n, err := fmt.Sscan(testenv.Getenv(t, "FERAL_FSM_STEPS"), &steps); n != 1 || err != nil {
 		steps = 150
@@ -433,26 +510,57 @@ func TestFSM_RandomWalkFromEveryScreen(t *testing.T) {
 	if n, _ := fmt.Sscan(testenv.Getenv(t, "FERAL_FSM_SEED"), &seed); n == 1 {
 		t.Logf("seed %d", seed)
 	}
-	rng := rand.New(rand.NewPCG(seed, seed>>1))
+	targets := sortedFSMTargets()
+	type walkResult struct {
+		visited map[screen]int
+		seen    map[string][]string
+	}
+	results := make([]walkResult, len(targets))
+	workers := min(runtime.NumCPU(), len(targets))
+	jobs := make(chan int, len(targets))
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				target := targets[idx]
+				path := fsmPaths[target]
+				rng := rand.New(rand.NewPCG(seed^uint64(idx+1), (seed>>1)^uint64(idx+1)*0x9e3779b97f4a7c15))
+				d := newFSMDriver(t, newFSMMailbox(t))
+				for _, k := range path {
+					d.press(k)
+				}
+				localVisited := map[screen]int{}
+				for i := 0; i < steps; i++ {
+					if d.m.done {
+						d.reset()
+					}
+					if rng.IntN(8) == 0 {
+						d.click(rng)
+					} else {
+						d.press(fsmKeys[rng.IntN(len(fsmKeys))])
+					}
+					localVisited[d.m.keyScreen()]++
+				}
+				results[idx] = walkResult{visited: localVisited, seen: d.seen}
+			}
+		}()
+	}
+	wg.Wait()
+
 	seen := map[string][]string{}
 	visited := map[screen]int{}
-	for target, path := range fsmPaths {
-		d := newFSMDriver(t, box)
-		for _, k := range path {
-			d.press(k)
+	for idx, r := range results {
+		target := targets[idx]
+		for sc, cnt := range r.visited {
+			visited[sc] += cnt
 		}
-		for i := 0; i < steps; i++ {
-			if d.m.done {
-				d.reset()
-			}
-			if rng.IntN(8) == 0 {
-				d.click(rng)
-			} else {
-				d.press(fsmKeys[rng.IntN(len(fsmKeys))])
-			}
-			visited[d.m.keyScreen()]++
-		}
-		for p, trail := range d.seen {
+		for p, trail := range r.seen {
 			if _, ok := seen[p]; !ok {
 				seen[p] = append([]string{"from " + string(target) + ":"}, trail...)
 			}

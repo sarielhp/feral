@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/sarielhp/feral/cache"
-	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
@@ -57,6 +56,14 @@ func (c *client) BackendType() string {
 	return "mbox"
 }
 
+// Capabilities declares the file's shape: one folder, which nothing can
+// move between, and removal is deleting the message from the file (one
+// verified rewrite) rather than moving it to a trash folder the file does
+// not have.
+func (c *client) Capabilities() mailclient.Capabilities {
+	return mailclient.Capabilities{SingleFolder: true, RemoveByDelete: true}
+}
+
 func (c *client) Config() *cfg_g.Config {
 	return c.localCfg
 }
@@ -65,8 +72,11 @@ func (c *client) inboxName() string {
 	return "INBOX"
 }
 
-func (c *client) GetMatchingLabels(_ string) ([]string, error) {
-	return []string{"INBOX"}, nil
+func (c *client) GetMatchingLabels(prefix string) ([]string, error) {
+	if prefix == "" || strings.HasPrefix(strings.ToLower(c.inboxName()), strings.ToLower(prefix)) {
+		return []string{c.inboxName()}, nil
+	}
+	return nil, nil
 }
 
 // GetLabelItems is the one INBOX, counted: every message the file holds, and
@@ -98,13 +108,27 @@ func (c *client) FetchAndDownloadEmails(_ label.Folder, _ string) ([]email.ID, e
 	return IngestMbox(c.mboxPath, c.localCfg.AccountCache, c.dispName)
 }
 
-func (c *client) FetchLatestAccountEmails(limit int) ([]cfg_acc.MessageFolderRef, error) {
-	ids, err := folderindex.IDs(c.localCfg.AccountCache, "INBOX")
+func (c *client) latestInboxIDs(limit int) ([]email.ID, error) {
+	ids, err := IngestMbox(c.mboxPath, c.localCfg.AccountCache, c.dispName)
 	if err != nil {
 		return nil, err
 	}
-	if limit > 0 && len(ids) > limit {
-		ids = ids[:limit]
+	// Mbox files store oldest messages first; newest-first means reversing from the tail.
+	n := len(ids)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := make([]email.ID, n)
+	for i := range n {
+		out[i] = ids[len(ids)-1-i]
+	}
+	return out, nil
+}
+
+func (c *client) FetchLatestAccountEmails(limit int) ([]cfg_acc.MessageFolderRef, error) {
+	ids, err := c.latestInboxIDs(limit)
+	if err != nil {
+		return nil, err
 	}
 	refs := make([]cfg_acc.MessageFolderRef, len(ids))
 	for i, id := range ids {
@@ -113,19 +137,12 @@ func (c *client) FetchLatestAccountEmails(limit int) ([]cfg_acc.MessageFolderRef
 	return refs, nil
 }
 
-// LatestInboxIDs is the INBOX index, which is all an mbox view has.
+// LatestInboxIDs is the INBOX index, newest first.
 func (c *client) LatestInboxIDs(ctx context.Context, limit int) ([]email.ID, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ids, err := folderindex.IDs(c.localCfg.AccountCache, "INBOX")
-	if err != nil {
-		return nil, err
-	}
-	if limit > 0 && len(ids) > limit {
-		ids = ids[:limit]
-	}
-	return ids, nil
+	return c.latestInboxIDs(limit)
 }
 
 func (c *client) GetRawMessageContext(ctx context.Context, msgID email.ID) ([]byte, error) {
@@ -205,7 +222,7 @@ func (c *client) PrefetchMessages(_ []email.ID) error {
 // extractor the viewer uses, so a base64 or quoted-printable body matches on
 // what it says rather than on its encoding.
 func (c *client) SearchEmails(query string, limit int) ([]email.ID, error) {
-	ids, err := folderindex.IDs(c.localCfg.AccountCache, "INBOX")
+	ids, err := IngestMbox(c.mboxPath, c.localCfg.AccountCache, c.dispName)
 	if err != nil {
 		return nil, err
 	}
@@ -292,6 +309,13 @@ func (c *client) MarkAsUnread(_ []email.ID) error {
 	return nil
 }
 
+// SetFlagged is not supported: an mbox file has no flags to set, and
+// unlike read state there is no local-only record a flag could honestly
+// be -- the flag is a server fact every other backend stores there.
+func (c *client) SetFlagged(_ []email.ID, _ bool) error {
+	return fmt.Errorf("mbox: flagging messages is not supported: %w", errors.ErrUnsupported)
+}
+
 func (c *client) MoveToInbox(_ []email.ID, _ label.Folder) error {
 	return mailclient.ErrReadOnlyOperationBlocked
 }
@@ -339,8 +363,10 @@ func (c *client) LearnSpam() error {
 }
 
 // RuleManager stubs
-func (c *client) CheckAndApplyRules(_ []email.ID, _ label.Folder, _ string) ([]email.ID, error) {
-	return nil, nil
+func (c *client) CheckAndApplyRules(ids []email.ID, _ label.Folder, _ string) ([]email.ID, error) {
+	// No rules apply on an mbox: every ID remains in the folder, as the
+	// read-only decorator reports its input unchanged.
+	return ids, nil
 }
 
 func (c *client) ExportRules() error {
@@ -373,4 +399,23 @@ func (c *client) InboxFolder() label.Folder {
 // nothing empties its inbox.
 func (c *client) InboxMessageBefore(context.Context, time.Time) (mailclient.InboxEntry, bool, error) {
 	return mailclient.InboxEntry{}, false, fmt.Errorf("mbox: inbox age: %w", errors.ErrUnsupported)
+}
+
+// ConversationCandidates has no server to ask: an mbox account's cache is
+// the whole file, so there are no candidates beyond it and no error --
+// the caller builds the conversation from the cache alone.
+func (c *client) ConversationCandidates(ctx context.Context, _ email.ID) ([]cfg_acc.MessageFolderRef, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// RecentWith likewise: the cache is the whole file. See
+// ConversationCandidates.
+func (c *client) RecentWith(ctx context.Context, _ string, _ []string, _ time.Time, _ int) ([]cfg_acc.MessageFolderRef, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }

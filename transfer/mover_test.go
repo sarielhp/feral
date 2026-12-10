@@ -128,3 +128,60 @@ func TestMoverCopyOnly(t *testing.T) {
 		t.Errorf("a second Copy = %+v, %d upload(s); want a dedup hit", res, len(dst.UploadedEmails))
 	}
 }
+
+// Cross-account moves must not match a destination message solely because its
+// backend ID happens to equal the source account's ID.
+func TestMoverCrossAccountIDCollisionDoesNotSkip(t *testing.T) {
+	src, dst := moverAccounts(t, nil)
+	destRaw := "Message-ID: <unrelated@example.com>\nDate: Wed, 02 Sep 2026 11:00:00 +0000\nFrom: b@example.com\nSubject: different\n\nbody"
+	if err := msg.Store(dst.Cfg.AccountCache, "m1", []byte(destRaw), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	dst.DownloadedIDs = map[string][]email.ID{"archive/received": {"m1"}}
+	var calls []removal
+	m, err := NewMover(src, dst, label.FromServer("INBOX"), Options{Remove: recordingRemover(&calls, nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := sampleItem(t, src.Cfg.AccountCache)
+	res := m.Move(it)
+	if !res.OK() || res.Existed || len(dst.UploadedEmails) != 1 {
+		t.Fatalf("Move = %+v, uploads=%d; want upload despite matching ID on destination account", res, len(dst.UploadedEmails))
+	}
+}
+
+type emptyIDUploadClient struct {
+	*mailclient.MockMailClient
+}
+
+func (c emptyIDUploadClient) UploadRawEmail(raw []byte, target label.Folder) (email.ID, error) {
+	_, err := c.MockMailClient.UploadRawEmail(raw, target)
+	return "", err
+}
+
+// Failed confirmation must not leave an unconfirmed message in the destination
+// folder cache where a later Move of another matching item could treat it as present.
+func TestMoverFailedConfirmDoesNotCacheDest(t *testing.T) {
+	MaxConfirmRetries = 1
+	ConfirmRetryDelay = time.Millisecond
+	t.Cleanup(func() {
+		MaxConfirmRetries = 5
+		ConfirmRetryDelay = 2 * time.Second
+	})
+
+	src, dst := moverAccounts(t, nil)
+	dst.FailOn = map[string]error{"FetchAndDownloadEmails": errors.New("server glitch")}
+	var calls []removal
+	m, err := NewMover(src, emptyIDUploadClient{dst}, label.FromServer("INBOX"), Options{Remove: recordingRemover(&calls, nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := sampleItem(t, src.Cfg.AccountCache)
+	res := m.Move(it)
+	if res.Failed != StageConfirm {
+		t.Fatalf("Move = %+v; want StageConfirm", res)
+	}
+	if m.dests.For(it.Dest).Contains("", it.Parsed) {
+		t.Errorf("unconfirmed message was cached in destination index")
+	}
+}

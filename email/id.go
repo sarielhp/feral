@@ -26,6 +26,26 @@ func IDs(ss []string) []ID {
 	return out
 }
 
+// DedupeIDs drops repeated IDs, preserving first-seen order. A caller that
+// merges IDs from more than one source -- a virtual/search result set
+// alongside a folder listing, a backend returning the same ID across pages,
+// a batch handed to a chunked backend call -- can hold a duplicate, and
+// each consumer reads it differently: scanned twice by parallel workers, or
+// sent in two chunks whose second refusal (notFound for a message the first
+// already moved or destroyed) keeps a gone message listed everywhere.
+func DedupeIDs(ids []ID) []ID {
+	seen := make(map[ID]bool, len(ids))
+	out := make([]ID, 0, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
 // IDStrings is the reverse of IDs, for an API or a file that takes strings.
 func IDStrings(ids []ID) []string {
 	if ids == nil {

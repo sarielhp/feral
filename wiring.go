@@ -40,6 +40,7 @@ func buildSession(config *cfg_g.Config) *cli.Session {
 			Outbox:   runner.OutboxService{Rep: rep, Out: os.Stdout},
 			Watch:    runner.WatchService{Rep: rep},
 			Snooze:   runner.SnoozeService{Rep: rep},
+			Followup: runner.FollowupService{Rep: rep},
 		},
 	}
 }

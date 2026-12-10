@@ -98,13 +98,18 @@ type composeState struct {
 	subjectForSend    bool
 	replaceSubject    bool // F4: the result overwrites a typed subject
 	SubjectGenerated  bool
-	AttCursor         int
-	Vp                viewport.Model
-	FieldEditing      composeField
-	FieldInput        string
-	DiscardConfirm    bool
-	WarnEmptySend     bool
-	WarnEmptyReason   string
+	// draftingReply is set while Ctrl+R's model request is in flight:
+	// keys are swallowed meanwhile except Esc, which cancels it.
+	draftingReply bool
+	AttCursor     int
+	Vp            viewport.Model
+	FieldEditing  composeField
+	FieldInput    string
+	// FieldCursor is the cursor in FieldInput (from its end) and the last cut.
+	FieldCursor     lineCursor
+	DiscardConfirm  bool
+	WarnEmptySend   bool
+	WarnEmptyReason string
 	// SendConfirm asks before a clicked Send goes out; the y key needs no
 	// question, a stray click does.
 	SendConfirm       bool
@@ -205,7 +210,7 @@ func replyModeForKey(key string) replyMode {
 // no posts (email.ListReplyAddress).
 func replyAddressing(origMsg *mail.Message, authored bool, mode replyMode, own map[string]bool) (string, []string, error) {
 	if mode != replyToList {
-		to, cc := replyRecipients(origMsg, authored, mode == replyToAll, own)
+		to, cc := email.ReplyRecipients(origMsg, own, mode == replyToAll, authored)
 		return to, cc, nil
 	}
 	to, err := email.ListReplyAddress(origMsg.Header)
@@ -309,32 +314,6 @@ func (m *tuiModel) replyCmd(targetID email.ID, mode replyMode) tea.Cmd {
 	initialState.InitialTemplate = templateContent
 
 	return m.openEditorCmd(tempPath, initialState, false)
-}
-
-// replyRecipients returns the To and Cc a reply should carry. A reply to the
-// user's own mail -- authored, read from a Sent folder -- addresses the people
-// it was sent to; any other reply addresses the sender, falling back through
-// Reply-To. A group reply to the user's own mail takes the original Cc, minus
-// the user's own addresses; a group reply to received mail takes the original's
-// other recipients, minus the user's own addresses and the new To.
-func replyRecipients(origMsg *mail.Message, authored, groupReply bool, own map[string]bool) (string, []string) {
-	to := ""
-	if authored {
-		to = strings.TrimSpace(origMsg.Header.Get("To"))
-	}
-	if to == "" {
-		to = strings.TrimSpace(origMsg.Header.Get("Reply-To"))
-		if to == "" {
-			to = strings.TrimSpace(origMsg.Header.Get("From"))
-		}
-	}
-	if !groupReply {
-		return to, nil
-	}
-	if authored {
-		return to, email.BuildAuthoredReplyCC(origMsg, own)
-	}
-	return to, email.BuildGroupReplyCC(origMsg, to, own)
 }
 
 // isAuthoredMessage reports whether id names a message read from a folder the
@@ -650,7 +629,14 @@ func formatFromHeader(acc cfg_acc.AccountConfig, cfg *cfg_g.Config) string {
 }
 
 func (m *tuiModel) buildComposeRFC822() ([]byte, error) {
-	built, err := m.composeBuiltMessage()
+	return m.buildComposeRFC822At(time.Time{})
+}
+
+// buildComposeRFC822At is buildComposeRFC822 with the message dated at
+// date: a message queued to send later is dated when it is due, as
+// `msg send --at` dates the message it builds, not when it was written.
+func (m *tuiModel) buildComposeRFC822At(date time.Time) ([]byte, error) {
+	built, err := m.composeBuiltMessageAt(date)
 	if err != nil {
 		return nil, err
 	}
@@ -697,6 +683,12 @@ func (m *tuiModel) buildDraftRFC822() ([]byte, error) {
 // composeBuiltMessage is the session's message split into routing headers and
 // entity, before any protection is applied.
 func (m *tuiModel) composeBuiltMessage() (email.BuiltMessage, error) {
+	return m.composeBuiltMessageAt(time.Time{})
+}
+
+// composeBuiltMessageAt is composeBuiltMessage with the message dated at
+// date; a zero date stamps it at build time, as an immediate send does.
+func (m *tuiModel) composeBuiltMessageAt(date time.Time) (email.BuiltMessage, error) {
 	if m.compose == nil {
 		return email.BuiltMessage{}, fmt.Errorf("no compose session in progress")
 	}
@@ -713,6 +705,7 @@ func (m *tuiModel) composeBuiltMessage() (email.BuiltMessage, error) {
 		References:  m.compose.References,
 		Body:        m.compose.Body,
 		Attachments: m.compose.Attachments,
+		Date:        date,
 	}
 
 	return comp.Build()

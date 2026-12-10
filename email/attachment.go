@@ -11,6 +11,7 @@ import (
 	"net/mail"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Attachment is one decoded MIME attachment: its sanitized filename, media type
@@ -46,23 +47,56 @@ func ExtractAttachments(data []byte) ([]Attachment, error) {
 // filename is shown verbatim in TUI attachment lists and badges, so a name
 // like "evil\x1b[2Jname.txt" could manipulate the terminal display purely
 // through its own bytes, independent of the path-traversal confinement
-// above.
+// above. SanitizeLine runs before the basename rules, so a control hiding
+// in a path component or an escape sequence spanning one cannot survive
+// the cut either; explicit bidi controls, which would reorder how the
+// name and its extension read, go the same way.
+//
+// The result is cut to a filesystem component limit (255 bytes) on a rune
+// boundary, keeping the extension the opener routes on: a sender's name
+// beyond the limit would otherwise fail every save and open path with
+// ENAMETOOLONG.
 func SanitizeFilename(name string) string {
-	name = strings.TrimSpace(name)
+	name = SanitizeLine(strings.TrimSpace(name))
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = filepath.Base(filepath.Clean("/" + name))
-	name = StripEscapeSequences(name)
 	switch name {
 	case "", ".", "..", "/":
 		return "attachment"
 	}
-	return name
+	return truncateFilenameToLimit(name)
+}
+
+// maxFilenameBytes is the component limit the truncated name must fit.
+const maxFilenameBytes = 255
+
+// truncateFilenameToLimit cuts name to at most maxFilenameBytes bytes,
+// never inside a rune, keeping its extension when one fits beside it.
+func truncateFilenameToLimit(name string) string {
+	if len(name) <= maxFilenameBytes {
+		return name
+	}
+	ext := filepath.Ext(name)
+	if len(ext) >= len(name) || len(ext) >= maxFilenameBytes {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(name, ext)
+	budget := maxFilenameBytes - len(ext)
+	cut := 0
+	for cut < len(stem) {
+		_, size := utf8.DecodeRuneInString(stem[cut:])
+		if cut+size > budget {
+			break
+		}
+		cut += size
+	}
+	return stem[:cut] + ext
 }
 
 func resolveAttachmentFilename(header mail.Header, mediaType string, params map[string]string) string {
 	filename := ""
 	if cdHeader := header.Get("Content-Disposition"); cdHeader != "" {
-		if cdType, cdParams, err := mime.ParseMediaType(cdHeader); err == nil {
+		if cdType, cdParams, err := parseMediaType(cdHeader); err == nil {
 			if cdType == "attachment" || cdType == "inline" {
 				filename = cdParams["filename"]
 			}
@@ -77,11 +111,9 @@ func resolveAttachmentFilename(header mail.Header, mediaType string, params map[
 	if filename == "" {
 		return ""
 	}
-	dec := new(mime.WordDecoder)
-	if decoded, err := dec.DecodeHeader(filename); err == nil {
-		filename = decoded
-	}
-	return SanitizeFilename(filename)
+	// Encoded words in a file name are not standard (RFC 2231 is), but common;
+	// decoded in any charset, as a header is.
+	return SanitizeFilename(DecodeHeader(nil, filename))
 }
 
 // decodeAttachmentData decodes an attachment part's body per its
@@ -96,27 +128,38 @@ func resolveAttachmentFilename(header mail.Header, mediaType string, params map[
 // decode failure: extractMultipartAttachments skips the one bad part and
 // keeps the rest (extractAttachmentsFromMsg's `if err == nil` in its loop),
 // rather than presenting corrupted content as if it were real.
+const maxAttachmentBytes = 100 * 1024 * 1024 // 100MB ceiling per decoded/raw attachment
+
 func decodeAttachmentData(body io.Reader, cte string) ([]byte, error) {
-	data, err := io.ReadAll(body)
+	data, err := io.ReadAll(io.LimitReader(body, maxAttachmentBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxAttachmentBytes {
+		return nil, fmt.Errorf("attachment exceeds maximum size (%d bytes)", maxAttachmentBytes)
 	}
 	switch cte {
 	case "base64":
 		decoder := base64.NewDecoder(base64.StdEncoding, bytes.NewReader(data))
-		if decodedData, err := io.ReadAll(decoder); err == nil {
+		if decodedData, err := io.ReadAll(io.LimitReader(decoder, maxAttachmentBytes+1)); err == nil && len(decodedData) <= maxAttachmentBytes {
 			return decodedData, nil
 		}
 		lenient := base64.NewDecoder(base64.RawStdEncoding, bytes.NewReader(bytes.ReplaceAll(data, []byte("\r\n"), []byte(""))))
-		lData, lErr := io.ReadAll(lenient)
+		lData, lErr := io.ReadAll(io.LimitReader(lenient, maxAttachmentBytes+1))
 		if lErr == nil {
+			if len(lData) > maxAttachmentBytes {
+				return nil, fmt.Errorf("decoded attachment exceeds maximum size (%d bytes)", maxAttachmentBytes)
+			}
 			return lData, nil
 		}
 		return nil, fmt.Errorf("decoding base64 attachment: %w", lErr)
 	case "quoted-printable":
 		decoder := quotedprintable.NewReader(bytes.NewReader(data))
-		decodedData, qpErr := io.ReadAll(decoder)
+		decodedData, qpErr := io.ReadAll(io.LimitReader(decoder, maxAttachmentBytes+1))
 		if qpErr == nil {
+			if len(decodedData) > maxAttachmentBytes {
+				return nil, fmt.Errorf("decoded attachment exceeds maximum size (%d bytes)", maxAttachmentBytes)
+			}
 			return decodedData, nil
 		}
 		return nil, fmt.Errorf("decoding quoted-printable attachment: %w", qpErr)
@@ -153,7 +196,7 @@ func extractMultipartAttachments(body io.Reader, boundary string, depth int) []A
 }
 
 func extractAttachmentsFromMsg(header mail.Header, body io.Reader, depth int) ([]Attachment, error) {
-	mediaType, params, _ := mime.ParseMediaType(header.Get("Content-Type"))
+	mediaType, params, _ := parseMediaType(header.Get("Content-Type"))
 	filename := resolveAttachmentFilename(header, mediaType, params)
 	if filename != "" {
 		cte := strings.ToLower(header.Get("Content-Transfer-Encoding"))

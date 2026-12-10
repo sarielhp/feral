@@ -78,9 +78,20 @@ type Deps struct {
 	// whether or not the poll itself succeeded: an unreachable account must
 	// not keep another account's snoozed mail hidden.
 	Wake func(ctx context.Context, now time.Time) error
+	// FollowUp checks the follow-up reminders due at now (`msg followup`):
+	// it settles those a reply has answered and surfaces those nobody
+	// answered, which the runner announces once per account. Nil skips
+	// it. Unlike Wake it also runs under --read-only and --dry-run:
+	// checking is a read, so the checker's reads happen but it changes
+	// neither the record nor the awaiting view.
+	FollowUp func(ctx context.Context, now time.Time) error
 	// Archive files the new mail of a muted thread out of the inbox
 	// (archiveMuted). Nil leaves muted threads' mail in the inbox, announced.
 	Archive Archiver
+	// Screen files new mail from a sender feral does not know out of the
+	// inbox into the account's Screener folder (screenNewSenders). Nil
+	// leaves such mail in the inbox, announced.
+	Screen Screener
 
 	// Notifier overrides the desktop notifier. Nil means notify-send, unless
 	// Options.NoNotify was set, in which case alerts are logged.
@@ -98,6 +109,9 @@ type Deps struct {
 	clients *clientCache
 	// relays remembers which relay accounts have been announced; Run sets it.
 	relays *relayTracker
+	// screenTracker remembers which screening refusals this run has
+	// already reported; Run sets it.
+	screenTracker *screenTracker
 }
 
 // clientCache keeps one client per account across polls, so a poll costs
@@ -166,10 +180,13 @@ func Run(ctx context.Context, deps Deps, opts Options) error {
 	}
 
 	if deps.Alert == nil && !opts.NoNotify {
-		deps.Alert = notifySendAlert
+		deps.Alert = func(title, body string) error {
+			return notifySendAlert(ctx, title, body)
+		}
 	}
 	deps.clients = &clientCache{clients: map[string]mailclient.Reader{}}
 	deps.relays = &relayTracker{alerted: map[string]time.Time{}}
+	deps.screenTracker = &screenTracker{warned: map[string]bool{}}
 	accounts, err := watchedAccounts(deps.Config, opts.Account)
 	if err != nil {
 		return err
@@ -182,19 +199,20 @@ func Run(ctx context.Context, deps Deps, opts Options) error {
 		cycleOpts, cycleNotifier := opts, notifier
 		if quiet {
 			cycleOpts.OnMail, cycleNotifier = "", recordOnly{rep}
-			quiet = false
 		}
 		wakeSnoozed(ctx, deps, rep, now)
+		checkFollowUps(ctx, deps, rep, now)
 		err := pollOnce(ctx, deps, cycleOpts, rep, cycleNotifier, accounts, now)
 		if ctx.Err() != nil {
 			return nil
 		}
+		flushOutbox(deps, opts, rep)
 		if err != nil {
 			rep.Warnf("watch: %v", err)
 			wait = backoff(wait)
 		} else {
+			quiet = false
 			wait = opts.Interval
-			flushOutbox(deps, opts, rep)
 		}
 		if !sleep(ctx, wait) {
 			return nil
@@ -276,6 +294,7 @@ func checkAccount(ctx context.Context, deps Deps, opts Options, rep report.Repor
 	since := state.Accounts[account.Name].LastChecked.Add(-staleGrace)
 	arrivals := newMessages(ctx, rep, account, client, state.Unseen(account.Name, ids), since)
 	arrivals = deps.archiveMuted(ctx, rep, account, arrivals)
+	arrivals = deps.screenNewSenders(ctx, rep, notifier, account, arrivals)
 	if len(arrivals) > 0 && ctx.Err() == nil {
 		deliver(ctx, opts, rep, notifier, notificationsOf(account, arrivals))
 	}
@@ -399,6 +418,23 @@ func wakeSnoozed(ctx context.Context, deps Deps, rep report.Reporter, now func()
 	}
 	if err := deps.Wake(ctx, now()); err != nil {
 		rep.Warnf("watch: snoozed messages: %v", err)
+	}
+}
+
+// checkFollowUps settles and surfaces the follow-up reminders that are
+// due, before the poll, as wakeSnoozed does for snoozed mail.
+//
+// Unlike waking, it runs under --read-only and --dry-run too: checking
+// whether a reply arrived is a read (the server candidates and the
+// cache), and the runner's checker changes neither the record nor the
+// awaiting view while either flag holds, so the poll after the flag is
+// lifted surfaces what is still unanswered.
+func checkFollowUps(ctx context.Context, deps Deps, rep report.Reporter, now func() time.Time) {
+	if deps.FollowUp == nil || ctx.Err() != nil {
+		return
+	}
+	if err := deps.FollowUp(ctx, now()); err != nil {
+		rep.Warnf("watch: follow-up reminders: %v", err)
 	}
 }
 

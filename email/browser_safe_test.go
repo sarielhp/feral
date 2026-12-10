@@ -16,6 +16,8 @@ func TestForBrowser(t *testing.T) {
 		{"no doctype", "<html><body><p>hi</p><script>alert(1)</script></body></html>"},
 		{"fragment", "<p>Just a fragment</p>"},
 		{"meta refresh", `<html><head><META HTTP-EQUIV="Refresh" content="0;url=https://t.example/opened"></head><body>x</body></html>`},
+		{"meta refresh entity bypass", `<html><head><meta http-equiv="&#114;efresh" content="0;url=https://t.example/opened"></head><body>x</body></html>`},
+		{"meta refresh quoted angle bracket", `<html><head><meta name="a>b" http-equiv="refresh" content="0;url=https://t.example/opened"></head><body>x</body></html>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := ForBrowser(tc.in)

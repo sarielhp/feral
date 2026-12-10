@@ -471,9 +471,9 @@ func parseAddressList(dec *mime.WordDecoder, hdr string) []string {
 	if strings.TrimSpace(hdr) == "" {
 		return nil
 	}
-	addrs, err := mail.ParseAddressList(hdr)
+	addrs, err := email.ParseAddresses(hdr)
 	if err != nil {
-		parts := strings.Split(hdr, ",")
+		parts := email.SplitAddressList(hdr)
 		var out []string
 		for _, p := range parts {
 			if trimmed := strings.TrimSpace(p); trimmed != "" {

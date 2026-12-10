@@ -10,6 +10,7 @@ import (
 
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/folderindex"
+	"github.com/sarielhp/feral/mailclient"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -49,7 +50,7 @@ func (m *tuiModel) kIndexOpenDetail(_ tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.vp.Height = h
 		}
 		m.vp.SetContent("")
-		m.detailH = ""
+		m.clearDetailHeaders()
 		m.detailCrypto = nil
 		m.detail = "(Loading message...)"
 		cmds = append(cmds, m.loadDetailCmd(m.selectedID))
@@ -59,7 +60,7 @@ func (m *tuiModel) kIndexOpenDetail(_ tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) markAsReadCmd(msgID email.ID) tea.Cmd {
-	if m.isReadOnly() || m.client == nil || m.client.Config() == nil {
+	if m.messageRefusesChanges(msgID) || m.client == nil || m.client.Config() == nil {
 		return nil
 	}
 	plan := m.planAction([]email.ID{msgID}, m.currentF)
@@ -67,6 +68,9 @@ func (m *tuiModel) markAsReadCmd(msgID email.ID) tea.Cmd {
 		client, err := m.targetClient(plan, msgID)
 		if err != nil {
 			slog.Error("markAsReadCmd: cannot resolve account", slog.String("msgID", string(msgID)), slog.Any("error", err))
+			return nil
+		}
+		if mailclient.Refuses(client) {
 			return nil
 		}
 		account := client.Config().AccountCache
@@ -85,7 +89,7 @@ func (m *tuiModel) markAsReadCmd(msgID email.ID) tea.Cmd {
 // markAsUnreadCmd clears the message's read state on the server and in the
 // local cache, so it reads as new again.
 func (m *tuiModel) markAsUnreadCmd(msgID email.ID) tea.Cmd {
-	if m.isReadOnly() || m.client == nil || m.client.Config() == nil {
+	if m.messageRefusesChanges(msgID) || m.client == nil || m.client.Config() == nil {
 		return nil
 	}
 	plan := m.planAction([]email.ID{msgID}, m.currentF)
@@ -93,6 +97,9 @@ func (m *tuiModel) markAsUnreadCmd(msgID email.ID) tea.Cmd {
 		client, err := m.targetClient(plan, msgID)
 		if err != nil {
 			slog.Error("markAsUnreadCmd: cannot resolve account", slog.String("msgID", string(msgID)), slog.Any("error", err))
+			return nil
+		}
+		if mailclient.Refuses(client) {
 			return nil
 		}
 		account := client.Config().AccountCache
@@ -113,9 +120,11 @@ func (m *tuiModel) toggleReadCurrentEmail() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.isReadOnly() {
-		m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-		m.showError = true
-		return m, nil
+		verb := "mark read"
+		if em := m.findEmailByID(targetID); em != nil && em.IsRead {
+			verb = "mark unread"
+		}
+		return m, m.showReadOnlyWould(verb, 1, "")
 	}
 	wasRead := m.isRead[targetID]
 	for i := range m.emails {
@@ -137,9 +146,13 @@ func (m *tuiModel) toggleReadCurrentEmail() (tea.Model, tea.Cmd) {
 // left out, so the count is what changed and no backend is asked to redo work.
 func (m *tuiModel) markFolderRead() (tea.Model, tea.Cmd) {
 	if m.isReadOnly() {
-		m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-		m.showError = true
-		return m, nil
+		count := 0
+		for i := range m.emails {
+			if !m.emails[i].IsRead {
+				count++
+			}
+		}
+		return m, m.showReadOnlyWould("mark read", count, "")
 	}
 	ids := make([]email.ID, 0, len(m.emails))
 	for i := range m.emails {
@@ -171,9 +184,10 @@ func (m *tuiModel) kIndexActions(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m.runKeyAction(groupList, k)
 }
 
-// openMenu opens the menu on its first item.
+// openMenu opens the menu bar on its first menu and first item.
 func (m *tuiModel) openMenu() (tea.Model, tea.Cmd) {
 	m.menuOpen = true
+	m.menuIndex = 0
 	m.menuCursor = 0
 	return m, nil
 }
@@ -302,33 +316,42 @@ func (m *tuiModel) currentEmailID() email.ID {
 }
 
 // beginEmailAction resolves the current email and refuses to act in read-only
-// mode, reporting the simulated refusal. ok is false when there is nothing to
-// act on or the session forbids it.
-func (m *tuiModel) beginEmailAction() (email.ID, bool) {
+// mode, reporting what the verb would have done. ok is false when there is
+// nothing to act on or the session forbids it.
+func (m *tuiModel) beginEmailAction(verb string) (email.ID, bool) {
 	targetID := m.currentEmailID()
 	if targetID == "" {
 		return "", false
 	}
-	if m.refuseReadOnly() {
+	if m.messageRefusesChanges(targetID) {
+		m.showReadOnlyWould(verb, 1, "")
+		return "", false
+	}
+	if m.refuseReadOnly(verb, 1, "") {
 		return "", false
 	}
 	return targetID, true
 }
 
-// refuseReadOnly says so and reports true under --read-only, for an action
-// that would change the server or record a change that did not happen.
-func (m *tuiModel) refuseReadOnly() bool {
+// refuseReadOnly reports the would-have-happened notice and reports true
+// under --read-only, for an action that would change the server or record
+// a change that did not happen.
+func (m *tuiModel) refuseReadOnly(verb string, count int, dest string) bool {
 	if !m.isReadOnly() {
 		return false
 	}
-	m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-	m.showError = true
+	m.showReadOnlyWould(verb, count, dest)
 	return true
 }
 
 // stageEmailRemoval ghosts a message for an action that moves it out of the
 // folder: it expands the thread, drops the row and marks it pending.
 func (m *tuiModel) stageEmailRemoval(targetID email.ID, pending pendingOpType) {
+	if m.triageOpen {
+		// The message triage is showing is leaving; its done message
+		// advances triage to the next one (tui_triage.go).
+		m.triagePendingID = targetID
+	}
 	m.expandWholeThreadForEmail(targetID)
 	m.removeEmailByID(targetID)
 	m.addPending(targetID, pending)
@@ -342,10 +365,16 @@ func (m *tuiModel) removeCurrentEmail(pending pendingOpType, cmd func(email.ID, 
 	if m.refuseInSearchView() {
 		return m, nil
 	}
-	targetID, ok := m.beginEmailAction()
+	targetID, ok := m.beginEmailAction(pendingVerb(pending))
 	if !ok {
 		return m, nil
 	}
+	return m.removeEmail(targetID, pending, cmd)
+}
+
+// removeEmail ghosts targetID and returns the command that moves it out of
+// the folder; the caller has already refused what must be refused.
+func (m *tuiModel) removeEmail(targetID email.ID, pending pendingOpType, cmd func(email.ID, actionPlan) tea.Cmd) (tea.Model, tea.Cmd) {
 	// The plan is taken before the row goes: afterwards nothing says which
 	// account a unified-inbox message belongs to.
 	plan := m.planAction([]email.ID{targetID}, m.currentF)
@@ -359,10 +388,16 @@ func (m *tuiModel) archiveCurrentEmail() (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) spamCurrentEmail() (tea.Model, tea.Cmd) {
-	targetID, ok := m.beginEmailAction()
+	targetID, ok := m.beginEmailAction("mark as spam")
 	if !ok {
 		return m, nil
 	}
+	return m.spamEmail(targetID)
+}
+
+// spamEmail marks targetID as spam, with the short undo banner; the caller
+// has already refused what must be refused.
+func (m *tuiModel) spamEmail(targetID email.ID) (tea.Model, tea.Cmd) {
 	m.lastSpammedID = targetID
 	m.lastSpammedTime = time.Now()
 	m.undoSpamBanner = "Marked as spam. Undo spam marking by pressing '" + m.keyHint(groupList, actUnspam) + "' (3s)"
@@ -394,10 +429,11 @@ func (m *tuiModel) unspamEmailByID(targetID email.ID) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.isReadOnly() {
-		m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-		m.showError = true
-		return m, nil
+		return m, m.showReadOnlyWould("unspam", 1, "")
 	}
+	// The plan is taken before the row goes, as every other action's is:
+	// afterwards nothing says which account a unified-inbox message is in.
+	plan := m.planAction([]email.ID{targetID}, m.currentF)
 	if !strings.EqualFold(m.currentF, "inbox") {
 		m.expandWholeThreadForEmail(targetID)
 		m.removeEmailByID(targetID)
@@ -408,7 +444,7 @@ func (m *tuiModel) unspamEmailByID(targetID email.ID) (tea.Model, tea.Cmd) {
 	m.showList()
 	m.showLoad = loadUnspamming
 	m.loadEscNoted = false
-	return m, m.cmdUnspam(targetID)
+	return m, m.cmdUnspam(targetID, plan)
 }
 
 func (m *tuiModel) deleteCurrentEmail() (tea.Model, tea.Cmd) {
@@ -524,7 +560,7 @@ func (m *tuiModel) navigateDetailEmail(delta int) (tea.Model, tea.Cmd) {
 	}
 	m.vp.GotoTop()
 	m.vp.SetContent("")
-	m.detailH = ""
+	m.clearDetailHeaders()
 	m.detailCrypto = nil
 	m.detail = "(Loading message...)"
 	cmds = append(cmds, m.loadDetailCmd(m.selectedID))
@@ -607,10 +643,11 @@ func (m *tuiModel) saveEmailToFolder(targetID email.ID, srcFolder, destFolder st
 	if targetID == "" || destFolder == "" {
 		return m, nil
 	}
-	if m.isReadOnly() {
-		m.err = fmt.Errorf("🔒 Read-Only Mode: Action simulated (no server changes)")
-		m.showError = true
-		return m, nil
+	// The row's own account decides, not the active one: in the
+	// unified inbox a writable active account must not copy a
+	// read-only account's message through its own client.
+	if m.messageRefusesChanges(targetID) {
+		return m, m.showReadOnlyWould("copy", 1, destFolder)
 	}
 	if m.client == nil {
 		m.err = fmt.Errorf("mail client not configured")
@@ -626,9 +663,16 @@ func (m *tuiModel) saveEmailToFolder(targetID email.ID, srcFolder, destFolder st
 	m.saveStatus = fmt.Sprintf("Saving to %s...", destFolder)
 	m.saveStatusTime = time.Now()
 
-	client := m.client
+	plan := m.planAction([]email.ID{targetID}, m.currentF)
 	return m, func() tea.Msg {
-		err := client.CopyEmail([]email.ID{targetID}, label.FromServer(srcFolder), label.FromServer(destFolder))
+		client, err := m.targetClient(plan, targetID)
+		if err != nil {
+			return saveEmailDoneMsg{id: targetID, folder: destFolder, err: err}
+		}
+		if mailclient.Refuses(client) {
+			return saveEmailDoneMsg{id: targetID, folder: destFolder, err: readOnlyWould("copy", 1, destFolder)}
+		}
+		err = client.CopyEmail([]email.ID{targetID}, label.FromServer(srcFolder), label.FromServer(destFolder))
 		return saveEmailDoneMsg{id: targetID, folder: destFolder, err: err}
 	}
 }
