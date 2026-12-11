@@ -30,6 +30,7 @@ func InitTuiWithClient(cfg *cfg_g.Config, client mailclient.MailClient, labelPre
 	model := newTuiModel(client, labelPrefix, bk)
 	model.cfg = cfg
 	model.keyMap = keys
+	model.loadListViewState()
 	model.rep = report.Or(rep)
 	if initialNotice != "" {
 		model.err = errors.New(initialNotice)
@@ -100,6 +101,7 @@ func InitTuiCompose(cfg *cfg_g.Config, client mailclient.MailClient, opts Compos
 	model.cfg = cfg
 	model.rep = report.Or(rep)
 	model.keyMap = keys
+	model.loadListViewState()
 	model.standaloneCompose = true
 	model.composeOpts = opts
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())

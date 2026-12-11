@@ -51,9 +51,9 @@ func (m *tuiModel) beginSnooze() (tea.Model, tea.Cmd) {
 	if m.isDryRun() && m.currentEmailID() != "" {
 		return m, m.showReadOnlyWould("snooze", 1, "")
 	}
-	id, ok := m.beginEmailAction("snooze")
+	id, ok, cmd := m.beginEmailAction("snooze")
 	if !ok {
-		return m, nil
+		return m, cmd
 	}
 	target := &snoozeTarget{id: id, plan: m.planAction([]email.ID{id}, m.currentF)}
 	if em := m.findEmailByID(id); em != nil {

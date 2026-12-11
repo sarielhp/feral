@@ -75,6 +75,7 @@ const (
 	scrRuleForm        screen = "rule-form"
 	scrRuleFolderPick  screen = "rule-folder-pick"
 	scrScreener        screen = "screener"
+	scrViewEditor      screen = "view-editor"
 )
 
 // keyScreen is the screen the next key goes to: the top open layer.
@@ -158,6 +159,11 @@ func (m *tuiModel) flagProblems() []string {
 	add((m.movePickerLoading || m.movePickerHighlight >= 0 || len(m.moveCandidates) > 0 || len(m.moveUnavailable) > 0) && !m.inMovePrompt,
 		"a move folder picker is kept with no move prompt open")
 	add(m.movePickerHighlight < -1, "the move picker highlight is below none")
+	add(m.viewEditor != nil && (m.viewEditor.cursor < 0 || m.viewEditor.cursor >= len(viewEditorKinds)),
+		"the view editor cursor is outside its columns")
+	add(m.viewEditor != nil && m.viewEditor.name == "", "the view editor is open with no view")
+	add(m.viewEditor != nil && m.viewEditor.prompt != viewEditorPromptNone && m.viewEditor.confirm != viewEditorConfirmNone,
+		"the view editor has a prompt and a confirmation open at once")
 	return out
 }
 

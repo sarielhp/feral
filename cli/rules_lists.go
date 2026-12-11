@@ -159,7 +159,7 @@ func remoteCmd(session *Session, name, path string) clihelp.Command {
 		LongDescription: "Manage remote Gmail server-side filters and forwarding rules.\n\n" +
 			"Remote filters are server-side mail rules enforced directly on incoming messages by the mail provider (e.g. Gmail) before feral ever connects. In feral, filters and rules share the same conceptual model:\n\n" +
 			"  1. Define rules locally in config.json using 'rule add' or 'rule add-title'.\n" +
-			"  2. Export rules to the server as remote filters using 'rule push' (or 'rule export'). This translates local rules into server filters (auto-labeling, archiving, or forwarding) and marks them as exported.\n" +
+			"  2. Export rules to the server as remote filters using 'rule push' (or 'rule export'). This translates local rules into server filters (auto-labeling, archiving, or forwarding) and marks them as exported. Mailing-list rules are skipped: feral applies them itself and says so once.\n" +
 			"  3. If a remote filter already exists with a different action, overwrite it with 'rule push --force'.\n" +
 			"  4. Inspect active server-side filters with 'rule remote list'.\n" +
 			"  5. Delete an active server filter and its matching local rule with 'rule remote rm'.",

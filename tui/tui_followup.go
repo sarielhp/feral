@@ -48,9 +48,9 @@ func (m *tuiModel) beginFollowup() (tea.Model, tea.Cmd) {
 	if m.isDryRun() && m.currentEmailID() != "" {
 		return m, m.showReadOnlyWould("set a follow-up reminder for", 1, "")
 	}
-	id, ok := m.beginEmailAction("set a follow-up reminder for")
+	id, ok, cmd := m.beginEmailAction("set a follow-up reminder for")
 	if !ok {
-		return m, nil
+		return m, cmd
 	}
 	em := m.findEmailByID(id)
 	if em == nil {

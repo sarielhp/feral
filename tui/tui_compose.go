@@ -9,7 +9,6 @@ import (
 	"net/mail"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strings"
 	"time"
@@ -44,6 +43,9 @@ type ComposeOptions struct {
 	// DraftPath resumes a locally saved draft: the review screen opens on its
 	// contents and later saves overwrite the same file.
 	DraftPath string
+	// From is the From header to open with, when the caller chose one (a
+	// reply's --from or send-as), instead of the account's primary.
+	From string
 }
 
 type composeField int
@@ -256,8 +258,10 @@ func (m *tuiModel) replyCmd(targetID email.ID, mode replyMode) tea.Cmd {
 		}
 	}
 
-	activeAcc, activeIdx := m.resolveActiveAccount()
-	fromHeader := formatFromHeader(activeAcc, cfg)
+	_, activeIdx := m.resolveActiveAccount()
+	// A reply goes out as the send-as address the original was sent to,
+	// when the sending account (or the original's) has one for it.
+	activeAcc, activeIdx, fromHeader := m.sendAsReplyFrom(origMsg.Header, activeIdx, origClient)
 
 	// A reply to the user's own mail -- a message read from a Sent folder --
 	// goes to the people it was sent to, not back to the user.
@@ -344,7 +348,7 @@ func (m *tuiModel) initStandaloneComposeCmd() tea.Cmd {
 	if cfg == nil {
 		cfg = m.cfg
 	}
-	fromHeader := formatFromHeader(activeAcc, cfg)
+	fromHeader := m.standaloneFrom(activeAcc, cfg)
 
 	initialState := &composeState{
 		OriginalID:   m.composeOpts.OriginalID,
@@ -407,7 +411,7 @@ func (m *tuiModel) resumeDraftCmd(path string) tea.Cmd {
 	state := &composeState{
 		AccountIndex: activeIdx,
 		AccountName:  activeAcc.Name,
-		From:         formatFromHeader(activeAcc, cfg),
+		From:         resumedDraftFrom(cm.From, activeAcc, cfg),
 		To:           cm.To,
 		Cc:           cm.Cc,
 		Bcc:          cm.Bcc,
@@ -436,18 +440,20 @@ func (m *tuiModel) resumeDraftCmd(path string) tea.Cmd {
 }
 
 // accountForSender finds the configured account whose address is in from,
-// so a resumed draft is sent from the account it was written from.
+// so a resumed draft is sent from the account it was written from. A
+// send-as address names its account as the primary and the
+// login username do.
 func (m *tuiModel) accountForSender(from string) (int, bool) {
-	addr, err := mail.ParseAddress(from)
+	addr, err := email.ParseAddress(from)
 	if err != nil {
 		return 0, false
 	}
 	for i, acc := range m.getAccounts() {
-		if acc.Username != "" && strings.EqualFold(acc.Username, addr.Address) {
-			return i, true
-		}
-		if acc.UserEmail != "" && strings.EqualFold(acc.UserEmail, addr.Address) {
-			return i, true
+		candidates := append(acc.FromAddresses(), acc.Username)
+		for _, cand := range candidates {
+			if strings.EqualFold(cand, addr.Address) {
+				return i, true
+			}
 		}
 	}
 	return 0, false
@@ -606,26 +612,7 @@ func (m *tuiModel) resolveActiveAccount() (cfg_acc.AccountConfig, int) {
 }
 
 func formatFromHeader(acc cfg_acc.AccountConfig, cfg *cfg_g.Config) string {
-	fullName := acc.GetSenderName()
-	if fullName == "" {
-		currUser, err := user.Current()
-		if err == nil && currUser.Name != "" {
-			fullName = currUser.Name
-		}
-	}
-
-	emailAddr := acc.GetSendAddress()
-	if emailAddr == "" && cfg != nil {
-		emailAddr = cfg.Username
-	}
-
-	if emailAddr != "" {
-		if fullName != "" {
-			return fmt.Sprintf("%s <%s>", fullName, emailAddr)
-		}
-		return emailAddr
-	}
-	return ""
+	return formatFromHeaderFor(cfg, acc.GetSenderName(), acc.GetSendAddress())
 }
 
 func (m *tuiModel) buildComposeRFC822() ([]byte, error) {

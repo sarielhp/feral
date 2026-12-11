@@ -43,7 +43,7 @@ func (m *tuiModel) clickTree(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 // clickBase acts on the index or the reader: a top-bar menu tab, an open
 // menu row, a message row, or else a link.
 func (m *tuiModel) clickBase(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	for i := range topMenus() {
+	for i := range m.topMenus() {
 		if zone.Get(menuZoneID(i)).InBounds(msg) {
 			if m.menuOpen && m.menuIndex == i {
 				m.menuOpen = false

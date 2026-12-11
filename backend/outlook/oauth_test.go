@@ -745,3 +745,34 @@ func TestOAuthTransport_RoundTrip_HostValidation(t *testing.T) {
 // regression tests (TestLegacyTokenFileName_UsesLegacySanitizer,
 // TestGetTokenPath_MigratesHashedTokenForward,
 // TestTokenSource_LegacyFallback_SpecialCharacterAccountName).
+
+// TestTokenSource_DryRunKeepsARefreshInMemory: under --dry-run a refreshed
+// token is returned for the run but never written, since --dry-run promises
+// no writes; without it the same refresh is saved.
+func TestTokenSource_DryRunKeepsARefreshInMemory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(tokenResponse{AccessToken: "new-access", RefreshToken: "new-refresh", ExpiresIn: 3600})
+	}))
+	defer srv.Close()
+	origTokenURL := tokenURL
+	defer func() { tokenURL = origTokenURL }()
+	tokenURL = srv.URL
+
+	for _, dryRun := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "token.json")
+		ts := &tokenSource{tokenPath: path, dryRun: dryRun,
+			token: &Token{AccessToken: "old", RefreshToken: "old-refresh", Expiry: time.Now().Add(-time.Hour)}}
+		tok, err := ts.refreshOrReloadToken(context.Background())
+		if err != nil || tok.AccessToken != "new-access" {
+			t.Fatalf("dryRun=%v: refresh = %+v, %v", dryRun, tok, err)
+		}
+		_, statErr := os.Stat(path)
+		if dryRun && statErr == nil {
+			t.Errorf("--dry-run wrote the refreshed token to %s", path)
+		}
+		if !dryRun && statErr != nil {
+			t.Errorf("without --dry-run the refreshed token was not saved: %v", statErr)
+		}
+	}
+}

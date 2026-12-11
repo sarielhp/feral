@@ -4,6 +4,9 @@ import (
 	"mime"
 	"regexp"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 
 	"github.com/sarielhp/feral/terminal"
 
@@ -116,6 +119,50 @@ func (e Email) SenderColumn(verbose bool) string {
 // address, returning an empty name when the header has none.
 func ParseSenderInfo(fromHeader string) (name string, email string) {
 	return parseSenderInfo(fromHeader)
+}
+
+// SenderColumnForm is SenderColumn in one of the list views' sender forms:
+// "name" (and ""), today's SenderColumn(false); "short", the name when the
+// header has one and otherwise the address's local part followed by "@…";
+// "address", the bare address always. An authored message applies the form
+// to its recipient, keeping the recipient marker, as SenderColumn does.
+func (e Email) SenderColumnForm(form string) string {
+	switch form {
+	case "address":
+		marker, _, addr := e.senderColumnParts()
+		return marker + addr
+	case "short":
+		marker, name, addr := e.senderColumnParts()
+		if name != "" {
+			return marker + name
+		}
+		return marker + shortAddress(addr)
+	default:
+		return e.SenderColumn(false)
+	}
+}
+
+// senderColumnParts is the name and lowercased address SenderColumn shows,
+// with the marker ahead of a recipient's: the recipient of an authored
+// message, else its sender.
+func (e Email) senderColumnParts() (marker, name, addr string) {
+	if e.IsAuthored && e.ToRaw != "" {
+		n, a := firstRecipient(e.ToRaw)
+		return RecipientMarker, n, a
+	}
+	n, a := parseSenderInfo(e.FromRaw)
+	return "", n, a
+}
+
+// shortAddress is addr's local part followed by "@…": the domain a narrow
+// sender column cannot show. An address with no local part, or no "@" at
+// all, is returned as it is.
+func shortAddress(addr string) string {
+	local, _, found := strings.Cut(addr, "@")
+	if !found || local == "" {
+		return addr
+	}
+	return local + "@…"
 }
 
 // WrapText reflows text and wraps it to width columns, keeping each line's quote
@@ -306,10 +353,53 @@ func splitByWidth(word string, room, width int) []string {
 	}
 	for rest := word; ; {
 		head, tail := terminal.Cut(rest, limit)
+		head, tail = avoidLeadingClosingPunct(head, tail)
 		pieces = append(pieces, head)
 		if tail == "" {
 			return pieces
 		}
 		rest, limit = tail, width
 	}
+}
+
+// closingPunctAtLineStart are the fullwidth closing punctuation a line
+// must never start with (kinsoku): "。" and its fellows belong to the
+// line they close, so a break that would open with one moves earlier.
+const closingPunctAtLineStart = "。、，．！？）」』】"
+
+// startsWithClosingPunct reports whether s opens with closing punctuation.
+func startsWithClosingPunct(s string) bool {
+	r, _ := utf8.DecodeRuneInString(s)
+	return r != utf8.RuneError && strings.ContainsRune(closingPunctAtLineStart, r)
+}
+
+// avoidLeadingClosingPunct moves a break one grapheme earlier while
+// the line after it would start with closing punctuation: the last
+// grapheme of head opens tail instead, whole -- a grapheme is never
+// split. A head of one grapheme cannot give one up and keep the caller
+// advancing, so the break stands there.
+func avoidLeadingClosingPunct(head, tail string) (string, string) {
+	for startsWithClosingPunct(tail) {
+		start := lastGraphemeStart(head)
+		if start <= 0 {
+			break
+		}
+		head, tail = head[:start], head[start:]+tail
+	}
+	return head, tail
+}
+
+// lastGraphemeStart is the byte index where s's last grapheme cluster
+// begins, or 0 when s holds at most one.
+func lastGraphemeStart(s string) int {
+	last := 0
+	for rest := s; rest != ""; {
+		cluster, next, _, _ := uniseg.FirstGraphemeClusterInString(rest, -1)
+		if next == "" {
+			return last
+		}
+		last += len(cluster)
+		rest = next
+	}
+	return last
 }

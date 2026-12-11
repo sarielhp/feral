@@ -65,6 +65,9 @@ type Prefs struct {
 	TuiWatch bool
 	// TuiKeyHints shows the key-hint line at the bottom of the message list.
 	TuiKeyHints bool
+	// ListViews are the user's message-list views (config.json's
+	// list_views), in config order after the built-in views.
+	ListViews []ListView
 	// DetachUnread keeps unread messages detached at the newest end of the
 	// threaded index until they are read and idle for 30s (or refreshed).
 	DetachUnread bool
@@ -188,6 +191,7 @@ type FileConfig struct {
 	GitHubURL          string                   `json:"github_url,omitempty"`
 	TuiWatch           *bool                    `json:"tui_watch,omitempty"`
 	TuiKeyHints        *bool                    `json:"tui_key_hints,omitempty"`
+	ListViews          []ListView               `json:"list_views,omitempty"`
 	DetachUnread       *bool                    `json:"detach_unread,omitempty"`
 	MuttAliases        string                   `json:"mutt_aliases,omitempty"`
 	DefaultSendAccount string                   `json:"default_send_account,omitempty"`

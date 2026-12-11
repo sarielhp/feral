@@ -486,9 +486,8 @@ func TestHelpGrayoutOverlay(t *testing.T) {
 		t.Error("expected grayout padding below help dialog")
 	}
 
-	grayoutAnsi := "48;2;26;26;26"
-	if !strings.Contains(viewStr, grayoutAnsi) {
-		t.Error("expected grayout background color (48;2;26;26;26) in help overlay")
+	if got := len(dimmedBaseLines(80, 40, m.View())); got != 40 {
+		t.Errorf("dimmed base has %d lines, want 40", got)
 	}
 
 	if !strings.Contains(viewStr, "┌") {
@@ -518,5 +517,23 @@ func TestTUI_InitialNoticeBanner(t *testing.T) {
 	view := m.renderIndexView("")
 	if !strings.Contains(view, notice) {
 		t.Errorf("expected index view to contain %q, got %q", notice, view)
+	}
+}
+
+// A dialog's dimmed background fills the screen: rows the base does not
+// reach are the grey filler. (The help overlay test used to see the filler
+// only because the list left the bottom row blank.)
+func TestDimmedBaseLines_FillsMissingRowsWithGrey(t *testing.T) {
+	lines := dimmedBaseLines(10, 3, "base")
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3", len(lines))
+	}
+	if !strings.Contains(lines[0], "base") {
+		t.Errorf("first line %q lost the base", lines[0])
+	}
+	for i, line := range lines[1:] {
+		if !strings.Contains(line, "48;2;26;26;26") {
+			t.Errorf("line %d %q is not the grey filler", i+1, line)
+		}
 	}
 }

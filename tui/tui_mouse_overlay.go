@@ -63,6 +63,10 @@ const (
 	// The screener view (;n): its sender rows are click targets, and while
 	// it is drawn a click must never reach the list rows beneath it.
 	frameScreener = "screener"
+	// The list-view editor (Ctrl+V): nothing in it is a click target, but
+	// the frame must be recorded so a click never reaches the list rows
+	// dimmed underneath it.
+	frameViewEditor = "vieweditor"
 )
 
 // rowZone marks line part (0, 1, ...) of row i of the list in overlay kind. A
@@ -119,7 +123,7 @@ func (m *tuiModel) overlayRowCount(kind string) int {
 	case frameICS:
 		return len(m.icsEvents)
 	case frameAccount:
-		return len(m.getAccounts())
+		return len(m.accountRows())
 	case frameVirtual:
 		return len(m.virtualMailboxes)
 	case frameRecent:

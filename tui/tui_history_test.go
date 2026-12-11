@@ -131,7 +131,7 @@ func TestSentToast(t *testing.T) {
 // folder's listing arriving afterwards does not move either.
 func TestHistory_BackToAFolderRestoresScroll(t *testing.T) {
 	m, _ := recentFixture(t)
-	m.height = 5 // three list rows a page
+	m.height = 4 // three list rows a page
 	selectRow(t, m, 3)
 	m.indexStart = 2
 	m.pushHistory("B")

@@ -44,7 +44,7 @@ func markAnchorEnds(source string) (string, string) {
 func labelLinks(text, marker string) string {
 	body, refs, found := strings.Cut(text, referencesHeading)
 	if !found {
-		return strings.ReplaceAll(text, marker, "")
+		return dropEmptyPlaceholders(strings.ReplaceAll(text, marker, ""))
 	}
 	targets := referenceTargets(refs)
 	labels := map[string]string{}
@@ -62,7 +62,52 @@ func labelLinks(text, marker string) string {
 		return "[" + labels[parts[1]] + "][" + parts[1] + "]"
 	})
 	body = strings.ReplaceAll(body, marker, "")
-	return body + referencesHeading + titleReferences(refs, labels)
+	return dropEmptyPlaceholders(body) + referencesHeading + titleReferences(refs, labels)
+}
+
+// dropEmptyPlaceholders removes a line that is only "[]": w3m's
+// placeholder for an image with no alt text, standing here with no
+// name because protectHTMLURLs replaced the image's URL -- basename
+// and all -- with a token ending in "/", so the basename w3m would
+// have printed ("[pixel]") is empty. An empty placeholder is not body
+// text and must not stand as a line of it. A named placeholder
+// ("[x]") and an inline "[]" in a sentence are left alone, and this
+// runs only on w3m's dump of an HTML part: a "[]" line in a text/plain
+// part never reaches it and is shown as written. The blank lines the
+// dropped line separated collapse to one, as w3m writes them.
+func dropEmptyPlaceholders(body string) string {
+	if !strings.Contains(body, "[]") {
+		return body
+	}
+	var kept []string
+	dropped := false
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(line) == "[]" {
+			dropped = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !dropped {
+		return body
+	}
+	var out []string
+	prevEmpty := false
+	for _, line := range kept {
+		empty := strings.TrimSpace(line) == ""
+		if empty && prevEmpty {
+			continue
+		}
+		out = append(out, line)
+		prevEmpty = empty
+	}
+	// A placeholder at the end of the body leaves its blank separator
+	// behind; the References heading (or the end of the message)
+	// supplies the one blank line that is wanted there.
+	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+		out = out[:len(out)-1]
+	}
+	return strings.Join(out, "\n")
 }
 
 // referenceTargets maps each number in a References list to its target.

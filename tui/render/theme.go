@@ -34,6 +34,13 @@ const (
 // accountColors is how many account colours a Theme provides.
 const accountColors = 6
 
+// ColorHint is the accent colour of a hint that invites an action, such
+// as the "<v>" naming the attachments action at the end of the attachment
+// badge on a header row: bright cyan, which no header label or value uses,
+// so it stands out. It stands after the account colours so their slots
+// keep the numbers they have always had.
+const ColorHint ColorID = ColorAccount0 + accountColors
+
 // AccountColor is the colour slot for the account at position idx in the
 // configuration; the slots repeat past the last one.
 func AccountColor(idx int) ColorID {
@@ -46,7 +53,7 @@ func AccountColor(idx int) ColorID {
 // Theme maps each ColorID to a terminal colour, either a "#rrggbb" hex string
 // or a 256-colour palette index.
 type Theme struct {
-	Colors [int(ColorAccount0) + accountColors]string
+	Colors [int(ColorHint) + 1]string
 }
 
 // Get returns the colour registered for id, or the foreground colour when id is
@@ -68,7 +75,7 @@ type ThemeManager struct {
 // NewDefaultTheme returns the built-in theme used until another is selected.
 func NewDefaultTheme() *Theme {
 	return &Theme{
-		Colors: [int(ColorAccount0) + accountColors]string{
+		Colors: [int(ColorHint) + 1]string{
 			"#2b2b2b",
 			"#f8f8f2",
 			"#888888",
@@ -93,6 +100,7 @@ func NewDefaultTheme() *Theme {
 			"#c792ea",
 			"#f78c9c",
 			"#e6db74",
+			"#00d7ff", // ColorHint: cyan, unlike the yellow labels and white values
 		},
 	}
 }

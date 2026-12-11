@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 
+	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
 )
@@ -135,11 +137,11 @@ func TestResolveComposeBody_RedirectedStdin(t *testing.T) {
 	}
 }
 
-// TestRunCompose_CompletesRecipientsAsTab: `feral write bogi` opens with each
-// recipient -- To, -c and -b alike -- as Tab in the To field would complete
-// it, a whole address unknown to the book is kept, and so is a word nothing
-// matches.
-func TestRunCompose_CompletesRecipientsAsTab(t *testing.T) {
+// TestRunCompose_ResolvesRecipientsStrictly: `feral write bogi` opens
+// addressed to Bogi -- one whole word of her name, resolved strictly -- each
+// recipient in To, -c and -b alike, and a whole address unknown to the book
+// is kept. A word nothing resolves is refused instead (see below).
+func TestRunCompose_ResolvesRecipientsStrictly(t *testing.T) {
 	cfg := &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: t.TempDir(), CacheRoot: t.TempDir()}}
 	if _, err := contacts.Update(contacts.DefaultPath(cfg), func(b *contacts.Book) error {
 		b.Contacts = append(b.Contacts,
@@ -156,14 +158,14 @@ func TestRunCompose_CompletesRecipientsAsTab(t *testing.T) {
 	flagComposeCc, flagComposeBcc = "dc", "bogi@example.com"
 	defer func() { flagComposeCc, flagComposeBcc = "", "" }()
 
-	if err := runCompose(session, []string{"bogi", "x@example.org, nomatch"}); err != nil {
+	if err := runCompose(session, []string{"bogi", "x@example.org"}); err != nil {
 		t.Fatalf("runCompose: %v", err)
 	}
 	checks := []struct {
 		field     string
 		got, want []string
 	}{
-		{"To", got.To, []string{"Bogi Kovacs <bogi@example.com>", "x@example.org", "nomatch"}},
+		{"To", got.To, []string{"Bogi Kovacs <bogi@example.com>", "x@example.org"}},
 		{"Cc", got.Cc, []string{"Dana Cole <dana@example.com>"}},
 		{"Bcc", got.Bcc, []string{"Bogi Kovacs <bogi@example.com>"}},
 	}
@@ -171,5 +173,29 @@ func TestRunCompose_CompletesRecipientsAsTab(t *testing.T) {
 		if !reflect.DeepEqual(c.got, c.want) {
 			t.Errorf("%s = %q, want %q", c.field, c.got, c.want)
 		}
+	}
+}
+
+// A recipient only the fuzzy Tab search would find -- a prefix of a name --
+// is a usage error on the command line, and the compose screen never opens.
+func TestRunCompose_RefusesFuzzyOnlyRecipient(t *testing.T) {
+	cfg := &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: t.TempDir(), CacheRoot: t.TempDir()}}
+	if _, err := contacts.Update(contacts.DefaultPath(cfg), func(b *contacts.Book) error {
+		b.Contacts = append(b.Contacts,
+			contacts.Contact{ID: "bogi", Name: "Bogi Kovacs", Emails: []string{"bogi@example.com"}})
+		return nil
+	}); err != nil {
+		t.Fatalf("writing the contact book: %v", err)
+	}
+	called := false
+	session := &Session{Config: cfg, Deps: Deps{TUI: stubTUI{
+		ComposeFn: func(_ *cfg_g.Config, _ ComposeOptions) error { called = true; return nil },
+	}}}
+	err := runCompose(session, []string{"bog"})
+	if !errors.Is(err, app.ErrUsage) {
+		t.Fatalf("runCompose(bog) err = %v, want a usage error", err)
+	}
+	if called {
+		t.Error("the TUI was started for an unresolvable recipient")
 	}
 }

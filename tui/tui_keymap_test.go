@@ -25,6 +25,7 @@ var pinnedSharedKeys = map[string]string{
 	"N": "toggle_read", "x": "mark_all_read", "s": "save_to_folder", "w": "browser", "W": "browser",
 	"c": "compose", "v": "attachments", "a": "alias_sender", "L": "lock_folder", "m": "menu",
 	"|": "pipe", "ctrl+f": "server_search", "f5": "spam_menu", "f7": "saved_searches", "D": "deadlines", "C": "meeting_ics", "V": "conversation",
+	"alt+v": "next_view", "alt+V": "prev_view", "ctrl+v": "edit_views",
 	"r": "reply", "g": "reply_all", "b": "forward", "f6": "aliases", "/": "search",
 	"z": "undo", "H": "snooze", "Q": "followup", "i": "headers", "X": "unsubscribe", "M": "mute", "G": "reply_list", "ctrl+p": "help_search", "*": "flag", "K": "rule_from_message", "ctrl+t": "thread_summary",
 }
@@ -85,8 +86,9 @@ func TestKeymap_EveryActionHasAHandlerOrIsInline(t *testing.T) {
 	}
 }
 
-// Alt chords open the menu on the list and in a message, whatever the key:
-// the letters are the actions'. Alt+arrows still move, as they did.
+// An Alt chord bound to no action opens the menu on the list and in a
+// message; one bound to an action (Alt+v by default) runs it instead.
+// Alt+arrows still move, as they did.
 func TestKeymap_AltOpensTheMenu(t *testing.T) {
 	list := newTuiModel(nil, "", nil)
 	list.kIndexActions(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E"), Alt: true})

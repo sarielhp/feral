@@ -22,7 +22,7 @@ import (
 // for different reasons.
 
 // SyncFormat is the export format this build reads and writes.
-const SyncFormat = 5
+const SyncFormat = 7
 
 // SyncFormatFile is the file in sync_dir that holds the export's format.
 const SyncFormatFile = "format"

@@ -41,9 +41,9 @@ func (m *tuiModel) confirmSpamCurrent() (tea.Model, tea.Cmd) {
 // openRemoveConfirm opens the dialog for the current message. What would be
 // refused -- no message, --read-only -- is refused now, not after asking.
 func (m *tuiModel) openRemoveConfirm(pending pendingOpType) (tea.Model, tea.Cmd) {
-	targetID, ok := m.beginEmailAction(pendingVerb(pending))
+	targetID, ok, cmd := m.beginEmailAction(pendingVerb(pending))
 	if !ok {
-		return m, nil
+		return m, cmd
 	}
 	subject := "(no subject)"
 	if em := m.findEmailByID(targetID); em != nil && strings.TrimSpace(em.Subject) != "" {

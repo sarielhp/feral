@@ -115,6 +115,10 @@ title: 'feral — Navigation'
   - [import-mutt](contacts-import-mutt.md) — Import contacts from a Mutt alias file.
   - [sync](contacts-sync.md) — Sync contacts from Google People API.
   - [check](contacts-check.md) — Find and repair malformed contacts.
+  - [alias](contacts-alias.md) — Set or remove a contact alias.
+    - [set](contacts-alias-set.md) — Give a contact an alias.
+    - [rm](contacts-alias-rm.md) — Remove a contact alias.
+  - [rename](contacts-rename.md) — Rename a contact by address or alias.
   - [path](contacts-path.md) — Print the file path to local contacts store.
 - [account](account.md) — Configure accounts and sign in.
   - [list](account-list.md) — List configured accounts.
@@ -125,6 +129,12 @@ title: 'feral — Navigation'
   - [login](account-login.md) — OAuth login for Gmail or Outlook.
   - [rename](account-rename.md) — Rename an account and its files.
   - [display-name](account-display-name.md) — Set the name an account is shown under.
+  - [send-as](account-send-as.md) — Manage send-as addresses.
+    - [add](account-send-as-add.md) — Verify and add a send-as address.
+    - [import](account-send-as-import.md) — Add the send-as addresses the server lists.
+    - [list](account-send-as-list.md) — List an account's send-as addresses.
+    - [rm](account-send-as-rm.md) — Remove a send-as address.
+    - [test](account-send-as-test.md) — Test-send each From address to an account.
   - [signature](account-signature.md) — Show or set an account's signature.
   - [default](account-default.md) — Show or set the default account.
   - [user-name](account-user-name.md) — Set the name shown in outgoing mail.

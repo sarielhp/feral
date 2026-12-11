@@ -30,7 +30,7 @@ func TestGetIdentityID_MethodError(t *testing.T) {
 		},
 	}
 
-	_, err := c.getIdentityID()
+	_, err := c.getIdentityID("me@example.com")
 	if err == nil {
 		t.Fatal("getIdentityID returned nil error after Identity/get answered serverFail")
 	}

@@ -268,8 +268,10 @@ func (m *tuiModel) handleAccountMoveDone(msg accountMoveDoneMsg) (tea.Model, tea
 		m.saveStatusTime = time.Now()
 		return m, nil
 	}
-	if len(msg.moved) == 0 && m.noticeReadOnlyWould(msg.err) {
-		return m, nil
+	if len(msg.moved) == 0 {
+		if would, cmd := m.noticeReadOnlyWould(msg.err); would {
+			return m, cmd
+		}
 	}
 	note := m.recordUndo(undoEntry{verb: "Moved", batches: msg.undo})
 	m.reportActionOutcome(msg.err,

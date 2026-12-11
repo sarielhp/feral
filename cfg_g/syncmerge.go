@@ -234,7 +234,7 @@ func diffValue(c mergeContext, a, b any, out *[]string) {
 	if reflect.DeepEqual(a, b) {
 		return
 	}
-	if c.key == "accounts" && c.file == "config.json" {
+	if (c.key == "accounts" || c.key == "list_views") && c.file == "config.json" {
 		if _, ao, bo, ok := objectLists(absent, a, b); ok {
 			am, bm := byName(ao), byName(bo)
 			for _, name := range slices.Sorted(maps.Keys(mergedKeys(am, bm))) {

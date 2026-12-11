@@ -33,7 +33,6 @@ import (
 	"git.sr.ht/~rockorager/go-jmap"
 	jmapMail "git.sr.ht/~rockorager/go-jmap/mail"
 	"git.sr.ht/~rockorager/go-jmap/mail/email"
-	"git.sr.ht/~rockorager/go-jmap/mail/identity"
 	"git.sr.ht/~rockorager/go-jmap/mail/mailbox"
 )
 
@@ -574,45 +573,6 @@ func (c *client) downloadBlobContext(ctx context.Context, accountID, blobID, nam
 	}
 
 	return nil, fmt.Errorf("server returned status %d: %s", lastStatus, lastBody)
-}
-
-func (c *client) getIdentityID() (jmap.ID, error) {
-	req := &jmap.Request{}
-	req.Invoke(&identity.Get{
-		Account: c.accID,
-	})
-	resp, err := executeJMAPOpWithRetry(context.Background(), "get identity", func() (*jmap.Response, error) {
-		return c.client.Do(req)
-	})
-	if err != nil {
-		return "", err
-	}
-	// A method-level error is not "no identity found for this address":
-	// the server never answered the question.
-	if err := methodOutcomeError(resp, "Identity/get", (*identity.GetResponse)(nil)); err != nil {
-		return "", err
-	}
-
-	var identityID jmap.ID
-	sendAddr := c.account.GetSendAddress()
-	for _, inv := range resp.Responses {
-		if r, ok := inv.Args.(*identity.GetResponse); ok {
-			for _, ident := range r.List {
-				if strings.EqualFold(ident.Email, sendAddr) {
-					identityID = ident.ID
-					break
-				}
-			}
-			if identityID == "" && len(r.List) > 0 {
-				identityID = r.List[0].ID
-			}
-		}
-	}
-
-	if identityID == "" {
-		return "", fmt.Errorf("no identity found for address %s", sendAddr)
-	}
-	return identityID, nil
 }
 
 func (c *client) Validate() error {

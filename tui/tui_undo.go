@@ -335,10 +335,10 @@ func (m *tuiModel) undoRefusal(e undoEntry) string {
 // is locked in this session, or read-only in the account's config.
 func (m *tuiModel) undoFolderRefusal(account, folder string) string {
 	if folder != "" && m.lockedFolders[strings.ToLower(folder)] {
-		return fmt.Sprintf("🔒 Folder %q is locked read-only; unlock it (L) to undo", folder)
+		return fmt.Sprintf("🔒 Folder %q is locked read-only; unlock it (L) to undo", folderDisplayName(folder))
 	}
 	if acc, err := cfg_g.Lookup(m.getAccounts(), account); err == nil && account != "" && folder != "" && acc.IsFolderReadOnly(folder) {
-		return fmt.Sprintf("🔒 %s:%s is read-only; nothing can be moved back into it", acc.Name, folder)
+		return fmt.Sprintf("🔒 %s:%s is read-only; nothing can be moved back into it", acc.Name, folderDisplayName(folder))
 	}
 	return ""
 }

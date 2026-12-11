@@ -229,7 +229,7 @@ func viewTitle(view string) string {
 	case isSearchView(view):
 		return "search results"
 	case isVirtualView(view):
-		return strings.TrimPrefix(view, virtualFolderPrefix)
+		return folderDisplayName(view)
 	}
 	return view
 }

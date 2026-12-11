@@ -127,6 +127,7 @@ exit 1`)
 func TestProcessReportsAnUncertifiedKeyAsUnverified(t *testing.T) {
 	keyring(t)
 	otherHome := t.TempDir()
+	stopAgentAtEnd(t, otherHome)
 	gpgIn := func(home string, stdin []byte, args ...string) []byte {
 		t.Helper()
 		cmd := exec.Command("gpg", append([]string{"--batch", "--pinentry-mode", "loopback", "--passphrase", ""}, args...)...)

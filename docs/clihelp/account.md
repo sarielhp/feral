@@ -25,6 +25,7 @@ feral account <subcommand> [args...]
 | [login](account-login.md) | OAuth login for Gmail or Outlook. |
 | [rename](account-rename.md) | Rename an account and its files. |
 | [display-name](account-display-name.md) | Set the name an account is shown under. |
+| [send-as](account-send-as.md) | Manage send-as addresses. |
 | [signature](account-signature.md) | Show or set an account's signature. |
 | [default](account-default.md) | Show or set the default account. |
 | [user-name](account-user-name.md) | Set the name shown in outgoing mail. |

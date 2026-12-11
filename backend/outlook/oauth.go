@@ -406,6 +406,11 @@ type tokenSource struct {
 	// rep carries the device-code sign-in instructions, which the user has to
 	// read for the flow to complete.
 	rep report.Reporter
+
+	// dryRun keeps a refreshed token in memory only: --dry-run promises no
+	// writes, and the refresh token that was used stays valid for the next
+	// run. A new sign-in is still saved, or every run would ask for one.
+	dryRun bool
 }
 
 func newTokenSource(config *cfg_g.Config, accName string) *tokenSource {
@@ -415,6 +420,7 @@ func newTokenSource(config *cfg_g.Config, accName string) *tokenSource {
 		tokenPath:  path,
 		legacyPath: legacyPath,
 		initErr:    err,
+		dryRun:     config != nil && config.DryRun,
 	}
 }
 
@@ -491,6 +497,7 @@ func (ts *tokenSource) refreshOrReloadToken(ctx context.Context) (*Token, error)
 		return diskTok, nil
 	}
 	tok, err := refreshToken(ctx, ts.token)
+	signedIn := false
 	if err != nil {
 		var rejected *authRejectedError
 		if !errors.As(err, &rejected) {
@@ -505,6 +512,10 @@ func (ts *tokenSource) refreshOrReloadToken(ctx context.Context) (*Token, error)
 		if tok, err = getNewTokenViaDeviceCode(ctx, report.Or(ts.rep)); err != nil {
 			return nil, err
 		}
+		signedIn = true
+	}
+	if ts.dryRun && !signedIn {
+		return tok, nil
 	}
 	if err := saveToken(ts.tokenPath, tok); err != nil {
 		return nil, fmt.Errorf("failed to persist refreshed outlook token: %w", err)

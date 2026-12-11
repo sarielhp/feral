@@ -63,12 +63,28 @@ type AccountConfig struct {
 	// Path is the mbox file an account of type "mbox" reads: one file, one
 	// INBOX. A leading ~/ is the user's home directory. Other types ignore it.
 	Path string `json:"path,omitempty"`
+	// SendAs are the additional addresses this account may send from,
+	// verified by `feral account send-as add` or listed by the server
+	// and copied in by `account send-as import`. The primary send
+	// address (GetSendAddress) is not listed here.
+	SendAs []SendAsAddress `json:"send_as,omitempty"`
 
 	// IsDefault marks the account config.json's default_account names, the
 	// one a command that names no account acts on. It is set when the config
 	// is loaded and never stored here: which account is the default is a fact
 	// about the whole configuration, so it lives in config.json alone.
 	IsDefault bool `json:"-"`
+}
+
+// SendAsAddress is one additional From address of an account. Address is
+// stored lower-cased, trimmed and bare (no display name); Verified is
+// RFC 3339 UTC, when the check that proved the server honours the address
+// passed, or empty for an address the server lists that `account send-as
+// import` copied in without test-sending it.
+type SendAsAddress struct {
+	Address  string `json:"address"`
+	Name     string `json:"name,omitempty"`
+	Verified string `json:"verified"`
 }
 
 // IsMbox reports whether the account is a local mbox file rather than a

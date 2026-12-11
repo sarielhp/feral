@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -49,19 +48,17 @@ func readOnlyWould(verb string, count int, dest string) error {
 }
 
 // showReadOnlyWould puts the would-have-happened notice up, clearing any
-// error banner it replaces. It dispatches no command: a refusal has
-// nothing in flight, and noticeVisible reads the clock, so the text goes
-// away on time without a tick.
+// error banner it replaces, and returns the tick that redraws when it
+// expires.
 func (m *tuiModel) showReadOnlyWould(verb string, count int, dest string) tea.Cmd {
-	m.noteReadOnlyWouldText(readOnlyWouldText(verb, count, dest))
-	return nil
+	return m.noteReadOnlyWouldText(readOnlyWouldText(verb, count, dest))
 }
 
-// noteReadOnlyWouldText puts a would-have-happened text up as the notice.
-func (m *tuiModel) noteReadOnlyWouldText(text string) {
+// noteReadOnlyWouldText puts a would-have-happened text up as the notice
+// and returns the tick that redraws when it expires.
+func (m *tuiModel) noteReadOnlyWouldText(text string) tea.Cmd {
 	m.err, m.showError = nil, false
-	m.notice = text
-	m.noticeTime = time.Now()
+	return m.showNoticeKind(text, noticeSimulated)
 }
 
 // readOnlyWouldTextOf is the notice text err carries, if it is one.
@@ -74,14 +71,14 @@ func readOnlyWouldTextOf(err error) (string, bool) {
 }
 
 // noticeReadOnlyWould turns a readOnlyWouldError a handler received into
-// the notice it names, and reports whether err was one.
-func (m *tuiModel) noticeReadOnlyWould(err error) bool {
+// the notice it names, reports whether err was one, and returns the tick
+// that redraws when the notice expires for the caller to return.
+func (m *tuiModel) noticeReadOnlyWould(err error) (bool, tea.Cmd) {
 	text, ok := readOnlyWouldTextOf(err)
 	if !ok {
-		return false
+		return false, nil
 	}
-	m.noteReadOnlyWouldText(text)
-	return true
+	return true, m.noteReadOnlyWouldText(text)
 }
 
 // pendingVerb is the verb a pending move's notice names.

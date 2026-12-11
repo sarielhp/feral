@@ -1,11 +1,13 @@
 package gmail
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/sarielhp/feral/report"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -290,4 +292,32 @@ func readTokenFile(t *testing.T, path string) *oauth2.Token {
 		t.Fatalf("decoding the token: %v", err)
 	}
 	return &tok
+}
+
+// TestGetOAuthClient_DryRunDoesNotWriteARefresh: under --dry-run an expired
+// access token is renewed for the run, and the token file is left as it was.
+func TestGetOAuthClient_DryRunDoesNotWriteARefresh(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"fresh","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "token.json")
+	stale := `{"access_token":"stale","refresh_token":"keep-me","expiry":"2001-01-01T00:00:00Z"}`
+	if err := os.WriteFile(path, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &oauth2.Config{ClientID: "id", Endpoint: oauth2.Endpoint{TokenURL: srv.URL}}
+	if _, err := getOAuthClientContext(context.Background(), report.Discard(), cfg, path, &Config{DryRun: true}); err != nil {
+		t.Fatalf("getOAuthClientContext: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != stale {
+		t.Errorf("--dry-run rewrote the token file: %s", got)
+	}
+	if _, err := getOAuthClientContext(context.Background(), report.Discard(), cfg, path, &Config{}); err != nil {
+		t.Fatalf("getOAuthClientContext: %v", err)
+	}
+	if got := readTokenFile(t, path); got.AccessToken != "fresh" {
+		t.Errorf("without --dry-run the renewed token was not saved: %q", got.AccessToken)
+	}
 }

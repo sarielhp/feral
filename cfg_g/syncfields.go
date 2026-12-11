@@ -33,7 +33,8 @@ const (
 	// that matches fires), merged as one value.
 	syncOrdered
 	// syncKeyed is a collection of records matched by key -- accounts by name,
-	// links by their name, the LLM settings by field -- then merged inside.
+	// links by their name, list views by their name, the LLM settings by
+	// field -- then merged inside.
 	syncKeyed
 	// syncIdentity names a record in its collection (an account's name).
 	syncIdentity
@@ -91,6 +92,7 @@ var configFields = map[string]syncPolicy{
 	"default_account":      syncLocal,
 	"sync_dir":             syncLocal,
 	"links":                syncKeyed,
+	"list_views":           syncKeyed,
 }
 
 // llmFields are the keys of config.json's llm object.
@@ -140,6 +142,14 @@ var accountFields = map[string]syncPolicy{
 	"badge":             syncValue,
 	"inbox_max_age":     syncValue,
 	"path":              syncLocal,
+	// send_as is an account-level list of objects keyed by address.
+	// No existing policy merges an account-level list of objects
+	// element by element -- accounts key by name at the top level and
+	// links merge whole -- so send_as uses the closest declaration,
+	// syncKeyed, and merge3/syncmerge merge it by address (see
+	// mergeByAddress there): entries both sides added differently
+	// conflict as values under an address, and pull only adds.
+	"send_as": syncKeyed,
 }
 
 // setFiles are the shared files that are themselves one set.

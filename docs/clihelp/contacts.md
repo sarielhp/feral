@@ -5,7 +5,7 @@ has_children: true
 
 # feral contacts
 
-View and manage email contacts and aliases from Google and Mutt.
+View and manage email contacts and aliases from Google and Mutt, set or remove your own contact nicknames with `contacts alias set|rm`, rename a contact with `contacts rename`, or use F6 in the TUI.
 
 ## Usage
 
@@ -27,6 +27,8 @@ feral contacts [subcommand]
 | [import-mutt](contacts-import-mutt.md) | Import contacts from a Mutt alias file. |
 | [sync](contacts-sync.md) | Sync contacts from Google People API. |
 | [check](contacts-check.md) | Find and repair malformed contacts. |
+| [alias](contacts-alias.md) | Set or remove a contact alias. |
+| [rename](contacts-rename.md) | Rename a contact by address or alias. |
 | [path](contacts-path.md) | Print the file path to local contacts store. |
 
 ## Flags

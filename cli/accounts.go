@@ -588,7 +588,7 @@ func newAccountUserEmailCmd(session *Session) clihelp.Command {
 		name:        "user-email",
 		title:       "account user-email <account> <email>",
 		description: "Set the address outgoing mail is sent from.",
-		longDesc:    "Set the From address used when sending from an account, which may differ from the login username -- a Fastmail alias or a verified send-as identity, for example. The login credential is unchanged; only the From header and the submission envelope use this address.",
+		longDesc:    "Set the From address used when sending from an account, which may differ from the login username -- a Fastmail alias or a send-as identity, for example. The login credential is unchanged; only the From header and the submission envelope use this address.",
 		valueName:   "<email>",
 		valueDesc:   "Address to send from, e.g. an alias of the account.",
 		accountDesc: "The account whose send address to set.",
@@ -633,6 +633,7 @@ func accountIdentityCmds(session *Session) []clihelp.Command {
 	return []clihelp.Command{
 		newAccountRenameCmd(session),
 		newAccountDisplayNameCmd(session),
+		newAccountSendAsCmd(session),
 		newAccountSignatureCmd(session),
 		newAccountDefaultCmd(session),
 		newAccountUserNameCmd(session),

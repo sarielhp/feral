@@ -40,6 +40,10 @@ var literalHelpEntries = []literalHelp{
 	{screen: "Messages", group: "Spam", desc: "Approve sender (in Screener)", keys: []string{"y"}},
 	{screen: "Messages", group: "Spam", desc: "Block sender (in Screener)", keys: []string{"B"}},
 	{screen: "Messages", group: "Spam", desc: "Later: leave in Screener", keys: []string{"l"}},
+	{screen: "Messages", group: "View", desc: "View editor: switch column on/off", keys: []string{" "}},
+	{screen: "Messages", group: "View", desc: "View editor: column width (Shift: 5)", keys: []string{"left", "right"}},
+	{screen: "Messages", group: "View", desc: "View editor: sender form", keys: []string{"f"}},
+	{screen: "Messages", group: "View", desc: "View editor: new / rename / delete view", keys: []string{"n", "r", "d"}, cell: "n / r / d"},
 	// Reading: the open message's fixed navigation.
 	{screen: "Reading", group: "Navigation", desc: "Scroll the message (arrows)", keys: []string{"up", "down"}},
 	{screen: "Reading", group: "Navigation", desc: "Page the message", keys: []string{"pgup", "pgdown"}},
@@ -66,8 +70,8 @@ var literalHelpEntries = []literalHelp{
 	{screen: "Compose", group: "Security", desc: "Sign this message (PGP)", keys: []string{"p"}},
 	{screen: "Compose", group: "Security", desc: "Encrypt this message (PGP)", keys: []string{"P"}},
 	{screen: "Compose", group: "Pickers", desc: "Pick recipients from contacts", keys: []string{"f5"}},
-	{screen: "Compose", group: "Pickers", desc: "Aliases — view, search, add", keys: []string{"f6"}},
-	{screen: "Compose", group: "Pickers", desc: "Choose sending account", keys: []string{"f3"}},
+	{screen: "Compose", group: "Pickers", desc: "Aliases — view, search, add, edit", keys: []string{"f6"}},
+	{screen: "Compose", group: "Pickers", desc: "Choose sending account or address", keys: []string{"f3"}},
 	// Search: the list's search actions, linked to their bindings, plus the
 	// search prompt's own keys.
 	{screen: "Search", group: "Search", desc: "Search/filter emails", action: "search", linkGroup: groupList},
@@ -104,7 +108,10 @@ var literalHelpEntries = []literalHelp{
 	{screen: "Contacts", group: "Aliases", desc: "New alias: address, then name", keys: []string{"ctrl+n"}},
 	{screen: "Contacts", group: "Aliases", desc: "Open entry (insert in picker)", keys: []string{"enter"}},
 	{screen: "Contacts", group: "Aliases", desc: "Compose / latest mail (entry)", keys: []string{"c", "l"}, cell: "c / l"},
-	{screen: "Contacts", group: "Aliases", desc: "Edit or add the alias (entry)", keys: []string{"e"}},
+	{screen: "Contacts", group: "Aliases", desc: "Edit alias and name (entry)", keys: []string{"e"}},
+	{screen: "Contacts", group: "Aliases", desc: "Edit alias and name (highlighted row)", keys: []string{"ctrl+e"}},
+	{screen: "Contacts", group: "Aliases", desc: "Switch name / alias field", keys: []string{"tab", "shift+tab", "up", "down"}, cell: "Tab ↑/↓"},
+	{screen: "Contacts", group: "Aliases", desc: "Save, renaming the other holder to _old", keys: []string{"ctrl+o"}},
 	{screen: "Contacts", group: "Aliases", desc: "Back — picker or close", keys: []string{"esc"}},
 	// Tools: the overlays and panels, linked where they are actions.
 	{screen: "Tools", group: "Overlays", desc: "Menu (spam, account, exit)", keys: []string{"m", "alt"}, action: "menu", linkGroup: groupList},
@@ -115,10 +122,10 @@ var literalHelpEntries = []literalHelp{
 	{screen: "Tools", group: "Overlays", desc: "Mouse on/off", keys: []string{"f9"}},
 	// General: what the reserved keys do not say in so many words. The
 	// reserved entries themselves come from reservedKeys.
-	{screen: "General", group: "General", desc: "Search help", action: "help_search", linkGroup: groupList},
+	{screen: "General", group: "General", desc: "Search help (synonyms understood)", action: "help_search", linkGroup: groupList},
 	{screen: "General", group: "General", desc: "Search help (Esc clears)", keys: []string{"/"}},
 	{screen: "General", group: "General", desc: "Close help; outside, quit", keys: []string{"q"}},
-	{screen: "General", group: "General", desc: "Read-only: server actions simulated", cell: "[RO]"},
+	{screen: "General", group: "General", desc: "Read-only: simulated, not an error", cell: "[RO]"},
 }
 
 // contextualHelpSection is the screen the current state opens help on,

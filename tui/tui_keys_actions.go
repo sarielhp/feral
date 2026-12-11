@@ -43,7 +43,7 @@ func (m *tuiModel) kIndexOpenDetail(_ tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		h := 20
 		if m.height > 0 {
-			h = max(5, m.height-3)
+			h = max(5, m.height-2)
 		}
 		if m.width > 0 {
 			m.vp.Width = max(20, m.width-2)
@@ -175,10 +175,14 @@ func (m *tuiModel) markFolderRead() (tea.Model, tea.Cmd) {
 	}
 }
 
-// kIndexActions runs the list action a key is bound to (tui_keymap.go). Any
-// Alt chord opens the menu: the letters are free for the actions.
+// kIndexActions runs the list action a key is bound to (tui_keymap.go). An
+// Alt chord bound to an action runs it -- the view actions by default --
+// and any other Alt chord opens the menu.
 func (m *tuiModel) kIndexActions(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if k.Alt || k.String() == "alt" {
+		if run := keyHandlers[groupList][m.keyAction(groupList, k)]; run != nil {
+			return run(m)
+		}
 		return m.openMenu()
 	}
 	return m.runKeyAction(groupList, k)
@@ -317,31 +321,30 @@ func (m *tuiModel) currentEmailID() email.ID {
 
 // beginEmailAction resolves the current email and refuses to act in read-only
 // mode, reporting what the verb would have done. ok is false when there is
-// nothing to act on or the session forbids it.
-func (m *tuiModel) beginEmailAction(verb string) (email.ID, bool) {
+// nothing to act on or the session forbids it; cmd is then the notice's
+// expiry tick for the caller to return, or nil when there is none.
+func (m *tuiModel) beginEmailAction(verb string) (email.ID, bool, tea.Cmd) {
 	targetID := m.currentEmailID()
 	if targetID == "" {
-		return "", false
+		return "", false, nil
 	}
 	if m.messageRefusesChanges(targetID) {
-		m.showReadOnlyWould(verb, 1, "")
-		return "", false
+		return "", false, m.showReadOnlyWould(verb, 1, "")
 	}
-	if m.refuseReadOnly(verb, 1, "") {
-		return "", false
+	if refused, cmd := m.refuseReadOnly(verb, 1, ""); refused {
+		return "", false, cmd
 	}
-	return targetID, true
+	return targetID, true, nil
 }
 
 // refuseReadOnly reports the would-have-happened notice and reports true
 // under --read-only, for an action that would change the server or record
-// a change that did not happen.
-func (m *tuiModel) refuseReadOnly(verb string, count int, dest string) bool {
+// a change that did not happen; cmd is the notice's expiry tick.
+func (m *tuiModel) refuseReadOnly(verb string, count int, dest string) (bool, tea.Cmd) {
 	if !m.isReadOnly() {
-		return false
+		return false, nil
 	}
-	m.showReadOnlyWould(verb, count, dest)
-	return true
+	return true, m.showReadOnlyWould(verb, count, dest)
 }
 
 // stageEmailRemoval ghosts a message for an action that moves it out of the
@@ -365,9 +368,9 @@ func (m *tuiModel) removeCurrentEmail(pending pendingOpType, cmd func(email.ID, 
 	if m.refuseInSearchView() {
 		return m, nil
 	}
-	targetID, ok := m.beginEmailAction(pendingVerb(pending))
+	targetID, ok, noticeCmd := m.beginEmailAction(pendingVerb(pending))
 	if !ok {
-		return m, nil
+		return m, noticeCmd
 	}
 	return m.removeEmail(targetID, pending, cmd)
 }
@@ -388,9 +391,9 @@ func (m *tuiModel) archiveCurrentEmail() (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) spamCurrentEmail() (tea.Model, tea.Cmd) {
-	targetID, ok := m.beginEmailAction("mark as spam")
+	targetID, ok, cmd := m.beginEmailAction("mark as spam")
 	if !ok {
-		return m, nil
+		return m, cmd
 	}
 	return m.spamEmail(targetID)
 }
@@ -407,14 +410,14 @@ func (m *tuiModel) spamEmail(targetID email.ID) (tea.Model, tea.Cmd) {
 
 	var cmds []tea.Cmd
 	cmds = append(cmds, m.cmdSpam(targetID, plan))
-	cmds = append(cmds, tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
+	cmds = append(cmds, tea.Tick(undoSpamTTL, func(t time.Time) tea.Msg {
 		return clearSpamUndoMsg{time: t}
 	}))
 	return m, tea.Batch(cmds...)
 }
 
 func (m *tuiModel) unspamCurrentEmail() (tea.Model, tea.Cmd) {
-	if m.undoSpamBanner != "" && time.Since(m.lastSpammedTime) < 3*time.Second && m.lastSpammedID != "" {
+	if m.undoSpamVisible() && m.lastSpammedID != "" {
 		targetID := m.lastSpammedID
 		m.undoSpamBanner = ""
 		m.lastSpammedID = ""
@@ -481,6 +484,9 @@ func (m *tuiModel) kDetail(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case k.Type == tea.KeyRight || s == "right":
 		return m.navigateDetailEmail(1)
 	case k.Alt || s == "alt":
+		if run := keyHandlers[groupMessage][a]; run != nil {
+			return run(m)
+		}
 		return m.openMenu()
 	default:
 		return m.runKeyAction(groupMessage, k)
@@ -595,11 +601,11 @@ func (m *tuiModel) toggleFolderLock() (tea.Model, tea.Cmd) {
 	key := strings.ToLower(m.currentF)
 	m.lockedFolders[key] = !m.lockedFolders[key]
 	if m.lockedFolders[key] {
-		m.err = fmt.Errorf("🔒 Folder %q locked as read-only", m.currentF)
+		m.err = fmt.Errorf("🔒 Folder %q locked as read-only", folderDisplayName(m.currentF))
 		m.showError = true
 		return m, nil
 	}
-	m.err = fmt.Errorf("🔓 Folder %q unlocked", m.currentF)
+	m.err = fmt.Errorf("🔓 Folder %q unlocked", folderDisplayName(m.currentF))
 	m.showError = true
 	return m, nil
 }

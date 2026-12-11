@@ -1,7 +1,10 @@
 package tui
 
 import (
+	"time"
+
 	"fmt"
+	tea "github.com/charmbracelet/bubbletea"
 	"os"
 	"sync"
 	"testing"
@@ -36,6 +39,7 @@ func recordOpenedBrowserFile(path string, _ string) error {
 // directory rather than the developer's.
 func TestMain(m *testing.M) {
 	openSystemFile = recordOpenedFile
+	noticeExpiry = func(time.Duration) tea.Cmd { return func() tea.Msg { return noticeExpiredMsg{} } }
 	openBrowserFile = recordOpenedBrowserFile
 	home, err := os.MkdirTemp(testTempRoot(), "feral_tui_home_")
 	if err != nil {
@@ -49,4 +53,15 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(home)
 	}
 	os.Exit(code)
+}
+
+// onlyNoticeExpiry reports whether cmd is nothing but a notice expiry --
+// what a refused key returns now that a notice schedules its own redraw:
+// no action was dispatched. nil also counts (nothing at all happened).
+func onlyNoticeExpiry(cmd tea.Cmd) bool {
+	if cmd == nil {
+		return true
+	}
+	_, ok := cmd().(noticeExpiredMsg)
+	return ok
 }

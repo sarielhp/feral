@@ -271,6 +271,11 @@ func PerformConfigValidation(w io.Writer, config *cfg_g.Config) error {
 	if cfg_g.DanglingDefault(accs, resolved.File.DefaultAccount) {
 		fmt.Fprintf(w, "%s\n", app.ColorBoldYellow.Sprintf("[WARN] default_account names %q, which is not configured; the first account is used", resolved.File.DefaultAccount))
 	}
+	// A view problem never fails the check or rewrites the file: the TUI
+	// skips or repairs the view as drawn, and --fix does nothing for views.
+	for _, warning := range cfg_g.CheckListViews(resolved.File.ListViews) {
+		fmt.Fprintf(w, "%s\n", app.ColorBoldYellow.Sprintf("[WARN] %s", warning))
+	}
 	if !validateAccounts(w, accs) {
 		hasErrors = true
 	}

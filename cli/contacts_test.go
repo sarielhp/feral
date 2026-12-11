@@ -98,7 +98,7 @@ func runLookup(t *testing.T, args ...string) (int, error) {
 		got = limit
 		return nil
 	}}
-	app := InitCLI(&Session{Config: &cfg_g.Config{}, Deps: Deps{Contacts: op}})
+	app := InitCLI(&Session{Config: &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: t.TempDir(), CacheRoot: t.TempDir()}}, Deps: Deps{Contacts: op}})
 	app.Stdout = &bytes.Buffer{}
 	app.Stderr = &bytes.Buffer{}
 	err := app.Execute(append([]string{"contacts", "lookup"}, args...))

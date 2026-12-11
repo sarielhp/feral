@@ -10,7 +10,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/sarielhp/feral/email"
-	"github.com/sarielhp/feral/tui/render"
 )
 
 // SortOption specifies how messages in a folder or label are ordered,
@@ -295,7 +294,7 @@ func compareDates(d1, d2 time.Time) int {
 }
 
 // indexHeaderWidth is the number of cells an index row width cells wide
-// spends before its subject.
+// spends before its subject, in the current list view.
 func (m *tuiModel) indexHeaderWidth(width int) int {
-	return render.IndexHeaderWidth(width)
+	return m.listView().HeaderWidth(width)
 }

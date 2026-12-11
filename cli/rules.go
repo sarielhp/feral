@@ -235,7 +235,7 @@ func newRuleExportCmd(session *Session) clihelp.Command {
 		Aliases:         []string{"export"},
 		Title:           "rule push",
 		Description:     "Export local rules to server filters.",
-		LongDescription: "Export local rules to mail server filters (e.g. Gmail filters or Sieve script).",
+		LongDescription: "Export local rules to mail server filters (e.g. Gmail filters or Sieve script). Mailing-list rules are skipped — feral applies them itself — and the export says so once.",
 		UsageLine:       "feral rule push [force] [flags]",
 		Parameters: []clihelp.Param{
 			{
@@ -282,7 +282,7 @@ func RuleCmd(session *Session) clihelp.Command {
 		Name:            "rule",
 		Group:           "Rules",
 		Description:     "Manage routing rules and server filters.",
-		LongDescription: "Configure local routing rules and sync them as remote server-side filters (e.g. Gmail filters or JMAP/Sieve scripts) to automatically label or discard incoming messages.",
+		LongDescription: "Configure local routing rules and sync them as remote server-side filters (e.g. Gmail filters or JMAP/Sieve scripts) to automatically label or discard incoming messages. Mailing-list rules (`rule add-list`) are the exception: feral applies them itself and does not export them to server filters.",
 		UsageLine:       "feral rule <subcommand> [args...]",
 		// No positional arguments of its own: that is what lets clihelp tell a
 		// mistyped subcommand from an argument, and suggest the right one.

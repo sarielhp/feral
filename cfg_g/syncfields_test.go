@@ -54,6 +54,22 @@ func TestSyncFieldsCoverEveryKey(t *testing.T) {
 // exported -- a key added, or one that stops or starts travelling -- raises
 // SyncFormat and adds its list here: an older build importing a newer export
 // would drop what it does not know and export the loss back.
+// sendAsKeys are the keys format 6 exports: format 5's, plus each
+// account's send_as list.
+var sendAsKeys = func() []string {
+	out := slices.Clone(screenerKeys)
+	at := slices.Index(out, "accounts[].spam_folder")
+	return slices.Insert(out, at, "accounts[].send_as")
+}()
+
+// listViewKeys are the keys format 7 exports: format 6's, plus the user
+// list views.
+var listViewKeys = func() []string {
+	out := slices.Clone(sendAsKeys)
+	at := slices.Index(out, "links")
+	return slices.Insert(out, at+1, "list_views")
+}()
+
 // screenerKeys are the keys format 4 exports, and format 5 too: format
 // 5 changed what a rule holds, not which keys travel.
 var screenerKeys = []string{
@@ -130,6 +146,10 @@ var exportedAtFormat = map[int][]string{
 	// travel as one ordered value -- but the rule objects inside it gained
 	// the `list` field, which an older build would drop and export back.
 	5: screenerKeys,
+	// 6: each account's verified send_as addresses.
+	6: sendAsKeys,
+	// 7: the user's list views, merged whole by name as links are.
+	7: listViewKeys,
 }
 
 func TestSyncFormatCoversTheExportedKeys(t *testing.T) {

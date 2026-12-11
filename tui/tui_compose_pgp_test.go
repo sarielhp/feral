@@ -20,6 +20,13 @@ func tuiGpgKeyring(t *testing.T) {
 		t.Skip("gpg is not installed")
 	}
 	home := t.TempDir()
+	// gpg starts an agent for the keyring that outlives the test; stop it
+	// before the directory goes (cleanups run last-registered first).
+	t.Cleanup(func() {
+		stop := exec.Command("gpgconf", "--kill", "gpg-agent")
+		stop.Env = append(os.Environ(), "GNUPGHOME="+home)
+		_ = stop.Run()
+	})
 	t.Setenv("GNUPGHOME", home)
 	cmd := exec.Command("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
 		"--quick-generate-key", "user@personal.com", "default", "default", "never")

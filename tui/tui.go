@@ -307,13 +307,23 @@ type tuiModel struct {
 	helpFind helpQuery
 	// keyMap is the keys of the list and the message view, from keys.json;
 	// nil is the defaults (keys()).
-	keyMap         *keymap.Keymap
+	keyMap *keymap.Keymap
+	// listViewName is the list view in use, by name ("classic",
+	// "compact", "senders", or a user view from config.json's
+	// list_views), remembered in tui_state.json; "" is classic, for a
+	// model built without newTuiModel.
+	listViewName string
+	// viewEditor is the list-view column editor (Ctrl+V), open while set;
+	// nil means no editor is open. See tui_view_editor.go.
+	viewEditor     *viewEditorState
 	abandonArmed   bool
 	saveStatusTime time.Time
-	// notice is a transient confirmation shown under the index and detail
-	// views, such as where F2 saved a message.
+	// notice is a transient confirmation drawn over the bottom line or
+	// the last content row, such as where F2 saved a message; it takes
+	// no row of its own, so nothing shifts while it shows.
 	notice     string
 	noticeTime time.Time
+	noticeKind noticeKind
 	menuOpen   bool
 	menuIndex  int
 	menuCursor int
@@ -527,6 +537,7 @@ func newTuiModel(cl mailclient.MailClient, lp string, bk *Backend) *tuiModel {
 	// rep is replaced with the program reporter once the TUI is running.
 	m := &tuiModel{
 		mode:                modeIndex,
+		listViewName:        "classic",
 		client:              cl,
 		lpr:                 lp,
 		theme:               render.NewThemeManager(),

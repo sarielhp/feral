@@ -67,7 +67,10 @@ func (s SendService) Send(config *cfg_g.Config, opts cli.SendOptions) error {
 		return err
 	}
 
-	from := accountFromHeader(*acc)
+	from, _, err := verifiedFromHeader(*acc, opts.From)
+	if err != nil {
+		return err
+	}
 
 	toRecipients := expandRecipients(config, opts.To)
 	ccRecipients := expandRecipients(config, opts.Cc)
@@ -152,7 +155,13 @@ func (s SendService) buildOutbound(comp *email.ComposeMessage, opts cli.SendOpti
 	ctx := context.Background()
 	targets := recipients.Visible
 	if opts.Encrypt {
-		targets = s.encryptTargets(ctx, recipients.Visible, acc.GetSendAddress())
+		// Encrypted to the sender the message goes out as -- a send-as
+		// address has its own keyring entry, or none.
+		sender := acc.GetSendAddress()
+		if addr, parseErr := email.ParseAddress(comp.From); parseErr == nil && addr.Address != "" {
+			sender = addr.Address
+		}
+		targets = s.encryptTargets(ctx, recipients.Visible, sender)
 	}
 
 	rawBytes, err := pgp.Protect(ctx, built, pgp.OutboundOptions{
@@ -296,6 +305,21 @@ func (s SendService) sendRaw(config *cfg_g.Config, opts cli.SendOptions) error {
 		return err
 	}
 
+	// A --from on a raw message (the CLI refuses the combination; a
+	// programmatic caller gets the same rule): it must be a verified
+	// address of the account and the address the raw message says it is
+	// from, or the flag would silently not mean what it says.
+	if strings.TrimSpace(opts.From) != "" {
+		_, canonical, errFrom := verifiedFromHeader(*acc, opts.From)
+		if errFrom != nil {
+			return errFrom
+		}
+		rawAddr, errRaw := email.ParseAddress(msg.Header.Get("From"))
+		if errRaw != nil || !strings.EqualFold(rawAddr.Address, canonical) {
+			return fmt.Errorf("--from %s does not match the raw message's From %q", canonical, msg.Header.Get("From"))
+		}
+	}
+
 	if opts.DryRun {
 		_, _ = s.out().Write(opts.RawBytes)
 		fmt.Fprintln(s.out())
@@ -343,9 +367,14 @@ func inferAccountFromFromHeader(config *cfg_g.Config, fromHeader string) string 
 	}
 	addr := addrs[0]
 	for _, acc := range config.Accounts {
-		if strings.EqualFold(acc.Username, addr.Address) ||
-			(acc.UserEmail != "" && strings.EqualFold(acc.UserEmail, addr.Address)) {
-			return acc.Name
+		// The primary send address and every send-as address name
+		// their account, as the login username still does for a raw
+		// message written with it.
+		candidates := append(acc.FromAddresses(), acc.Username)
+		for _, cand := range candidates {
+			if strings.EqualFold(cand, addr.Address) {
+				return acc.Name
+			}
 		}
 	}
 	return ""
@@ -360,6 +389,9 @@ type replyPlan struct {
 	Cc            []string
 	QuotedBody    string
 	Opts          cli.ReplyOptions
+	// From is the reply's From header: --from, else the send-as address
+	// the original was sent to, else the account's primary address.
+	From string
 }
 
 // replyDetails is the reply's headers and quote: to the list alone for
@@ -406,6 +438,13 @@ func (s SendService) Reply(config *cfg_g.Config, opts cli.ReplyOptions) error {
 		subject = opts.Subject
 	}
 
+	// An unverified --from is refused here, before the editor opens or
+	// anything is sent.
+	fromHeader, err := replyFromHeader(acc, origMsg.Header, opts.From)
+	if err != nil {
+		return err
+	}
+
 	plan := replyPlan{
 		Account:       acc,
 		Client:        client,
@@ -415,6 +454,7 @@ func (s SendService) Reply(config *cfg_g.Config, opts cli.ReplyOptions) error {
 		Cc:            append(details.Cc, opts.Cc...),
 		QuotedBody:    details.QuotedBody,
 		Opts:          opts,
+		From:          fromHeader,
 	}
 	if opts.NoQuote {
 		plan.QuotedBody = ""
@@ -440,6 +480,7 @@ func (s SendService) replyInteractive(config *cfg_g.Config, plan replyPlan) erro
 		InReplyTo:   plan.Details.InReplyTo,
 		References:  plan.Details.References,
 		OriginalID:  plan.ResolvedMsgID,
+		From:        plan.From,
 	}
 
 	return s.tui().Compose(config, composeOpts)
@@ -454,10 +495,9 @@ func (s SendService) replyHeadless(config *cfg_g.Config, plan replyPlan) error {
 		return err
 	}
 
-	sendAddr := plan.Account.GetSendAddress()
-	from := sendAddr
-	if name := plan.Account.GetSenderName(); name != "" && sendAddr != "" {
-		from = email.FormatAddress(name, sendAddr)
+	from := plan.From
+	if from == "" {
+		from = accountFromHeader(plan.Account)
 	}
 
 	expandedTo := expandRecipients(config, []string{plan.Details.To})

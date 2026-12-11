@@ -83,10 +83,10 @@ func (m *tuiModel) prepareForward(data []byte) (*forwardPrepared, error) {
 	}
 
 	activeAcc, activeIdx := m.resolveActiveAccount()
-	cfg := m.Config()
-	if cfg == nil {
-		cfg = m.cfg
-	}
+	// A forward sends as the send-as address the original was sent to,
+	// as a reply does.
+	clientIdx, _ := m.clientAccountIndex(m.client)
+	activeAcc, activeIdx, fromHeader := m.fromForHeaders(orig.Header, activeIdx, clientIdx)
 	atts, _ := email.ExtractAttachments(processed.Raw)
 	if atts == nil {
 		atts = []email.Attachment{}
@@ -96,7 +96,7 @@ func (m *tuiModel) prepareForward(data []byte) (*forwardPrepared, error) {
 	state := &composeState{
 		AccountIndex: activeIdx,
 		AccountName:  activeAcc.Name,
-		From:         formatFromHeader(activeAcc, cfg),
+		From:         fromHeader,
 		Subject:      email.FormatForwardSubject(email.DecDecode(dec, orig.Header.Get("Subject"))),
 		Attachments:  atts,
 		IsForward:    true,

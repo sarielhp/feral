@@ -104,6 +104,71 @@ func SetAlias(book *Book, addr, name, oldNick, newNick string) (*Contact, bool, 
 	return c, false, nil
 }
 
+// OldAliasName is the name DisplaceAlias would rename nickname to: the
+// nickname with "_old" added, or "_old2", "_old3" and so on for the first
+// such name no contact in book answers to.
+func OldAliasName(book *Book, nickname string) string {
+	nick := strings.TrimSpace(nickname)
+	candidate := nick + "_old"
+	for i := 2; AliasHolder(book, candidate, "") != nil; i++ {
+		candidate = fmt.Sprintf("%s_old%d", nick, i)
+	}
+	return candidate
+}
+
+// DisplaceAlias renames nickname, as one of its holder's own Aliases, in
+// place to OldAliasName(book, nickname) -- "<nickname>_old", or "_old2" and
+// so on when that name is taken -- and returns the new name and the holder.
+// A nickname the holder answers to only as a nickname its source carries
+// cannot be renamed here, because the next import of that source would
+// bring it back; nor can one nobody answers to. Nothing is written to
+// disk; the caller saves the book.
+func DisplaceAlias(book *Book, nickname string) (renamedTo string, holder *Contact, err error) {
+	nick := strings.TrimSpace(nickname)
+	holder = AliasHolder(book, nick, "")
+	if holder == nil {
+		return "", nil, fmt.Errorf("no contact answers to %q", nick)
+	}
+	i := slices.IndexFunc(holder.Aliases, func(a string) bool { return strings.EqualFold(a, nick) })
+	if i < 0 {
+		source := holder.Source
+		if source == "" {
+			source = "its source"
+		}
+		return "", nil, fmt.Errorf("%q comes from %s and cannot be renamed here", nick, source)
+	}
+	renamedTo = OldAliasName(book, nick)
+	holder.Aliases[i] = renamedTo
+	return renamedTo, holder, nil
+}
+
+// SetAliasDisplacing is SetAlias with a way through a collision: when
+// newNick already names another contact, that holder's alias is renamed
+// away first (see DisplaceAlias), then the alias is set. It returns the
+// contact SetAlias affected, whether it was created, and the name the
+// other holder's alias was renamed to -- "" when nothing was displaced.
+// Both changes are made on the same book, so a caller saving through
+// Update writes them together or not at all; a failure after the rename
+// also restores the book as it was in memory. Nothing is written to disk.
+func SetAliasDisplacing(book *Book, addr, name, oldNick, newNick string) (*Contact, bool, string, error) {
+	trimmed := strings.TrimSpace(newNick)
+	if book == nil || trimmed == "" || AliasHolder(book, trimmed, addr) == nil {
+		c, created, err := SetAlias(book, addr, name, oldNick, newNick)
+		return c, created, "", err
+	}
+	before := cloneContacts(book.Contacts)
+	renamedTo, _, err := DisplaceAlias(book, trimmed)
+	if err != nil {
+		return nil, false, "", err
+	}
+	c, created, err := SetAlias(book, addr, name, oldNick, newNick)
+	if err != nil {
+		book.Contacts = before
+		return nil, false, "", err
+	}
+	return c, created, renamedTo, nil
+}
+
 // AliasHolder is the contact, other than the one holding exceptAddr, that
 // answers to nickname, or nil when none does.
 func AliasHolder(book *Book, nickname, exceptAddr string) *Contact {

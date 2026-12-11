@@ -15,7 +15,7 @@ import (
 // A pull takes from another machine's configuration whatever this one is
 // missing (`config pull`). It is a merge with no common ancestor, so it can
 // only add: a value set there and unset here is taken, a set is united, an
-// account, a link or a rule that exists only there is added -- and a value
+// account, a link, a list view or a rule that exists only there is added -- and a value
 // both machines set, differently, keeps this machine's and is reported. A
 // deletion never travels: what was removed here comes back from a machine
 // that still has it. plans/config_sync.md is the merge that knows better.
@@ -96,6 +96,8 @@ func (p *puller) settings(lt, rt, seed map[string]any) {
 		switch {
 		case key == "links":
 			v = p.links(l, rt[key], lt["accounts"])
+		case key == "list_views":
+			v = p.listViews(l, rt[key])
 		case slices.Contains(pullDefaultKeys, key):
 			v = p.accountReference(key, l, rt[key], lt["accounts"])
 		default:
@@ -281,6 +283,8 @@ func (p *puller) account(lm, rm map[string]any) map[string]any {
 			continue
 		case key == "rules":
 			v = p.rules(path+".rules", lookup(lm, key), rm[key])
+		case key == "send_as":
+			v = p.sendAs(path+".send_as", lookup(lm, key), rm[key])
 		case key == "aliases":
 			v = p.value(path+".aliases", lookup(lm, key), p.freeAliases(name, rm[key]))
 		default:
@@ -352,6 +356,40 @@ func ruleKey(rule any) string {
 		cfg_acc.NormalizeListID(list)
 }
 
+// sendAs pulls an account's send-as addresses, keyed by address:
+// one only remote has is added at the end, one both have keeps this
+// machine's entry (its verified date and name are this machine's proof),
+// and nothing is ever removed -- a deletion never travels in a pull.
+func (p *puller) sendAs(path string, l, r any) any {
+	lList, _ := l.([]any)
+	rList, ok := r.([]any)
+	if !ok {
+		return l
+	}
+	for _, rr := range rList {
+		key := sendAsKey(rr)
+		if key == "" {
+			continue
+		}
+		i := slices.IndexFunc(lList, func(lr any) bool { return sendAsKey(lr) == key })
+		switch {
+		case i < 0:
+			p.added(path, rr)
+			lList = append(lList, rr)
+		case !reflect.DeepEqual(lList[i], rr):
+			p.kept(path, lList[i], rr)
+		}
+	}
+	return lList
+}
+
+// sendAsKey is a send_as entry's address, lower-cased: the collection's key.
+func sendAsKey(entry any) string {
+	m, _ := entry.(map[string]any)
+	addr, _ := m["address"].(string)
+	return strings.ToLower(strings.TrimSpace(addr))
+}
+
 // links pulls the links. A link is one whole: one only remote has is added,
 // and one both have, differently, keeps this machine's rather than becoming
 // half of each. A link whose name could not be a symlink here, or whose
@@ -383,6 +421,38 @@ func (p *puller) links(l, r, accounts any) any {
 		}
 	}
 	return lm
+}
+
+// listViews pulls the user list views. A view is one whole, keyed by its
+// name as accounts are: one only remote has is added at the end, and one
+// both have, differently, keeps this machine's rather than becoming half
+// of each -- as links are pulled. A remote entry with no name is left.
+func (p *puller) listViews(l, r any) any {
+	rList, ok := r.([]any)
+	if !ok {
+		return l
+	}
+	lList, _ := l.([]any)
+	for _, rv := range rList {
+		rm, isView := rv.(map[string]any)
+		name := entryName(rm)
+		if !isView || name == "" {
+			continue
+		}
+		path := "list_views." + name
+		if i := indexByName(lList, name); i >= 0 {
+			if !reflect.DeepEqual(lList[i], rv) {
+				p.kept(path, lList[i], rv)
+			}
+			continue
+		}
+		p.added(path, rv)
+		lList = append(lList, rv)
+	}
+	if len(lList) == 0 {
+		return l
+	}
+	return lList
 }
 
 // linkAccountHere reports whether a link names no account, or one in list.

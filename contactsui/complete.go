@@ -1,8 +1,10 @@
 package contactsui
 
 import (
+	"fmt"
 	"strings"
 
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/email"
 )
@@ -63,6 +65,185 @@ func (c Completer) named(addr string) string {
 		}
 	}
 	return addr
+}
+
+// ExpandExact resolves one recipient typed on a command line strictly: an
+// explicit "Name <addr>" or a whole address is kept (an address gains its
+// contact's name only on an exact match, as Expand does), and anything else
+// must be exactly one contact's alias, full name, or one whole word of that
+// name. Ambiguity and every other spelling are errors, never a best guess;
+// the fuzzy search stays in the compose screen's Tab and F5. An unknown
+// item may name the one alias containing it as a suggestion, but it is
+// still an error: nothing is auto-selected.
+func (c Completer) ExpandExact(item string) (string, error) {
+	item = strings.TrimSpace(item)
+	if item == "" || strings.Contains(item, "<") {
+		return item, nil
+	}
+	if email.IsValidEmail(item) {
+		return c.named(item), nil
+	}
+	stages := []func(string) []contacts.Contact{c.aliasMatches, c.fullNameMatches, c.nameWordMatches}
+	for _, matchesOf := range stages {
+		if out, found, err := exactOutcome(item, matchesOf(item)); found {
+			return out, err
+		}
+	}
+	return "", unknownRecipientError(c.Book, item)
+}
+
+// unknownRecipientError is ExpandExact's refusal of an item no stage
+// matched: what it is not, then either the one alias containing item or the
+// contacts search that would find it. The suggestion is only ever named --
+// coming this far, nothing is auto-selected.
+func unknownRecipientError(book *contacts.Book, item string) error {
+	first := fmt.Sprintf("%q is not an alias, a contact's name or an email address.", item)
+	if alias, ct, ok := aliasSuggestion(book, item); ok {
+		return fmt.Errorf("%s\n%s", first, suggestionLine(alias, ct))
+	}
+	lookup := cfg_g.JoinCommandLine([]string{item})
+	return fmt.Errorf("%s\nSearch the contacts with: feral contacts lookup %s", first, lookup)
+}
+
+// aliasSuggestion is the one contact, groups included, with an alias
+// holding item as a case-insensitive substring -- aliases only, never a
+// name, an address or the history, and never a contact with no recipient
+// to suggest. Several contacts, or none, give ok false.
+func aliasSuggestion(book *contacts.Book, item string) (string, contacts.Contact, bool) {
+	needle := strings.ToLower(item)
+	matches := exactBookContacts(book, func(ct contacts.Contact) bool {
+		_, holds := firstContainingAlias(ct, needle)
+		return holds
+	})
+	if len(matches) != 1 {
+		return "", contacts.Contact{}, false
+	}
+	alias, _ := firstContainingAlias(matches[0], needle)
+	return alias, matches[0], true
+}
+
+// firstContainingAlias is the first of ct's aliases, in AllAliases order,
+// holding needle (already lower-cased) as a substring.
+func firstContainingAlias(ct contacts.Contact, needle string) (string, bool) {
+	for _, alias := range ct.AllAliases() {
+		if strings.Contains(strings.ToLower(alias), needle) {
+			return alias, true
+		}
+	}
+	return "", false
+}
+
+// suggestionLine names the alias the user most likely meant, with the
+// recipient it resolves to -- for a group, how many addresses it stands
+// for rather than the list itself.
+func suggestionLine(alias string, ct contacts.Contact) string {
+	if ct.IsGroup() {
+		return fmt.Sprintf("Did you mean the group alias %q (%d addresses)?", alias, len(ct.Emails))
+	}
+	return fmt.Sprintf("Did you mean the alias %q (%s)?", alias, exactRecipient(ct))
+}
+
+// ExpandAllExact expands every recipient in items, each of which may hold
+// several separated by commas, failing on the first that ExpandExact refuses.
+func (c Completer) ExpandAllExact(items []string) ([]string, error) {
+	var out []string
+	for _, item := range items {
+		for _, part := range email.SplitAddressList(item) {
+			expanded, err := c.ExpandExact(part)
+			if err != nil {
+				return nil, err
+			}
+			if expanded != "" {
+				out = append(out, expanded)
+			}
+		}
+	}
+	return out, nil
+}
+
+// exactOutcome settles one stage of ExpandExact: no match passes to the next
+// stage, one match is its recipient, and several name them all.
+func exactOutcome(item string, matches []contacts.Contact) (string, bool, error) {
+	switch len(matches) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return exactRecipient(matches[0]), true, nil
+	default:
+		return "", true, ambiguousExactError(item, matches)
+	}
+}
+
+func ambiguousExactError(item string, matches []contacts.Contact) error {
+	names := make([]string, 0, len(matches))
+	for _, m := range matches {
+		names = append(names, exactRecipient(m))
+	}
+	return fmt.Errorf("%q matches %d contacts: %s; use an alias or the address", item, len(matches), strings.Join(names, ", "))
+}
+
+// aliasMatches is every contact, groups included, answering to item as an
+// alias, ignoring case.
+func (c Completer) aliasMatches(item string) []contacts.Contact {
+	return exactBookContacts(c.Book, func(ct contacts.Contact) bool {
+		for _, alias := range ct.AllAliases() {
+			if strings.EqualFold(alias, item) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// fullNameMatches is every person whose whole name item is, with runs of
+// whitespace collapsed, ignoring case.
+func (c Completer) fullNameMatches(item string) []contacts.Contact {
+	needle := collapseWhitespace(item)
+	return exactBookContacts(c.Book, func(ct contacts.Contact) bool {
+		return !ct.IsGroup() && strings.EqualFold(collapseWhitespace(ct.Name), needle)
+	})
+}
+
+// nameWordMatches is every person with a whole word of their name equal to
+// item, ignoring case: never a substring or prefix of a word, and never an
+// address part.
+func (c Completer) nameWordMatches(item string) []contacts.Contact {
+	needle := collapseWhitespace(item)
+	return exactBookContacts(c.Book, func(ct contacts.Contact) bool {
+		if ct.IsGroup() {
+			return false
+		}
+		for _, word := range strings.Fields(ct.Name) {
+			if strings.EqualFold(strings.TrimSuffix(word, ","), needle) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// exactBookContacts is the book contacts keep holds, in book order, with the
+// addressless dropped: a group with no emails and a person with no address
+// cannot be a recipient, so they count as no match.
+func exactBookContacts(book *contacts.Book, keep func(contacts.Contact) bool) []contacts.Contact {
+	if book == nil {
+		return nil
+	}
+	var out []contacts.Contact
+	for _, ct := range book.Contacts {
+		if keep(ct) && exactRecipient(ct) != "" {
+			out = append(out, ct)
+		}
+	}
+	return out
+}
+
+func exactRecipient(ct contacts.Contact) string {
+	return Recipient(contacts.ScoredContact{Contact: ct})
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // ExpandAll expands every recipient in items, each of which may hold several

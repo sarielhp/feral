@@ -42,6 +42,9 @@ const (
 	actAttachments = "attachments"
 	actHeaders     = "headers"
 	actLoadMore    = "load_more"
+	actNextView    = "next_view"
+	actPrevView    = "prev_view"
+	actEditViews   = "edit_views"
 )
 
 // keyHandler runs an action.
@@ -140,6 +143,9 @@ func sharedActions() []actionDef {
 		act("saved_searches", (*tuiModel).openSavedSearches, "f7"),
 		act("deadlines", (*tuiModel).openDeadlinesAgenda, "D"),
 		act("meeting_ics", (*tuiModel).meetingToICS, "C"),
+		act(actNextView, (*tuiModel).nextListView, "alt+v"),
+		act(actPrevView, (*tuiModel).prevListView, "alt+V"),
+		act(actEditViews, (*tuiModel).openViewEditor, "ctrl+v"),
 	}
 }
 
@@ -166,7 +172,11 @@ var (
 )
 
 func init() {
-	keyTable = &keymap.Table{Reserved: reservedKeys(), ReservedPrefixes: map[string]string{"alt+": "the menu"}}
+	// No "alt+" prefix is reserved: an Alt chord bound to an action runs
+	// it (the view actions by default), and any other Alt chord opens the
+	// menu in the dispatchers, as it always has. The bare Alt key itself
+	// stays reserved in reservedKeys.
+	keyTable = &keymap.Table{Reserved: reservedKeys()}
 	keyHandlers = map[string]map[string]keyHandler{}
 	groups := []struct {
 		name string
@@ -190,18 +200,26 @@ func init() {
 // DefaultKeysJSON is the default keymap as a keys file (feral utils keys).
 func DefaultKeysJSON() []byte { return keyTable.JSON() }
 
+// tuiConfigDir is the configuration directory the TUI's own files live in
+// -- keys.json, and tui_state.json beside it: cfg's when it has one, else
+// the user's.
+func tuiConfigDir(cfg *cfg_g.Config) (string, error) {
+	if cfg != nil && cfg.ConfigDir != "" {
+		return cfg.ConfigDir, nil
+	}
+	dir, err := cfg_g.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("find the configuration directory: %w", err)
+	}
+	return dir, nil
+}
+
 // loadKeymap reads keys.json from the configuration directory. A broken one
 // is an error, and the TUI does not start: half a keymap is worse than none.
 func loadKeymap(cfg *cfg_g.Config) (*keymap.Keymap, error) {
-	dir := ""
-	if cfg != nil {
-		dir = cfg.ConfigDir
-	}
-	if dir == "" {
-		var err error
-		if dir, err = cfg_g.UserConfigDir(); err != nil {
-			return nil, fmt.Errorf("find the keys file: %w", err)
-		}
+	dir, err := tuiConfigDir(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("find the keys file: %w", err)
 	}
 	return keymap.Load(keyTable, dir)
 }

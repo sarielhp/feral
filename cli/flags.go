@@ -38,6 +38,7 @@ var (
 	flagSendSign    bool
 	flagSendEncrypt bool
 	flagSendPgpKey  string
+	flagSendFrom    string
 
 	flagSnoozeUntil  string
 	flagSnoozeList   bool
@@ -69,6 +70,7 @@ var (
 	flagReplyHeadless bool
 	flagReplyNoQuote  bool
 	flagReplyNoSig    bool
+	flagReplyFrom     string
 
 	flagExportOutput string
 	flagExportFormat string
@@ -93,6 +95,17 @@ var (
 	flagRuleRemoteRmYes     bool
 	flagRuleRemoteKeepLocal bool
 	flagLearnHamFolder      string
+
+	// account send-as add: the display name and how long to wait.
+	flagSendAsName    string
+	flagSendAsWait    time.Duration
+	flagSendAsRecheck bool
+
+	// account send-as test: where the test messages go, how long to
+	// wait for them all, and whether to keep them afterwards.
+	flagSendAsTrialTo   string
+	flagSendAsTrialWait time.Duration
+	flagSendAsTrialKeep bool
 
 	// account signature: where the new signature comes from.
 	flagAccountSigFile  string

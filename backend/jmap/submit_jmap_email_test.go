@@ -6,22 +6,12 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-
-	"github.com/sarielhp/feral/cfg_acc"
-	"github.com/sarielhp/feral/cfg_g"
-	"github.com/sarielhp/feral/report"
-
-	"git.sr.ht/~rockorager/go-jmap"
-	"git.sr.ht/~rockorager/go-jmap/mail/emailsubmission"
 )
 
 // SendMail's submission step is the step that sends: an EmailSubmission/set
 // method-level error must be returned, not reported as a sent message. (The
 // SendEmail path's submitEmail already does this; submitJMAPEmail does not.)
 func TestSubmitJMAPEmail_MethodError(t *testing.T) {
-	sess := newTestMailSession("https://test.local/api")
-	sess.RawCapabilities[emailsubmission.URI] = []byte("{}")
-
 	transport := mockTransport(func(req *http.Request) *http.Response {
 		body, _ := io.ReadAll(req.Body)
 		var respBody string
@@ -39,18 +29,9 @@ func TestSubmitJMAPEmail_MethodError(t *testing.T) {
 		}
 	})
 
-	c := &client{
-		config:  &cfg_g.Config{},
-		account: cfg_acc.AccountConfig{Name: "test", Username: "me@example.com"},
-		accID:   "acc-1",
-		rep:     report.Or(nil),
-		client: &jmap.Client{
-			Session:    sess,
-			HttpClient: &http.Client{Transport: transport},
-		},
-	}
+	c := jmapClientWithTransport(transport)
 
-	err := c.submitJMAPEmail("m1", "b@example.com")
+	err := c.submitJMAPEmail("m1", "b@example.com", "me@example.com")
 	if err == nil {
 		t.Fatal("submitJMAPEmail returned nil after EmailSubmission/set answered serverFail")
 	} else if !strings.Contains(err.Error(), "serverFail") {

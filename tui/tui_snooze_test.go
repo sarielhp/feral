@@ -90,7 +90,7 @@ func TestSnoozeKeyRefusedReadOnly(t *testing.T) {
 	m.emails = []email.Email{{ID: "snz-ro", Subject: "Later"}}
 	m.eIdx, m.selectedID, m.mode = 0, "snz-ro", modeDetail
 
-	if cmd := press(m, "H"); cmd != nil || m.inSnoozePrompt {
+	if cmd := press(m, "H"); !onlyNoticeExpiry(cmd) || m.inSnoozePrompt {
 		t.Fatal("H opened the snooze prompt under --read-only")
 	}
 	if len(mock.MovedEmails) != 0 || len(snoozeRecord(t, root)) != 0 {

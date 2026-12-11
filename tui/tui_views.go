@@ -324,9 +324,11 @@ func joinCol(cols ...render.ColoredString) render.ColoredString {
 	return render.ColoredString{Segments: all}
 }
 
-// emailRows renders the index rows for emails[start:end] at the given widths.
+// emailRows renders the index rows for emails[start:end] at the given
+// width, in the current list view resolved once for the whole listing.
 // It is the shared body of the full index and the split-view index pane.
-func (m *tuiModel) emailRows(start, end, width, subjWidth int) []string {
+func (m *tuiModel) emailRows(start, end, width int) []string {
+	view := m.listView()
 	t := m.theme.Theme()
 	rows := make([]string, 0, end-start)
 	for i := start; i < end; i++ {
@@ -335,7 +337,7 @@ func (m *tuiModel) emailRows(start, end, width, subjWidth int) []string {
 			idxVal = i + 1
 		}
 		ghosted := m.isPending(m.emails[i].ID)
-		row := render.EmailRowStyled(m.emails[i], width, subjWidth, idxVal, render.RowStyle{
+		row := view.Row(m.emails[i], width, idxVal, render.RowStyle{
 			Highlight: i == m.eIdx, Ghosted: ghosted, Tagged: m.isTagged(m.emails[i].ID),
 		})
 		rows = append(rows, indexZone(i, row.Render(t)))
@@ -345,11 +347,9 @@ func (m *tuiModel) emailRows(start, end, width, subjWidth int) []string {
 
 func renderIndex(m *tuiModel) string {
 	width := m.width
-	headerWidth := m.indexHeaderWidth(width)
-	subjWidth := width - headerWidth
 	t := m.theme.Theme()
 
-	numLines := m.height - 2 - m.bannerLines()
+	numLines := m.height - 1 - m.bannerLines()
 	if numLines <= 0 {
 		numLines = 1
 	}
@@ -382,15 +382,15 @@ func renderIndex(m *tuiModel) string {
 		if end > len(m.emails) {
 			end = len(m.emails)
 		}
-		return strings.Join(m.emailRows(start, end, width, subjWidth), "\n")
+		return strings.Join(m.emailRows(start, end, width), "\n")
 	}
 
-	start := m.indexStart
+	start := max(0, m.indexStart)
 	end := start + numLines
 	if end > len(m.emails) {
 		end = len(m.emails)
 	}
-	lines = m.emailRows(start, end, width, subjWidth)
+	lines = m.emailRows(start, end, width)
 	for len(lines) < numLines {
 		lines = append(lines, "")
 	}
@@ -508,8 +508,13 @@ func renderErrorBanner(m *tuiModel) string {
 
 func renderUndoSpamBanner(m *tuiModel) string {
 	bannerText := " ↩ " + m.undoSpamBanner + " "
+	if m.width > 0 {
+		bannerText = terminal.Truncate(bannerText, m.width)
+	}
 	return lipgloss.NewStyle().
 		Width(m.width).
+		MaxWidth(m.width).
+		MaxHeight(1).
 		Background(lipgloss.Color("#d84315")).
 		Foreground(lipgloss.Color("#ffffff")).
 		Bold(true).

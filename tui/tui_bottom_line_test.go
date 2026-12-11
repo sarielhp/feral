@@ -1,9 +1,12 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
+	"github.com/charmbracelet/x/ansi"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
@@ -207,6 +210,18 @@ func TestMovePrompt_EmptyDestinationSaysSo(t *testing.T) {
 	if m.countTagged() != 3 {
 		t.Errorf("tagged set changed: %d", m.countTagged())
 	}
+	// The prompt keeps the bottom line; the notice is on the row above it,
+	// and the screen is still exactly its height.
+	lines := strings.Split(m.View(), "\n")
+	if len(lines) != m.height {
+		t.Fatalf("view has %d lines, want %d", len(lines), m.height)
+	}
+	if last := ansi.Strip(lines[len(lines)-1]); !strings.Contains(last, "Move 3 to") {
+		t.Errorf("bottom line is not the move prompt: %q", last)
+	}
+	if above := ansi.Strip(lines[len(lines)-2]); !strings.Contains(above, "No destination given") {
+		t.Errorf("notice is not on the row above the prompt: %q", above)
+	}
 }
 
 // TestHeaderLevel_MarkerInSplitPreview: the split preview shows the same
@@ -220,5 +235,190 @@ func TestHeaderLevel_MarkerInSplitPreview(t *testing.T) {
 	m.eIdx = 0
 	if screen := screenText(m); !strings.Contains(screen, "Headers: brief (i)") {
 		t.Errorf("split preview lacks the brief marker:\n%s", screen)
+	}
+}
+
+// A notice in the list takes the key-hint line for its TTL: the line
+// count and indexLines are unchanged, and the hints come back after.
+func TestNotice_OnHintLineNothingShifts(t *testing.T) {
+	m := hintListModel(t, 120, 24, 30)
+	linesWithout := m.indexLines()
+	if cmd := m.showNotice("Saved locally"); cmd == nil {
+		t.Fatal("showNotice gave no expiry tick")
+	}
+	lines := screenLines(screenText(m))
+	if len(lines) != m.height {
+		t.Errorf("view has %d lines with a notice, want %d", len(lines), m.height)
+	}
+	if last := lines[len(lines)-1]; !strings.Contains(last, "Saved locally") || strings.Contains(last, "E archive") {
+		t.Errorf("last line %q, want the notice and not the hints", last)
+	}
+	if got := m.indexLines(); got != linesWithout {
+		t.Errorf("indexLines with a notice %d, want %d as without", got, linesWithout)
+	}
+	m.noticeTime = time.Now().Add(-noticeTTL - time.Second)
+	if last := lastLine(screenText(m)); !strings.Contains(last, "E archive") || strings.Contains(last, "Saved locally") {
+		t.Errorf("last line %q after the TTL, want the hints back", last)
+	}
+}
+
+// While the ; menu is open it keeps the bottom line and the notice is
+// not drawn at all.
+func TestNotice_WaitsUnderTheTagMenu(t *testing.T) {
+	m := hintListModel(t, 120, 24, 30)
+	m.taggedIDs = map[email.ID]bool{"m01": true}
+	press(m, ";")
+	if !m.inTagPrefix {
+		t.Fatal("; did not open the tag prefix")
+	}
+	_ = m.showNotice("Saved locally")
+	lines := screenLines(screenText(m))
+	if len(lines) != m.height {
+		t.Errorf("view has %d lines, want %d", len(lines), m.height)
+	}
+	if last := lines[len(lines)-1]; !strings.Contains(last, "E:archive") || strings.Contains(last, "Saved locally") {
+		t.Errorf("last line %q, want the ; menu and not the notice", last)
+	}
+}
+
+// In the message view a notice is drawn over the last row: the top bar
+// and the selected row stay put and the line count is the height.
+func TestNotice_OverLastRowInMessageView(t *testing.T) {
+	m := hintListModel(t, 80, 24, 12)
+	m.mode = modeDetail
+	before := screenLines(screenText(m))
+	_ = m.showNotice("Saved locally")
+	lines := screenLines(screenText(m))
+	if len(lines) != m.height {
+		t.Fatalf("message view has %d lines with a notice, want %d", len(lines), m.height)
+	}
+	if last := lines[len(lines)-1]; !strings.Contains(last, "Saved locally") {
+		t.Errorf("last line %q, want the notice over it", last)
+	}
+	if lines[0] != before[0] {
+		t.Errorf("top bar moved:\nbefore %q\nafter  %q", before[0], lines[0])
+	}
+	if lines[1] != before[1] {
+		t.Errorf("selected row moved:\nbefore %q\nafter  %q", before[1], lines[1])
+	}
+}
+
+// With the key hints off a notice replaces the last list row itself.
+func TestNotice_ReplacesLastListRowWithoutHints(t *testing.T) {
+	m := hintListModel(t, 80, 24, 30)
+	m.cfg.Prefs.TuiKeyHints = false
+	before := screenLines(screenText(m))
+	_ = m.showNotice("Saved locally")
+	lines := screenLines(screenText(m))
+	if len(lines) != m.height {
+		t.Fatalf("view has %d lines with a notice, want %d", len(lines), m.height)
+	}
+	if last := lines[len(lines)-1]; !strings.Contains(last, "Saved locally") || strings.Contains(last, "Subject") {
+		t.Errorf("last line %q, want the notice in place of the last list row", last)
+	}
+	if lines[len(lines)-2] != before[len(before)-2] {
+		t.Errorf("row above the notice moved:\nbefore %q\nafter  %q", before[len(before)-2], lines[len(lines)-2])
+	}
+	if !strings.Contains(before[len(before)-1], "Subject") {
+		t.Errorf("last row before the notice %q, want a list row it replaces", before[len(before)-1])
+	}
+}
+
+// The error banner keeps the last line: a notice sits on the row above
+// it, replacing the last content row.
+func TestNotice_AboveTheErrorBanner(t *testing.T) {
+	m := hintListModel(t, 80, 24, 30)
+	m.cfg.Prefs.TuiKeyHints = false
+	m.err = errors.New("invented failure")
+	m.showError = true
+	_ = m.showNotice("Saved locally")
+	lines := screenLines(screenText(m))
+	if len(lines) != m.height {
+		t.Fatalf("view has %d lines, want %d", len(lines), m.height)
+	}
+	if last := lines[len(lines)-1]; !strings.Contains(last, "invented failure") {
+		t.Errorf("last line %q, want the error banner", last)
+	}
+	if above := lines[len(lines)-2]; !strings.Contains(above, "Saved locally") {
+		t.Errorf("line above the error %q, want the notice", above)
+	}
+}
+
+// When both are showing the undo-spam banner wins over a notice: it
+// names the key to press.
+func TestUndoSpamBanner_WinsOverANotice(t *testing.T) {
+	m := hintListModel(t, 120, 24, 30)
+	m.undoSpamBanner = "Marked as spam. Undo spam marking by pressing 'u' (3s)"
+	m.lastSpammedTime = time.Now()
+	_ = m.showNotice("Saved locally")
+	lines := screenLines(screenText(m))
+	if len(lines) != m.height {
+		t.Fatalf("view has %d lines, want %d", len(lines), m.height)
+	}
+	if last := lines[len(lines)-1]; !strings.Contains(last, "Marked as spam") || strings.Contains(last, "Saved locally") {
+		t.Errorf("last line %q, want the undo-spam banner and not the notice", last)
+	}
+	if strings.Contains(screenText(m), "Saved locally") {
+		t.Errorf("notice drawn beside the undo-spam banner:\n%s", screenText(m))
+	}
+}
+
+// Kinds carry their durations and colours, and every way of showing one
+// returns the tick that redraws at its expiry.
+func TestNoticeKinds_DurationsColoursAndTicks(t *testing.T) {
+	if noticeTTL != 2*time.Second {
+		t.Errorf("noticeTTL = %v, want 2s", noticeTTL)
+	}
+	if simulatedNoticeTTL != 3*time.Second {
+		t.Errorf("simulatedNoticeTTL = %v, want 3s", simulatedNoticeTTL)
+	}
+	m := hintListModel(t, 80, 24, 3)
+	if cmd := m.showNotice("Done locally"); cmd == nil || m.noticeKind != noticeDone {
+		t.Errorf("showNotice: cmd nil %v, kind %v, want a tick and done", cmd == nil, m.noticeKind)
+	}
+	if cmd := m.showInfoNotice("For your information"); cmd == nil || m.noticeKind != noticeInfo {
+		t.Errorf("showInfoNotice: cmd nil %v, kind %v, want a tick and info", cmd == nil, m.noticeKind)
+	}
+	m.noticeTime = time.Now().Add(-2500 * time.Millisecond)
+	if m.noticeVisible() {
+		t.Error("an info notice is still visible 2.5s on, want it gone at 2s")
+	}
+	if cmd := m.showReadOnlyWould("archive", 12, ""); cmd == nil || m.noticeKind != noticeSimulated {
+		t.Errorf("showReadOnlyWould: cmd nil %v, kind %v, want a tick and simulated", cmd == nil, m.noticeKind)
+	}
+	m.noticeTime = time.Now().Add(-2500 * time.Millisecond)
+	if !m.noticeVisible() {
+		t.Error("a simulated notice is gone 2.5s on, want it held for 3s")
+	}
+	m.noticeTime = time.Now().Add(-3500 * time.Millisecond)
+	if m.noticeVisible() {
+		t.Error("a simulated notice is still visible 3.5s on, want it gone at 3s")
+	}
+	for _, tc := range []struct {
+		kind noticeKind
+		bg   string
+		fg   string
+	}{
+		{noticeDone, "#2e7d32", "#ffffff"},
+		{noticeInfo, "#1565c0", "#ffffff"},
+		{noticeSimulated, "#ff8f00", "#000000"},
+	} {
+		if bg, fg := noticeColours(tc.kind); bg != tc.bg || fg != tc.fg {
+			t.Errorf("noticeColours(%v) = %q on %q, want %q on %q", tc.kind, fg, bg, tc.fg, tc.bg)
+		}
+	}
+}
+
+// A notice longer than the screen is cut with terminal.Truncate
+// semantics: never wider than the width in cells, cut marked.
+func TestNotice_CutToTheWidth(t *testing.T) {
+	m := hintListModel(t, 40, 24, 3)
+	_ = m.showNotice(strings.Repeat("invented ", 20))
+	line := email.StripEscapeSequences(renderNotice(m))
+	if got := terminal.Cells(line); got > 40 {
+		t.Errorf("rendered notice is %d cells at width 40: %q", got, line)
+	}
+	if !strings.Contains(line, "…") {
+		t.Errorf("cut notice %q lacks the cut mark", line)
 	}
 }

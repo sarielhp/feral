@@ -27,7 +27,9 @@ func SendCmd(session *Session) clihelp.Command {
 			"Without -s, and with an LLM endpoint configured, the subject line is written by the model from the body and the " +
 			"attachment names and printed before the send; set llm_auto_subject to false to keep sending without one. " +
 			"The account's signature (`account signature`) is appended under a \"-- \" line unless the body already has " +
-			"such a line or --no-signature is given; a --raw message is sent as it is.",
+			"such a line or --no-signature is given; a --raw message is sent as it is. " +
+			"--from sends as the account's primary address or a send-as address (`account send-as import` or `account send-as add`); " +
+			"any other address is refused, and --from does not apply to a --raw message, which already carries its From.",
 		Notes: []clihelp.Note{
 			{Heading: "Sending later (--at)", Text: "With --at the message is built now, queued in the outbox with a due time, " +
 				"and sent by the first outbox flush at or after it: feral watch flushes after every clean poll, or run " +
@@ -54,6 +56,7 @@ func SendCmd(session *Session) clihelp.Command {
 			clihelp.Bool(&flagSendSign, "--sign", false, "PGP-sign the message body."),
 			clihelp.Bool(&flagSendEncrypt, "--encrypt", false, "PGP-encrypt; fails unless all recipients have keys."),
 			clihelp.String(&flagSendPgpKey, "--pgp-key <id>", "", "Key to sign with (default: account key, else gpg's)."),
+			clihelp.String(&flagSendFrom, "--from <address>", "", "Send from this send-as address."),
 		},
 		OptionsValidator: clihelp.ValidateOptions(
 			clihelp.MutuallyExclusive("body", "include", "raw"),
@@ -77,6 +80,9 @@ func runSend(session *Session, recipients []string) error {
 	if flagSendRaw {
 		if flagSendSign || flagSendEncrypt {
 			return fmt.Errorf("%w: --sign and --encrypt apply to a message this command builds; a --raw message must be signed or encrypted before it is piped in", app.ErrUsage)
+		}
+		if strings.TrimSpace(flagSendFrom) != "" {
+			return fmt.Errorf("%w: --from applies to a message this command builds; a --raw message already carries its From", app.ErrUsage)
 		}
 		return runSendRaw(session, recipients)
 	}
@@ -129,6 +135,7 @@ func runSend(session *Session, recipients []string) error {
 		Sign:        flagSendSign,
 		Encrypt:     flagSendEncrypt,
 		PgpKeyID:    flagSendPgpKey,
+		From:        flagSendFrom,
 	}
 	fillSubjectFromLLM(session, &opts)
 

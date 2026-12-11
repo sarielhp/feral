@@ -90,6 +90,7 @@ var fsmPaths = map[screen][]string{
 	scrRuleForm:        {"K"},
 	scrRuleFolderPick:  {"K", "tab", "tab", "ctrl+g"},
 	scrScreener:        {";", "n"},
+	scrViewEditor:      {"ctrl+v"},
 }
 
 // fsmKeys is what the random walk presses. In-process nothing can escape, so
@@ -99,7 +100,8 @@ var fsmKeys = func() []string {
 	keys := []string{
 		"up", "down", "left", "right", "enter", "esc", "tab", "pgup", "pgdown", "home", "end",
 		"backspace", " ", "shift+left", "shift+right", "shift+tab", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
-		"f8", "ctrl+a", "ctrl+u", "ctrl+d", "ctrl+f", "ctrl+p", "ctrl+q", "ctrl+c", "ctrl+y", "ctrl+r", "ctrl+t",
+		"f8", "ctrl+a", "ctrl+u", "ctrl+d", "ctrl+e", "ctrl+f", "ctrl+o", "ctrl+p", "ctrl+q", "ctrl+c", "ctrl+y", "ctrl+r", "ctrl+t", "ctrl+v",
+		"alt+v", "alt+V",
 	}
 	for _, r := range "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/~!;+-?|.,=<>*שלום" {
 		keys = append(keys, string(r))
@@ -115,11 +117,14 @@ func fsmKey(name string) tea.KeyMsg {
 		" ": tea.KeySpace, "shift+left": tea.KeyShiftLeft, "shift+right": tea.KeyShiftRight, "shift+tab": tea.KeyShiftTab,
 		"f1": tea.KeyF1, "f2": tea.KeyF2, "f3": tea.KeyF3, "f4": tea.KeyF4, "f5": tea.KeyF5,
 		"f6": tea.KeyF6, "f7": tea.KeyF7, "f8": tea.KeyF8, "ctrl+a": tea.KeyCtrlA, "ctrl+u": tea.KeyCtrlU,
-		"ctrl+d": tea.KeyCtrlD, "ctrl+f": tea.KeyCtrlF, "ctrl+p": tea.KeyCtrlP, "ctrl+q": tea.KeyCtrlQ, "ctrl+c": tea.KeyCtrlC,
-		"ctrl+y": tea.KeyCtrlY, "ctrl+r": tea.KeyCtrlR, "ctrl+t": tea.KeyCtrlT,
+		"ctrl+d": tea.KeyCtrlD, "ctrl+e": tea.KeyCtrlE, "ctrl+f": tea.KeyCtrlF, "ctrl+o": tea.KeyCtrlO, "ctrl+p": tea.KeyCtrlP, "ctrl+q": tea.KeyCtrlQ, "ctrl+c": tea.KeyCtrlC,
+		"ctrl+y": tea.KeyCtrlY, "ctrl+r": tea.KeyCtrlR, "ctrl+t": tea.KeyCtrlT, "ctrl+v": tea.KeyCtrlV,
 	}
 	if kt, ok := named[name]; ok {
 		return tea.KeyMsg{Type: kt}
+	}
+	if rest, ok := strings.CutPrefix(name, "alt+"); ok && len([]rune(rest)) == 1 {
+		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(rest), Alt: true}
 	}
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(name)}
 }
@@ -231,7 +236,7 @@ var fsmFrames = map[screen]string{
 	scrDiag: frameDiag, scrSavedSearches: frameVirtual, scrRecent: frameRecent,
 	scrFolderTree: frameTree, scrBlock: frameBlock, scrRemoveConfirm: frameConfirm, scrUnsubscribe: frameUnsub, scrSort: frameSort, scrSpamMenu: frameSpam,
 	scrQuitConfirm: frameQuit, scrSaveHelp: frameSaveHelp, scrTriage: frameTriage, scrAttFinder: frameAttFinder,
-	scrRuleForm: frameRuleBox, scrRuleFolderPick: frameTree, scrScreener: frameScreener,
+	scrRuleForm: frameRuleBox, scrRuleFolderPick: frameTree, scrScreener: frameScreener, scrViewEditor: frameViewEditor,
 }
 
 // fsmDriver feeds a model keys and the messages its commands produce.

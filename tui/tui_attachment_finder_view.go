@@ -261,9 +261,9 @@ func (f *attFinderState) scopeName() string {
 		return "whole account"
 	}
 	if f.folder != "" {
-		return email.SanitizeLine(f.folder)
+		return email.SanitizeLine(folderDisplayName(f.folder))
 	}
-	return email.SanitizeLine(f.name)
+	return email.SanitizeLine(folderDisplayName(f.name))
 }
 
 // attFinderAvail is the rows the finder gets: the height less the header,

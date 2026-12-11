@@ -3,6 +3,7 @@ package render
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/sarielhp/feral/email"
@@ -52,41 +53,130 @@ func joinCols(collections ...ColoredString) ColoredString {
 	return ColoredString{Segments: all}
 }
 
-func renderCounter(idx int, highlight bool) ColoredString {
-	highlightStr := fmt.Sprintf("%4d", idx)
+// renderCounterWidth is the row counter at width cells. A counter wider
+// than its column overflows it, as %4d always did past 9999.
+func renderCounterWidth(idx int, highlight bool, width int) ColoredString {
+	text := fmt.Sprintf("%*d", width, idx)
 	if highlight {
-		return Plain(highlightStr).WithFg(ColorHighlightFg).WithBg(ColorHighlightBg)
+		return Plain(text).WithFg(ColorHighlightFg).WithBg(ColorHighlightBg)
 	}
-	return Plain(highlightStr).WithFg(ColorDim)
+	return Plain(text).WithFg(ColorDim)
 }
 
-func renderDate(date string, highlight bool) ColoredString {
+// nowFunc is the clock the short date is judged against; a var so a test
+// can fix "today".
+var nowFunc = time.Now
+
+// renderDateCell is the date column at width cells. A column narrower
+// than 8 cells draws the short form of the message's time; a wider one,
+// and a message with no time, draw FormattedDate cut from the left, as
+// the list always has.
+func renderDateCell(e email.Email, highlight bool, width int) ColoredString {
+	if width >= 8 || e.EmailDate.IsZero() {
+		return renderDateWidth(e.FormattedDate, highlight, width)
+	}
+	return renderDateWidth(shortDate(e.EmailDate, nowFunc()), highlight, width)
+}
+
+// shortDate is t as a narrow date column shows it, against now: the time
+// of day today, the month and day this year, and the year alone before
+// that. Callers cut and pad it to the column, so it is never wider than
+// the column.
+func shortDate(t, now time.Time) string {
+	switch {
+	case sameDay(t, now):
+		return t.Format("15:04")
+	case t.Year() == now.Year():
+		return t.Format("Jan 2")
+	default:
+		return t.Format("2006")
+	}
+}
+
+// sameDay reports whether a and b fall on the same calendar day, each in
+// its own location.
+func sameDay(a, b time.Time) bool {
+	ay, am, ad := a.Date()
+	by, bm, bd := b.Date()
+	return ay == by && am == bm && ad == bd
+}
+
+// renderDateWidth is the date at width cells, cut from the left so its
+// end survives and padded on the right, so dates line up on their first
+// character whatever their length ("10:30", "Nov 24", "11/24/26").
+func renderDateWidth(date string, highlight bool, width int) ColoredString {
 	var dateCS ColoredString
 	if highlight {
 		dateCS = Plain(date).WithFg(ColorHighlightFg).WithBg(ColorHighlightBg)
 	} else {
 		dateCS = Plain(date).WithFg(ColorDate).WithBg(ColorDefault)
 	}
-	return dateCS.TruncateLeft(8).PadLeft(8)
+	return dateCS.TruncateLeft(width).PadRight(width)
 }
 
 func renderSender(e email.Email, highlight bool) ColoredString {
-	from := e.SenderColumn(false)
-	if e.ThreadHasReplies && e.ThreadCollapsed && e.ThreadSenderSummary != "" {
+	return renderSenderWidth(e, highlight, Column{Kind: ColSender}.EffectiveWidth())
+}
+
+// renderSenderWidth is the sender column at width cells.
+func renderSenderWidth(e email.Email, highlight bool, width int) ColoredString {
+	return renderSenderForm(e, highlight, width, "")
+}
+
+// renderSenderForm is the sender column at width cells in form ("name"
+// when form is "" or "name"). The thread summary rule belongs to the name
+// form, as SenderColumn(false) has always been drawn; the short and
+// address forms show the message's own sender (or recipient).
+func renderSenderForm(e email.Email, highlight bool, width int, form string) ColoredString {
+	return styleSenderCell(email.BidiCell(senderColumnText(e, form), width), highlight)
+}
+
+// renderSenderWithEllipsis is renderSenderForm for a non-classic view: a
+// sender wider than its column is cut with a trailing ellipsis, as a
+// subject is, instead of ending mid-name. The classic view never takes
+// this path.
+func renderSenderWithEllipsis(e email.Email, highlight bool, width int, form string) ColoredString {
+	return styleSenderCell(ellipsisBidiCell(senderColumnText(e, form), width), highlight)
+}
+
+// senderColumnText is the sender text renderSenderForm draws in form,
+// before it is cut to the column: the form's own text, with the thread
+// summary replacing it in the name form for a collapsed thread, and an
+// unknown sender named as such.
+func senderColumnText(e email.Email, form string) string {
+	from := e.SenderColumnForm(form)
+	if (form == "" || form == "name") && e.ThreadHasReplies && e.ThreadCollapsed && e.ThreadSenderSummary != "" {
 		from = e.ThreadSenderSummary
 	}
 	if from == "" {
 		from = "(Unknown Sender)"
 	}
-	// BidiCell cuts in reading order and only then reorders, for the thread
-	// summary as for an ordinary sender: reordered first, a cut kept a
-	// right-to-left name's end and dropped the words it starts with, and
-	// the summary branch used to replace the reordered column outright.
-	from = email.BidiCell(from, 20)
+	return from
+}
+
+// styleSenderCell is text, already cut and in display order, in the sender
+// column's colours.
+func styleSenderCell(text string, highlight bool) ColoredString {
 	if highlight {
-		return Plain(from).WithFg(ColorHighlightFg).WithBg(ColorHighlightBg)
+		return Plain(text).WithFg(ColorHighlightFg).WithBg(ColorHighlightBg)
 	}
-	return Plain(from).WithFg(ColorSender).WithBg(ColorDefault)
+	return Plain(text).WithFg(ColorSender).WithBg(ColorDefault)
+}
+
+// ellipsisBidiCell is s as one column width cells wide, cut with an
+// ellipsis when it is wider: cutSubjectText puts the ellipsis at the
+// logical end in reading order, then BidiCell reorders for display and
+// pads, exactly as renderSubject cuts a subject. BidiCell cuts in reading
+// order and only then reorders, for the thread summary as for an ordinary
+// sender: reordered first, a cut kept a right-to-left name's end and
+// dropped the words it starts with, and the summary branch used to
+// replace the reordered column outright.
+func ellipsisBidiCell(s string, width int) string {
+	s = strings.TrimSpace(email.SanitizeLine(s))
+	if terminal.Cells(s) <= width {
+		return email.BidiCell(s, width)
+	}
+	return email.BidiCell(cutSubjectText(s, width), width)
 }
 
 func renderThreadSubjectPrefix(e email.Email, highlight bool) ColoredString {
@@ -310,12 +400,10 @@ func sizeFits(totalWidth int) bool {
 }
 
 // IndexHeaderWidth is the number of cells a row totalWidth cells wide spends
-// before its subject.
+// before its subject. It is ClassicView's header, kept as a thin wrapper for
+// callers that draw the classic view; the TUI asks its current view instead.
 func IndexHeaderWidth(totalWidth int) int {
-	if sizeFits(totalWidth) {
-		return indexHeaderWidth
-	}
-	return indexHeaderWidth - sizeColumnWidth - 2
+	return ClassicView().HeaderWidth(totalWidth)
 }
 
 // RowStyle is how a row is drawn, beyond the message it shows.
@@ -323,6 +411,10 @@ type RowStyle struct {
 	Highlight bool
 	Ghosted   bool
 	Tagged    bool
+	// senderEllipsis cuts an over-wide sender with an ellipsis. Callers
+	// never set it: View.drawRow sets it for every view but classic, so
+	// the classic view's rows stay byte for byte what they were.
+	senderEllipsis bool
 }
 
 // FormatSize renders a byte count in at most four cells, as mutt's index
@@ -370,15 +462,26 @@ func renderSize(e email.Email, highlight bool) ColoredString {
 // included -- a thread of four shows 4, not the three mutt's %M counts as
 // hidden behind it, which read as a miscount; ">>" past two digits.
 func renderHidden(e email.Email, highlight bool) ColoredString {
+	return renderHiddenWidth(e, highlight, hiddenWidth)
+}
+
+// renderHiddenWidth is renderHidden at width cells: the count right-aligned
+// in the column, or ">" repeated to fill it once the count no longer fits.
+func renderHiddenWidth(e email.Email, highlight bool, width int) ColoredString {
 	text := ""
 	if e.ThreadHasReplies && e.ThreadCollapsed {
-		total := e.ThreadRepliesCount + 1
-		text = fmt.Sprintf("%2d", total)
-		if total > 99 {
-			text = ">>"
-		}
+		text = hiddenCountText(e.ThreadRepliesCount+1, width)
 	}
-	return cell(text, ColorBorder, highlight).PadLeft(hiddenWidth)
+	return cell(text, ColorBorder, highlight).PadLeft(width)
+}
+
+// hiddenCountText is total right-aligned in width cells, or ">" to the
+// column's width when total's digits would overflow it, as ">>" did at two.
+func hiddenCountText(total, width int) string {
+	if digits := fmt.Sprintf("%d", total); len(digits) > width {
+		return strings.Repeat(">", max(width, 0))
+	}
+	return fmt.Sprintf("%*d", width, total)
 }
 
 // renderFlags is mutt's flag letters, each in a cell of its own so none hides
@@ -430,13 +533,15 @@ func renderIcons(e email.Email, highlight bool) ColoredString {
 }
 
 // EmailRow renders one message-list row without the tagged marker; it is
-// EmailRowTagged with tagged false.
+// EmailRowTagged with tagged false. It is a thin wrapper over the classic
+// view; the TUI passes its current view to View.Row instead.
 func EmailRow(e email.Email, totalWidth, subjWidth, idx int, t *Theme, highlight bool, ghosted bool) ColoredString {
 	return EmailRowTagged(e, totalWidth, subjWidth, idx, t, highlight, ghosted, false)
 }
 
 // EmailRowTagged renders one message-list row. The theme argument is unused:
-// colours are resolved when the result is rendered.
+// colours are resolved when the result is rendered. It is a thin wrapper
+// over the classic view; the TUI passes its current view to View.Row instead.
 func EmailRowTagged(e email.Email, totalWidth, subjWidth, idx int, _ *Theme, highlight, ghosted, tagged bool) ColoredString {
 	return EmailRowStyled(e, totalWidth, subjWidth, idx, RowStyle{
 		Highlight: highlight, Ghosted: ghosted, Tagged: tagged,
@@ -446,34 +551,13 @@ func EmailRowTagged(e email.Email, totalWidth, subjWidth, idx int, _ *Theme, hig
 // EmailRowStyled renders one message-list row in mutt's column order --
 // counter, hidden count, flags, icons, date, sender, size and subject --
 // padding it to totalWidth when highlighted and striking it through when
-// ghosted.
+// ghosted. It is a thin wrapper over ClassicView, keeping subjWidth for
+// the callers that pass it separately: the subject is cut to subjWidth,
+// while the narrow-pane drop still follows totalWidth. The TUI passes its
+// current view to View.Row instead, which derives subjWidth from
+// totalWidth and the view's header.
 func EmailRowStyled(e email.Email, totalWidth, subjWidth, idx int, st RowStyle) ColoredString {
-	highlight := st.Highlight
-	sp := cell(" ", ColorDefault, highlight)
-	sep := cell("  ", ColorDefault, highlight)
-
-	cols := []ColoredString{
-		renderCounter(idx, highlight), sp,
-		renderHidden(e, highlight), sp,
-		renderFlags(e, highlight, st.Tagged), sp,
-		renderIcons(e, highlight), sp,
-		renderDate(e.FormattedDate, highlight), sep,
-		renderSender(e, highlight), sep,
-	}
-	if sizeFits(totalWidth) {
-		cols = append(cols, renderSize(e, highlight), sep)
-	}
-	row := joinCols(append(cols, renderSubject(e, subjWidth, highlight))...)
-	if st.Ghosted {
-		for i := range row.Segments {
-			row.Segments[i].Strike = true
-			row.Segments[i].Fg = ColorDim
-		}
-	}
-	if highlight {
-		row = row.PadRight(totalWidth)
-	}
-	return row.TruncateTo(totalWidth)
+	return ClassicView().drawRow(e, totalWidth, subjWidth, idx, st)
 }
 
 func getBadgeText(e email.Email) string {

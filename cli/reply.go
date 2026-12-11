@@ -17,7 +17,7 @@ func ReplyCmd(session *Session) clihelp.Command {
 		Name:            "reply",
 		Group:           "Messages",
 		Description:     "Reply to an email preserving thread headers.",
-		LongDescription: "Reply to an email with auto-quoting, Re: subject, and threading headers.",
+		LongDescription: "Reply to an email with auto-quoting, Re: subject, and threading headers. Without --from, a reply goes out as the send-as address the original was sent to, if the account has one; --from must name the primary or a send-as address, and wins over that choice.",
 		UsageLine:       "feral msg reply [flags] <message-id>",
 		Parameters: []clihelp.Param{
 			{Name: "<message-id>", Description: "Message ID or prefix hash of the email to reply to."},
@@ -34,6 +34,7 @@ func ReplyCmd(session *Session) clihelp.Command {
 			clihelp.Bool(&flagReplyNoQuote, "--no-quote", false, "Omit quoted text from original email."),
 			clihelp.Bool(&flagReplyNoSig, "--no-signature", false, "With --headless, send without the signature."),
 			clihelp.Bool(&flagReplyHeadless, "--headless", false, "Send directly without interactive editor or TUI review."),
+			clihelp.String(&flagReplyFrom, "--from <address>", "", "Reply from this send-as address."),
 		},
 		Args: clihelp.ExactArgs(1),
 		OptionsValidator: clihelp.ValidateOptions(
@@ -90,6 +91,7 @@ func runReply(session *Session, args []string) error {
 		NoQuote:     flagReplyNoQuote,
 		DryRun:      dryRun,
 		NoSignature: flagReplyNoSig,
+		From:        flagReplyFrom,
 	}
 
 	return session.send().Reply(session.Config, opts)

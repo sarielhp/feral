@@ -239,7 +239,7 @@ func TestTUI_ReadOnly_BulkMarkReadRefused(t *testing.T) {
 		m.err, m.showError = nil, false
 		m2, cmd := m.bulkMarkReadTagged(read)
 		mMod := m2.(*tuiModel)
-		if cmd != nil {
+		if !onlyNoticeExpiry(cmd) {
 			t.Errorf("read=%v: a command was dispatched under read-only", read)
 		}
 		want := "Simulated: would mark read 2 messages — nothing changed"

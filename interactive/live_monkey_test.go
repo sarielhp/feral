@@ -169,7 +169,7 @@ func monkeyRound(t *testing.T, rng *rand.Rand, start []string, budget int) int {
 	states := map[string]int{}
 	defer func() { logStates(t, states) }()
 	for n := 1; n <= budget; n++ {
-		k := pickKey(rng)
+		k := avoidMenuEditor(s, pickKey(rng))
 		trail = append(trail, k.String())
 		if k.text != "" {
 			s.Type(k.text)
@@ -190,6 +190,29 @@ func monkeyRound(t *testing.T, rng *rand.Rand, start []string, budget int) int {
 		}
 	}
 	return budget
+}
+
+// menuItemsNotPressed are menu bar items the monkey must not choose, for the
+// same reasons their keys are left out of monkeyKeys: Compose starts the
+// editor, Switch Account leads to the sign-in flow. A menu opens with its
+// first item highlighted, so F2 then Enter used to compose (seed
+// 1796928339675744720).
+var menuItemsNotPressed = []string{"▶ Compose", "▶ Switch Account"}
+
+// avoidMenuEditor turns Enter into Down while the menu bar highlights an
+// item the monkey must not run. It reads the screen only for Enter, so the
+// pace of every other key is unchanged.
+func avoidMenuEditor(s *session, k monkeyKey) monkeyKey {
+	if k.key != "enter" {
+		return k
+	}
+	screen := s.Text()
+	for _, item := range menuItemsNotPressed {
+		if strings.Contains(screen, item) {
+			return monkeyKey{key: "down", weight: k.weight}
+		}
+	}
+	return k
 }
 
 // monkeyCheck fails the test on a panic, an error exit or a started program,

@@ -68,7 +68,7 @@ func (m *tuiModel) openAccountOverlay() {
 	m.closeHelp()
 	m.showDiag = false
 	m.showError = false
-	m.accountCursor = m.activeAccountIndex()
+	m.accountCursor = m.initialAccountCursor()
 }
 
 // activeAccountIndex is the account the overlay should mark and start on:
@@ -248,37 +248,39 @@ func (m *tuiModel) switchAccount(acc cfg_acc.AccountConfig) (tea.Model, tea.Cmd)
 }
 
 func (m *tuiModel) kAccountOverlay(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	accounts := m.getAccounts()
+	rows := m.accountRows()
 	s := k.String()
 	switch {
 	case s == "esc" || s == "q" || s == "a" || s == "A":
 		m.accountOverlayOpen = false
 		return m, nil
 	case s == "up" || s == "k":
-		if len(accounts) > 0 {
+		if len(rows) > 0 {
 			m.accountCursor--
 			if m.accountCursor < 0 {
-				m.accountCursor = len(accounts) - 1
+				m.accountCursor = len(rows) - 1
 			}
 		}
 	case s == "down" || s == "j" || s == "tab":
-		if len(accounts) > 0 {
+		if len(rows) > 0 {
 			m.accountCursor++
-			if m.accountCursor >= len(accounts) {
+			if m.accountCursor >= len(rows) {
 				m.accountCursor = 0
 			}
 		}
 	case s == "enter" || s == " ":
-		return m.switchAccountByIndex(m.accountCursor)
+		return m.switchAccountRow(m.accountCursor)
 	case s == "l" || s == "L":
-		if m.accountCursor >= 0 && m.accountCursor < len(accounts) {
-			targetAcc := accounts[m.accountCursor]
+		if row, ok := m.accountRowAt(m.accountCursor); ok {
+			targetAcc := m.getAccounts()[row.account]
 			return m, m.loginAccountCmd(targetAcc)
 		}
 	case len(s) == 1 && s[0] >= '1' && s[0] <= '9':
+		// A digit names an account (its [n] badge), which sends as its
+		// primary address even in compose.
 		num := int(s[0] - '0')
-		if num-1 < len(accounts) {
-			return m.switchAccountByIndex(num - 1)
+		if rowIdx, ok := m.primaryRowForAccount(num - 1); ok {
+			return m.switchAccountRow(rowIdx)
 		}
 	}
 	return m, nil
@@ -327,18 +329,13 @@ func renderAccountOverlay(m *tuiModel) string {
 	if len(accounts) == 0 {
 		lines = append(lines, "  No configured accounts found.")
 	} else {
-		for i, acc := range accounts {
-			numStr := fmt.Sprintf("[%d]", i+1)
-			name := acc.GetDisplayName()
-			accType := strings.ToUpper(acc.Type)
-			if accType == "" {
-				accType = "MAIL"
-			}
-			user := acc.Username
+		for rowIdx, pickerRow := range m.accountRows() {
+			i := pickerRow.account
+			acc := accounts[i]
 
 			var prefix string
 			var rowStyle lipgloss.Style
-			if i == m.accountCursor {
+			if rowIdx == m.accountCursor {
 				prefix = "> "
 				rowStyle = lipgloss.NewStyle().
 					Bold(true).
@@ -348,6 +345,22 @@ func renderAccountOverlay(m *tuiModel) string {
 				rowStyle = lipgloss.NewStyle().
 					Foreground(lipgloss.Color(t.Get(render.ColorFg)))
 			}
+
+			// In compose, an account's send-as addresses are
+			// rows of their own under it.
+			if pickerRow.sendAs != nil {
+				row := prefix + rowStyle.Render("  as "+pickerRow.sendAs.Address)
+				lines = append(lines, rowZone(frameAccount, rowIdx, 0, row))
+				continue
+			}
+
+			numStr := fmt.Sprintf("[%d]", i+1)
+			name := acc.GetDisplayName()
+			accType := strings.ToUpper(acc.Type)
+			if accType == "" {
+				accType = "MAIL"
+			}
+			user := acc.Username
 
 			typeBadge := lipgloss.NewStyle().
 				Foreground(lipgloss.Color(t.Get(render.ColorDate))).
@@ -375,7 +388,7 @@ func renderAccountOverlay(m *tuiModel) string {
 			}
 
 			row := prefix + rowStyle.Render(desc)
-			lines = append(lines, rowZone(frameAccount, i, 0, row))
+			lines = append(lines, rowZone(frameAccount, rowIdx, 0, row))
 		}
 	}
 

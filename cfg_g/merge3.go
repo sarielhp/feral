@@ -72,9 +72,11 @@ func mergeValues(c mergeContext, base, ours, theirs any) any {
 // mergeStructured merges what has structure to merge by: two objects, two
 // sets, two account lists. ok is false for anything else.
 func mergeStructured(c mergeContext, base, ours, theirs any) (any, bool) {
-	if filepath.Base(c.file) == "config.json" && strings.HasPrefix(c.key, "links.") {
+	if filepath.Base(c.file) == "config.json" && (strings.HasPrefix(c.key, "links.") || strings.HasPrefix(c.key, "list_views.")) {
 		// A link is one preset: one side's account with the other's
-		// arguments is a command nobody wrote.
+		// arguments is a command nobody wrote. A list view is likewise
+		// one layout: one side's columns with the other's sender width
+		// is a view nobody wrote.
 		return nil, false
 	}
 	if c.file == SyncAliasesFile && c.key != "" {
@@ -85,9 +87,17 @@ func mergeStructured(c mergeContext, base, ours, theirs any) (any, bool) {
 			return mergeSets(b, o, th), true
 		}
 	}
-	if c.key == "accounts" && filepath.Base(c.file) == "config.json" {
+	if (c.key == "accounts" || c.key == "list_views") && filepath.Base(c.file) == "config.json" {
+		// Both are collections of objects named by their "name" field,
+		// matched ignoring case (accountKey, as everywhere): accounts
+		// merge inside, list views whole under their name (above).
 		if b, o, th, ok := objectLists(base, ours, theirs); ok {
 			return mergeByName(c, b, o, th), true
+		}
+	}
+	if isSendAsKey(c.key) {
+		if b, o, th, ok := objectLists(base, ours, theirs); ok {
+			return mergeByAddress(c, b, o, th), true
 		}
 	}
 	b, bok := asObject(base)
@@ -207,13 +217,16 @@ func objectLists(vals ...any) (base, ours, theirs []any, ok bool) {
 	return lists[0], lists[1], lists[2], true
 }
 
-// mergeByName merges config.json's accounts entry by entry, matched by
-// name ignoring case (accountKey): "work" in the base and "Work" on disk
-// are the one account, so each side's change to it lands on the one merged
-// entry. The order is theirs, with the accounts this run added after it:
-// both sides changed the list, and only an account's addition, not a
-// reordering, is something a command does. The name field itself merges
-// as a value, so a case-only rename by the one side that made it travels.
+// mergeByName merges a named collection of config.json -- its accounts,
+// and its list views -- entry by entry, matched by name ignoring case
+// (accountKey): "work" in the base and "Work" on disk are the one
+// account, so each side's change to it lands on the one merged entry.
+// The order is theirs, with this run's additions after it: both sides
+// changed the list, and only an addition, not a reordering, is something
+// a command does. The name field itself merges as a value for accounts,
+// so a case-only rename by the one side that made it travels; a list
+// view merges whole under its name, above, so its name there is the key
+// it was matched by.
 func mergeByName(c mergeContext, base, ours, theirs []any) any {
 	b, o, th := byName(base), byName(ours), byName(theirs)
 	var order []string
@@ -233,6 +246,49 @@ func mergeByName(c mergeContext, base, ours, theirs []any) any {
 		}
 	}
 	return out
+}
+
+// isSendAsKey reports whether a merge key names an account's send_as
+// list: the key itself in account.json, or accounts.<name>.send_as in
+// config.json's exported view.
+func isSendAsKey(key string) bool {
+	return key == "send_as" || strings.HasSuffix(key, ".send_as")
+}
+
+// mergeByAddress merges an account's send_as entries by address, as
+// mergeByName merges accounts: each entry merges as a value under its
+// address (so both sides changing one address differently conflicts in a
+// sync), entries only one side added are kept, and an entry one side
+// removed while the other left it alone goes. The order is theirs, with
+// this run's additions after it.
+func mergeByAddress(c mergeContext, base, ours, theirs []any) any {
+	b, o, th := byAddress(base), byAddress(ours), byAddress(theirs)
+	var order []string
+	for _, list := range [][]any{theirs, ours} {
+		for _, e := range list {
+			key := sendAsKey(e)
+			if key != "" && !slices.Contains(order, key) {
+				order = append(order, key)
+			}
+		}
+	}
+	out := []any{}
+	for _, key := range order {
+		merged := mergeValues(c.at(key), lookup(b, key), lookup(o, key), lookup(th, key))
+		if merged != absent {
+			out = append(out, merged)
+		}
+	}
+	return out
+}
+
+// byAddress is list by sendAsKey: the map send_as merges go through.
+func byAddress(list []any) map[string]any {
+	m := map[string]any{}
+	for _, e := range list {
+		m[sendAsKey(e)] = e
+	}
+	return m
 }
 
 // byName is list by accountKey(entryName): the map every account-name

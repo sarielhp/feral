@@ -1,6 +1,6 @@
 # Architecture
 
-How `mail_cli` is put together, and why. The package inventory at the bottom is
+How `feral` is put together, and why. The package inventory at the bottom is
 generated; everything above it is the reasoning that a listing cannot carry.
 
 > **This file used to be actively misleading.** It described a flat
@@ -81,7 +81,10 @@ Suppressing progress must never suppress the answer.
 `mailclient.ReadOnlyMailClient` is the enforcement point, decorating a real
 client and refusing or simulating every mutating method. **All live-account
 verification goes through it**, including by hand — running the binary against
-a real account to answer a question is live testing.
+a real account to answer a question is live testing. A simulated action is
+not a failure, so the TUI shows it as a notice (`Simulated: would archive 12
+messages — nothing changed`), naming what would have happened, never as the
+error banner with its retry offer.
 
 ## Where the decorators sit
 
@@ -117,9 +120,9 @@ therefore not reconcile, or it would record a move that never happened.
 | `.` | 6 | Command feral is a command-line mail client. |
 | `app` | 9 | Package app holds the small utilities every layer may use: colour styles and the [+]/[!] prefixes, the loggers, temporary directories, the version string, and ErrUsage. |
 | `backend/backendtest` | 2 | Package backendtest holds the test helpers the concrete mail backends share. |
-| `backend/gmail` | 24 | Package gmail implements the mail client interfaces against the Gmail REST API, including its OAuth flow. |
+| `backend/gmail` | 25 | Package gmail implements the mail client interfaces against the Gmail REST API, including its OAuth flow. |
 | `backend/imap` | 12 | Package imap implements a read-only IMAP backend over go-imap v2. |
-| `backend/jmap` | 14 | Package jmap implements the mail client interfaces against a JMAP server. |
+| `backend/jmap` | 15 | Package jmap implements the mail client interfaces against a JMAP server. |
 | `backend/mbox` | 5 | Package mbox implements the mail client interfaces against a local mbox file, which makes it the backend that needs no account and no network. |
 | `backend/outlook` | 14 | Package outlook implements the mail client interfaces against the Microsoft Graph API. |
 | `backend/paging` | 1 | Package paging converges a batched walk over a result set that the batch function itself is shrinking. |
@@ -137,10 +140,10 @@ therefore not reconcile, or it would record a move that never happened.
 | `cache/virtual` | 2 | Package virtual stores named result sets: a list of message IDs plus the folder each came from, saved under the cache directory. |
 | `calendar` | 5 | Package calendar reads the .ics attachments that arrive as meeting invitations, turning them into an ICSEvent the rest of the program can show or file. |
 | `calendar/google` | 5 | Package google integrates with the Google Calendar API: adding events parsed from .ics mail attachments, checking whether they are already present, and printing a week's schedule. |
-| `cfg_acc` | 2 | Package cfg_acc holds the per-account configuration types: the account itself, its routing rules, and its whitelist and blacklist. |
-| `cfg_g` | 28 | Package cfg_g is the global configuration: loading and saving the file, resolving which account a command acts on, and parsing the %label references the command line takes. |
+| `cfg_acc` | 3 | Package cfg_acc holds the per-account configuration types: the account itself, its routing rules, and its whitelist and blacklist. |
+| `cfg_g` | 29 | Package cfg_g is the global configuration: loading and saving the file, resolving which account a command acts on, and parsing the %label references the command line takes. |
 | `cfghandler` | 3 | Package cfghandler implements the config subcommands: show, set, unset and check. |
-| `cli` | 70 | Package cli is the command-line front end: the command tree, the flags, and the translation from what the user typed into a call on an operation. |
+| `cli` | 73 | Package cli is the command-line front end: the command tree, the flags, and the translation from what the user typed into a call on an operation. |
 | `contacts` | 14 | Package contacts holds the local address book: the contacts file and its history, importers for mutt aliases and Google Contacts, recipient harvesting from mail, and the ranked suggestions offered while composing. |
 | `contactsui` | 14 | Package contactsui holds the full-screen contacts screens: the picker that `contacts pick` runs for other programs, the manager that `contacts tui` runs, and the List they share with the compose screen's F5 picker. |
 | `draft` | 1 | Package draft is the local copy of every message being composed: one draft.eml per compose session under <root>/YYYY/MM/DD/N. It knows nothing about servers. |
@@ -157,7 +160,7 @@ therefore not reconcile, or it would record a move that never happened.
 | `last` | 2 | Package last implements the listing of the most recent messages across every folder of an account. |
 | `llm` | 6 | Package llm summarises a message through an OpenAI-compatible chat endpoint. |
 | `localdir` | 1 | Package localdir resolves the on-disk directory a subsystem keeps its own files in: <downloadDir>/<name> when a download directory is configured, and ~/.cache/feral/<name> otherwise, so a subsystem still has somewhere to write when no account -- and therefore no download directory -- is selected. |
-| `mailclient` | 8 | Package mailclient defines what a mail backend must be able to do, and the decorators that wrap one. |
+| `mailclient` | 9 | Package mailclient defines what a mail backend must be able to do, and the decorators that wrap one. |
 | `mailops` | 4 | Package mailops builds backend clients: it resolves an account to its per-account config, instantiates the right backend for its type, and wraps it in the read-only and caching decorators. |
 | `message_info` | 1 | Package message_info stores the cache's per-message index: where a message sits on disk, and what classification it has been given. |
 | `mute` | 1 | Package mute is the record of the threads a user has muted, one file per account: muted_threads.json in the account's settings directory (cfg_g.AccountDir). |
@@ -167,7 +170,7 @@ therefore not reconcile, or it would record a move that never happened.
 | `pgp` | 7 | Package pgp is the mail program's OpenPGP layer: it shells out to the system gpg and knows how a PGP/MIME message is shaped. |
 | `related` | 5 | Package related builds the conversation around a message: the thread the message belongs to, or -- when it stands alone -- recent mail from its sender and mail the account's owner sent to that sender. |
 | `report` | 1 | Package report is how the layers below the user interface say what they are doing, without deciding where it goes or what it looks like. |
-| `runner` | 18 | Package runner orchestrates whole commands: the account-spanning scan, show and last, rule import and export, and the service types that implement the interfaces cli and tui declare. |
+| `runner` | 21 | Package runner orchestrates whole commands: the account-spanning scan, show and last, rule import and export, and the service types that implement the interfaces cli and tui declare. |
 | `scan` | 10 | Package scan is the spam pass over a folder: download what is there, apply the account's routing rules, classify the remainder with bogofilter, and move what the rules and the classifier agree on. |
 | `screener` | 3 | Package screener decides which senders feral already knows, so the watcher can hold mail from a new sender out of the inbox until the user approves it. |
 | `show` | 3 | Package show renders one message for reading: headers, the decoded body, attachments, and any calendar invitation it carries. |
@@ -178,8 +181,8 @@ therefore not reconcile, or it would record a move that never happened.
 | `testenv` | 1 | Package testenv reads the environment variables that opt a test run into live, interactive or long-running suites. |
 | `train` | 1 | Package train records which messages the spam filter has already been trained on. |
 | `transfer` | 6 | Package transfer moves and copies messages between accounts, or between folders of one: the dedup-upload-confirm-remove protocol behind splice and the TUI's cross-account move. |
-| `tui` | 97 | Package tui is the interactive front end, built on bubbletea. |
-| `tui/render` | 5 | Package render turns the TUI's model state into styled terminal output: themes, coloured segments, and the individual lines of the folder tree and message list. |
+| `tui` | 104 | Package tui is the interactive front end, built on bubbletea. |
+| `tui/render` | 6 | Package render turns the TUI's model state into styled terminal output: themes, coloured segments, and the individual lines of the folder tree and message list. |
 | `ui` | 7 | Package ui formats the listings the command line prints: folder trees, label listings, message summaries, filter listings. |
 | `unicodetest` | 1 | Package unicodetest is invented people whose names are hard on text handling, for tests: every name is made up (or a language's own placeholder name, its John Doe), and every address is on a reserved .example domain, so no test names or mails a real person. |
 | `usage` | 3 | Package usage owns the generated documentation: the per-command Markdown tree under docs/clihelp, and the package inventory inside docs/ARCHITECTURE.md. |

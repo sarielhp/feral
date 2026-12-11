@@ -23,7 +23,39 @@ type topMenu struct {
 	entries []menuEntry
 }
 
-func topMenus() []topMenu {
+// topMenus is the menu bar as it stands on m: the View menu carries the
+// list views, marked with the one in use, so it tracks m's current view.
+func (m *tuiModel) topMenus() []topMenu {
+	viewEntries := []menuEntry{
+		{label: "Folders", hint: "f", run: (*tuiModel).toggleFolderTreeAction},
+		{label: "Recent folders", hint: "F8", run: (*tuiModel).openRecentFolders},
+		{label: "Saved searches", hint: "F7", run: (*tuiModel).openSavedSearches},
+		{label: "Remote search", hint: "Ctrl+F", run: (*tuiModel).openRemoteSearch},
+		{label: "Sort", hint: "o", run: (*tuiModel).openSortMenuAction},
+	}
+	viewEntries = append(viewEntries,
+		menuEntry{label: "Next view", hint: "Alt+v", run: (*tuiModel).nextListView},
+		menuEntry{label: "Previous view", hint: "Alt+V", run: (*tuiModel).prevListView},
+		menuEntry{label: "Split preview", hint: "Space", run: (*tuiModel).toggleSplitPreview},
+		menuEntry{label: "Deadlines", hint: "D", run: (*tuiModel).openDeadlinesAgenda},
+		menuEntry{label: "Aliases", hint: "F6", run: (*tuiModel).openAliasesFromList},
+	)
+	for _, v := range m.allListViews() {
+		name := v.Name
+		mark := "  "
+		if name == m.currentListViewName() {
+			mark = "• "
+		}
+		viewEntries = append(viewEntries, menuEntry{
+			label: mark + name,
+			run: func(mm *tuiModel) (tea.Model, tea.Cmd) {
+				return mm.switchListView(name)
+			},
+		})
+	}
+	viewEntries = append(viewEntries, menuEntry{
+		label: "Edit views…", hint: "Ctrl+V", run: (*tuiModel).openViewEditor,
+	})
 	return []topMenu{
 		{
 			title: "Mail",
@@ -53,17 +85,8 @@ func topMenus() []topMenu {
 			},
 		},
 		{
-			title: "View",
-			entries: []menuEntry{
-				{label: "Folders", hint: "f", run: (*tuiModel).toggleFolderTreeAction},
-				{label: "Recent folders", hint: "F8", run: (*tuiModel).openRecentFolders},
-				{label: "Saved searches", hint: "F7", run: (*tuiModel).openSavedSearches},
-				{label: "Remote search", hint: "Ctrl+F", run: (*tuiModel).openRemoteSearch},
-				{label: "Sort", hint: "o", run: (*tuiModel).openSortMenuAction},
-				{label: "Split preview", hint: "Space", run: (*tuiModel).toggleSplitPreview},
-				{label: "Deadlines", hint: "D", run: (*tuiModel).openDeadlinesAgenda},
-				{label: "Aliases", hint: "F6", run: (*tuiModel).openAliasesFromList},
-			},
+			title:   "View",
+			entries: viewEntries,
 		},
 	}
 }
@@ -93,7 +116,7 @@ func (m *tuiModel) openSortMenuAction() (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) activeMenuEntries() []menuEntry {
-	menus := topMenus()
+	menus := m.topMenus()
 	if m.menuIndex < 0 || m.menuIndex >= len(menus) {
 		return menus[0].entries
 	}
@@ -105,7 +128,7 @@ func menuZoneID(i int) string { return "menu:" + strconv.Itoa(i) }
 func menuTabLabel(title string) string { return " " + title + " " }
 
 func (m *tuiModel) menuLeftColumn(idx int) int {
-	menus := topMenus()
+	menus := m.topMenus()
 	col := 0
 	for i := 0; i < idx && i < len(menus); i++ {
 		col += runewidth.StringWidth(menuTabLabel(menus[i].title))
@@ -114,7 +137,7 @@ func (m *tuiModel) menuLeftColumn(idx int) int {
 }
 
 func renderTopBarMenus(m *tuiModel, t *render.Theme) (string, int) {
-	menus := topMenus()
+	menus := m.topMenus()
 	var sb strings.Builder
 	width := 0
 	for i, menu := range menus {
@@ -197,7 +220,7 @@ func overlayMenuOnBody(m *tuiModel, body string) string {
 
 func (m *tuiModel) kMenu(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	entries := m.activeMenuEntries()
-	menus := topMenus()
+	menus := m.topMenus()
 	switch k.String() {
 	case "up", "k":
 		m.menuCursor--

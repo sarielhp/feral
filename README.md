@@ -29,7 +29,7 @@ pipe, send, search and export from the shell.
   text, clickable links, the mouse, and keys you can move.
 - **Command line**: scan, show, send (from stdin, raw RFC 822, or at a later
   time), reply, search, export to mbox, snooze, mute, unsubscribe.
-- **Housekeeping**: bogofilter spam training, server-side rules, contacts with
+- **Housekeeping**: bogofilter spam training, routing rules, contacts with
   ranked completion, OpenPGP through your own `gpg`, and optional LLM summaries.
 - **A local cache**: every message is downloaded once and kept, so reading,
   filtering and re-opening are local.
@@ -96,7 +96,7 @@ the keys of that screen. The most used ones:
 | <kbd>F3</kbd> / <kbd>F8</kbd> | switch account / recent folders |
 | <kbd>/</kbd> | filter the list (`list:<id>` matches a mailing list) |
 | <kbd>=</kbd> | show only the selected message's mailing list |
-| <kbd>~</kbd> / <kbd>Ctrl+f</kbd> | fuzzy search all accounts / search the server |
+| <kbd>~</kbd> / <kbd>Ctrl+f</kbd> | fuzzy search every folder of this account / search the server |
 | <kbd>c</kbd>, <kbd>r</kbd> / <kbd>g</kbd> / <kbd>G</kbd>, <kbd>b</kbd> | compose; reply / reply all / reply to the list; forward |
 | <kbd>E</kbd>, <kbd>d</kbd>, <kbd>S</kbd> | archive, delete, mark as spam |
 | <kbd>z</kbd> | undo the last move (archive, delete, spam, move; the last ten) |
@@ -109,6 +109,23 @@ the keys of that screen. The most used ones:
 | <kbd>F9</kbd> | mouse on / off |
 | <kbd>q</kbd>, <kbd>Ctrl+q</kbd> | quit |
 
+The list ends with a one-line key hint — archive, snooze, triage, tag, filter,
+folders and help, at whatever keys they are bound to now, with the cursor
+position at the right. It is on by default; `"tui_key_hints": false` in
+`config.json` turns it off, and the setting stays on this machine. The `;`
+tagged-set menu and the `;a` move prompt take that same full-width bottom line
+while they are open. In `;a`, folders are listed just above the prompt — every
+account's, as `account:folder`, with the tagged messages' own account's bare
+first: type to filter, <kbd>↑</kbd>/<kbd>↓</kbd> highlight, <kbd>Tab</kbd>
+completes, and <kbd>Enter</kbd> on a highlighted folder moves there (without
+one, <kbd>Enter</kbd> uses what you typed).
+
+While a list is filtered (`/`, `~` or `=`), its header says `N of M shown`. In
+an open message, the headers name the level at the right end of a header
+line — `Headers: brief (i)` — and `i` cycles brief, every address, then all
+headers. The first two
+levels also show a `List:` row for a message from a mailing list.
+
 A message from a list carries its tag (`[tui-dev]`) ahead of the subject. A
 link in HTML mail is drawn over its own text and numbered (`Sign in[1]`), and
 the references below the message name each target.
@@ -117,7 +134,9 @@ The list's and the message view's keys are named actions. `feral utils keys`
 prints them all with their defaults as a `keys.json`; put the ones you want to
 change in `~/.config/feral/keys.json` (for example
 `{"format": 1, "list": {"archive": "A"}}`). A broken file stops the TUI and
-names the line.
+names the line. Searching help understands synonyms — `trash` finds delete,
+`later` finds snooze — and a row found only that way is marked `(≈ trash)`,
+after the rows that matched on their own words.
 
 ## The command line
 
@@ -161,6 +180,38 @@ snoozed messages back. The TUI runs the same watcher while it is open, except
 that it never sends queued mail. `feral msg outbox flush` and
 `feral msg snooze --wake` do either by hand, or from cron.
 
+Mailing-list rules file by `List-Id`:
+`feral rule add-list dev.lists.example.org %Lists/Dev` — or give the ID of a
+cached message from the list — and `feral rule rm list:dev.lists.example.org`
+removes one. In the TUI, `K` on a message from a list defaults its match to
+that list. Feral applies list rules itself, so `rule push` does not export
+them to server filters; it says so once instead.
+
+Your own contact nicknames can be set without opening the contacts screen:
+`feral contacts alias set dror@example.com dror` gives an alias (naming an
+existing alias renames it), and `feral contacts alias rm dror` removes one.
+If the nickname already names someone else, the set is refused and names the
+holder — unless `--rename-old` is given, which renames theirs to
+`<alias>_old` (`_old2`, and so on, when that is taken) in the same save.
+The F6 alias browser makes the same edits:
+<kbd>Ctrl+E</kbd> edits the highlighted row's alias straight from the list,
+and while naming, a warning names the other holder — <kbd>Ctrl+O</kbd> then
+saves yours and renames theirs to `_old`.
+
+An account whose server allows it may also send as other From addresses.
+`feral account send-as add alias@example.org` proves one works first: it
+sends a test message from that address to the account itself, waits for it
+to arrive with the From intact, trashes the check copies, and only then
+records the address (`account send-as list` shows them, `account send-as rm`
+forgets one). Add the address on the server first where it keeps such a
+list — Fastmail's Sending identities, Gmail's "Send mail as" — and feral
+says so when it is missing from there. From then on, `msg send --from
+alias@example.org` and `msg reply --from alias@example.org` send as it —
+`--from` is refused unless the address is the account's primary or a
+verified send-as — the TUI's compose picker (F3) offers it under its
+account, and a reply (or a TUI forward) to mail that was sent to it answers
+from it by default.
+
 An account can also screen its new senders: `feral account set screener on`
 files mail from a sender feral does not know into a `Screener` folder instead
 of the inbox, and `;n` in the TUI lists it grouped by sender -- `y` approves
@@ -180,6 +231,8 @@ The top-level commands: `scan`, `search`, `write`, `tui`, `watch`, `msg`,
 - **`-D`, `--dry-run`** reports what a command would do instead of doing it.
   It implies `--read-only`, and on top of it writes no configuration and no
   local records: no cache clearing, no training, no `config.json`.
+- In the TUI, an action that either flag only simulated is a notice, not an
+  error: `Simulated: would archive 12 messages — nothing changed`.
 - Commands that delete permanently say so in their help (`spam empty`).
   `utils doctor` writes to the account to prove it can, and is refused under
   both flags.

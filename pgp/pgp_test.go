@@ -25,6 +25,7 @@ func keyring(t *testing.T) {
 		t.Skip("gpg is not installed")
 	}
 	home := t.TempDir()
+	stopAgentAtEnd(t, home)
 	t.Setenv("GNUPGHOME", home)
 	cmd := exec.Command("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
 		"--quick-generate-key", testUser, "default", "default", "never")
@@ -32,6 +33,18 @@ func keyring(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("generate test key: %v\n%s", err, out)
 	}
+}
+
+// stopAgentAtEnd stops the gpg-agent that gpg starts for the keyring in
+// home when the test ends, before the directory is removed: left running,
+// each test run leaked one agent per keyring.
+func stopAgentAtEnd(t *testing.T, home string) {
+	t.Helper()
+	t.Cleanup(func() {
+		stop := exec.Command("gpgconf", "--kill", "gpg-agent")
+		stop.Env = append(os.Environ(), "GNUPGHOME="+home)
+		_ = stop.Run()
+	})
 }
 
 func clearsign(t *testing.T, text string) []byte {

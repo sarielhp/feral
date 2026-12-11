@@ -482,8 +482,11 @@ func (c *client) createJMAPDraftEmail(draftsID jmap.ID, toEmail, subject string,
 	return "", fmt.Errorf("failed to retrieve created draft email ID")
 }
 
-func (c *client) submitJMAPEmail(createdEmailID jmap.ID, toEmail string) error {
-	identID, err := c.getIdentityID()
+func (c *client) submitJMAPEmail(createdEmailID jmap.ID, toEmail, fromAddr string) error {
+	if strings.TrimSpace(fromAddr) == "" {
+		fromAddr = c.account.GetSendAddress()
+	}
+	identID, err := c.getIdentityID(fromAddr)
 	if err != nil {
 		return err
 	}
@@ -496,7 +499,7 @@ func (c *client) submitJMAPEmail(createdEmailID jmap.ID, toEmail string) error {
 				IdentityID: identID,
 				EmailID:    createdEmailID,
 				Envelope: &emailsubmission.Envelope{
-					MailFrom: &emailsubmission.Address{Email: c.account.GetSendAddress()},
+					MailFrom: &emailsubmission.Address{Email: fromAddr},
 					RcptTo:   []*emailsubmission.Address{{Email: toEmail}},
 				},
 			},
@@ -533,5 +536,7 @@ func (c *client) SendMail(to string, subject string, body []byte) error {
 		return err
 	}
 
-	return c.submitJMAPEmail(createdEmailID, toEmail)
+	// The draft this path creates is From the account's primary address
+	// (createJMAPDraftEmail), so that is the envelope's MailFrom too.
+	return c.submitJMAPEmail(createdEmailID, toEmail, c.account.GetSendAddress())
 }

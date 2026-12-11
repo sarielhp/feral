@@ -634,7 +634,7 @@ func (m *tuiModel) ruleApplyRefusal(form *ruleFormState, acc *cfg_acc.AccountCon
 		return "apply refused: this account is read-only; the rule is saved, nothing was moved", true
 	}
 	if form.savedFolder == "" || isSearchView(form.savedFolder) || isVirtualView(form.savedFolder) {
-		return fmt.Sprintf("apply refused: %q is not a folder to apply a rule to; the rule is saved", form.savedFolder), false
+		return fmt.Sprintf("apply refused: %q is not a folder to apply a rule to; the rule is saved", folderDisplayName(form.savedFolder)), false
 	}
 	if form.action == ruleActionArchive && form.sourceIsInbox && form.archiveFolder == "" {
 		return "apply refused: no archive folder could be resolved; the rule is saved", false

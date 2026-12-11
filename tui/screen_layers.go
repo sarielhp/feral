@@ -203,6 +203,8 @@ func overlayLayers() []layer {
 		drawn(scrAccounts, g, func(m *tuiModel) bool { return m.accountOverlayOpen }, (*tuiModel).kAccountOverlay,
 			frameAccount, banner(renderAccountOverlay)),
 		drawn(scrSort, g, func(m *tuiModel) bool { return m.sortMenuOpen }, (*tuiModel).kSortMenu, frameSort, banner(renderSortMenu)),
+		drawn(scrViewEditor, g, func(m *tuiModel) bool { return m.viewEditor != nil },
+			(*tuiModel).kViewEditor, frameViewEditor, dimmedBanner(renderViewEditorBox)),
 		drawn(scrSavedSearches, g, func(m *tuiModel) bool { return m.virtualBrowserOpen }, (*tuiModel).kVirtualBrowser,
 			frameVirtual, dimmedBanner(renderVirtualBrowser)),
 		drawn(scrRecent, g, func(m *tuiModel) bool { return m.recentOpen }, (*tuiModel).kRecentFolders,

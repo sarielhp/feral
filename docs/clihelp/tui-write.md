@@ -5,7 +5,7 @@ parent: 'feral tui'
 
 # feral tui write
 
-Each recipient, here and in -c and -b, is completed as Tab completes it in the To field: a name or an alias becomes the best match from the contact book and the addresses seen in mail, so `feral tui write bogi` opens addressed to Bogi. A whole address is kept, and gains its contact's name only when it is exactly theirs; a word with no match is kept as typed. The review screen shows the result before anything is sent.
+Each recipient, here and in -c and -b, must be an exact alias, a contact's full name, one whole word of a name, or a whole address; an address gains its contact's name only when it is exactly theirs. Anything else, and anything ambiguous, is an error before the compose screen opens: command-line recipients are never fuzzy-matched. Inside the compose screen, Tab completion and the F5 picker do search fuzzily.
 
 ## Usage
 
@@ -17,7 +17,7 @@ feral tui write [flags] [recipient...]
 
 | Parameter | Description |
 |-----------|-------------|
-| `[recipient...]` | Optional recipient email addresses or contact aliases. |
+| `[recipient...]` | Exact alias, full name, one whole name word, or address. |
 
 ## Flags
 

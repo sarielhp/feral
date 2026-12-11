@@ -19,7 +19,7 @@ func ContactsCmd(session *Session) clihelp.Command {
 		Name:            "contacts",
 		Group:           "Contacts",
 		Description:     "Manage contacts and aliases.",
-		LongDescription: "View and manage email contacts and aliases from Google and Mutt.",
+		LongDescription: "View and manage email contacts and aliases from Google and Mutt, set or remove your own contact nicknames with `contacts alias set|rm`, rename a contact with `contacts rename`, or use F6 in the TUI.",
 		UsageLine:       "feral contacts [subcommand]",
 		Run:             listRun,
 		Subcommands: []clihelp.Command{
@@ -33,6 +33,8 @@ func ContactsCmd(session *Session) clihelp.Command {
 			contactsImportMuttSubcmd(session),
 			contactsSyncSubcmd(session),
 			contactsCheckSubcmd(session),
+			contactsAliasSubcmd(session),
+			contactsRenameSubcmd(session),
 			contactsPathSubcmd(session),
 		},
 		Examples: []clihelp.Example{
@@ -141,7 +143,11 @@ func contactsLookupSubcmd(session *Session) clihelp.Command {
 					return append([]contacts.Contact{}, shown...)
 				})
 			}
-			return session.contacts().Lookup(session.Config, ctx.Args[0], limit)
+			if err := session.contacts().Lookup(session.Config, ctx.Args[0], limit); err != nil {
+				return err
+			}
+			printLookupAliasHint(session, ctx.Args[0])
+			return nil
 		},
 	}
 }

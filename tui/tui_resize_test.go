@@ -43,7 +43,7 @@ func TestWindowSizeMsg_DetailModeRewraps(t *testing.T) {
 		t.Errorf("expected detailVpDirty=false after View()")
 	}
 	wantW := max(20, 45-2)
-	wantH := max(5, 20-3)
+	wantH := max(5, 20-2)
 	if tm.vp.Width != wantW || tm.vp.Height != wantH {
 		t.Errorf("expected vp (%d, %d), got (%d, %d)", wantW, wantH, tm.vp.Width, tm.vp.Height)
 	}
@@ -67,7 +67,7 @@ func TestWindowSizeMsg_SplitView(t *testing.T) {
 	if tm.width != 80 || tm.height != 24 {
 		t.Fatalf("expected 80x24, got %dx%d", tm.width, tm.height)
 	}
-	expectedLines := max(3, (24-2-1)/2)
+	expectedLines := max(3, (24-1-1)/2)
 	if tm.indexLines() != expectedLines {
 		t.Errorf("expected indexLines=%d, got %d", expectedLines, tm.indexLines())
 	}

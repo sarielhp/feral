@@ -130,12 +130,60 @@ func (m *tuiModel) bannerLines() int {
 	return n
 }
 
+// undoSpamVisible reports whether the undo-spam banner is still showing.
+func (m *tuiModel) undoSpamVisible() bool {
+	return m.undoSpamBanner != "" && time.Since(m.lastSpammedTime) < undoSpamTTL
+}
+
+// transientLine is the short-lived line drawn over the bottom line or the
+// last content row while one shows: the undo-spam banner when it is up,
+// else a notice. While the ; menu or the ;a move prompt is open neither
+// is drawn -- the prompt keeps the bottom line and wins.
+func (m *tuiModel) transientLine() (string, bool) {
+	if m.undoSpamVisible() {
+		return renderUndoSpamBanner(m), true
+	}
+	if m.noticeVisible() {
+		return renderNotice(m), true
+	}
+	return "", false
+}
+
+// withTransientLine draws the transient line over the last row of
+// content, replacing that row: the line count never changes, so nothing
+// on screen shifts while a notice shows.
+func (m *tuiModel) withTransientLine(content string) string {
+	line, ok := m.transientLine()
+	if !ok {
+		return content
+	}
+	lines := strings.Split(content, "\n")
+	lines[len(lines)-1] = line
+	return strings.Join(lines, "\n")
+}
+
 // withBanners appends the bottom line, the relay banner and the error
 // banner to content, in that order: the bottom line is the list's own,
-// the banners under it belong to the whole screen.
+// the banners under it belong to the whole screen. A transient line
+// (notice or undo-spam banner) takes no row of its own: in place of the
+// key hints on the bottom line when there is one, and over the last
+// content row otherwise -- either way above the relay and error banners,
+// which keep their counted rows.
 func (m *tuiModel) withBanners(content string) string {
-	if m.bottomLineVisible() {
-		content += "\n" + m.renderBottomLine()
+	promptOpen := m.inTagPrefix || m.inMovePrompt
+	switch {
+	case m.bottomLineVisible() && !promptOpen:
+		line, shown := m.transientLine()
+		if !shown {
+			line = m.renderBottomLine()
+		}
+		content += "\n" + line
+	case m.bottomLineVisible():
+		// The ; menu or the ;a prompt keeps the bottom line; a notice it
+		// raised ("No destination given") shows on the row above it.
+		content = m.withTransientLine(content) + "\n" + m.renderBottomLine()
+	default:
+		content = m.withTransientLine(content)
 	}
 	if len(m.relay.alerts) > 0 {
 		content += "\n" + renderRelayBanner(m)

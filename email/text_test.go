@@ -4,6 +4,8 @@ import (
 	"mime"
 	"strings"
 	"testing"
+
+	"github.com/sarielhp/feral/unicodetest"
 )
 
 func TestFormatRecipient(t *testing.T) {
@@ -61,6 +63,71 @@ func TestSenderColumn(t *testing.T) {
 	authoredNoTo := Email{FromRaw: "Me <me@example.com>", IsAuthored: true}
 	if got := authoredNoTo.SenderColumn(false); got != "Me" {
 		t.Errorf("authored without To = %q; want Me", got)
+	}
+}
+
+// The list views' sender forms: "name" is SenderColumn(false); "short" is
+// the name, or the address's local part with its domain shortened;
+// "address" is the bare address. An authored message applies the form to
+// its recipient, keeping the marker. Names are unicodetest's invented
+// people, on reserved example domains.
+func TestSenderColumnForm(t *testing.T) {
+	comma := unicodetest.Specials[0]
+	hebrew := unicodetest.People[9]
+	cases := []struct {
+		name                             string
+		e                                Email
+		wantName, wantShort, wantAddress string
+	}{
+		{
+			"named",
+			Email{FromRaw: unicodetest.Zuzic.Address()},
+			unicodetest.Zuzic.Name, unicodetest.Zuzic.Name, unicodetest.Zuzic.Email,
+		},
+		{
+			"name with a comma",
+			Email{FromRaw: `"` + comma.Name + `" <` + comma.Email + `>`},
+			comma.Name, comma.Name, comma.Email,
+		},
+		{
+			"right-to-left name",
+			Email{FromRaw: hebrew.Address()},
+			hebrew.Name, hebrew.Name, hebrew.Email,
+		},
+		{
+			"no name",
+			Email{FromRaw: "Jane.Doe@Example.COM"},
+			"jane.doe@example.com", "jane.doe@…", "jane.doe@example.com",
+		},
+		{
+			"authored, named recipient",
+			Email{IsAuthored: true, FromRaw: "Me <me@example.com>", ToRaw: "Bob <bob@example.com>"},
+			RecipientMarker + "Bob", RecipientMarker + "Bob", RecipientMarker + "bob@example.com",
+		},
+		{
+			"authored, bare recipient",
+			Email{IsAuthored: true, FromRaw: "Me <me@example.com>", ToRaw: "carol.smith@example.com"},
+			RecipientMarker + "carol.smith@example.com", RecipientMarker + "carol.smith@…", RecipientMarker + "carol.smith@example.com",
+		},
+		{
+			"empty",
+			Email{},
+			"", "", "",
+		},
+	}
+	for _, c := range cases {
+		if got := c.e.SenderColumnForm(""); got != c.wantName {
+			t.Errorf("%s: form \"\" = %q, want %q", c.name, got, c.wantName)
+		}
+		if got := c.e.SenderColumnForm("name"); got != c.wantName {
+			t.Errorf("%s: form name = %q, want %q", c.name, got, c.wantName)
+		}
+		if got := c.e.SenderColumnForm("short"); got != c.wantShort {
+			t.Errorf("%s: form short = %q, want %q", c.name, got, c.wantShort)
+		}
+		if got := c.e.SenderColumnForm("address"); got != c.wantAddress {
+			t.Errorf("%s: form address = %q, want %q", c.name, got, c.wantAddress)
+		}
 	}
 }
 
@@ -275,5 +342,49 @@ func TestWrapQuotedLine_KeepsLinkWords(t *testing.T) {
 	lines := WrapQuotedLine("see "+link, "", 20)
 	if !strings.Contains(strings.Join(lines, "\n"), link) {
 		t.Errorf("hyperlink was split: %q", lines)
+	}
+}
+
+// TestWrapText_NoLineStartsWithClosingPunctuation: a break inside a
+// long CJK word never opens the next line with closing punctuation --
+// the break moves one grapheme earlier instead ("…です" / "。日本語"
+// became "…です" / "す。日本語" with the move). No text is lost and no
+// line exceeds the width. The screen review's fixture body is the
+// repeated sentence at three widths in tui's screen tests.
+func TestWrapText_NoLineStartsWithClosingPunctuation(t *testing.T) {
+	for _, punct := range "。、，．！？）」』】" {
+		// 30 wide runes fill three 20-cell lines exactly, so the
+		// unadjusted break would open the fourth line with punct.
+		word := strings.Repeat("日", 30) + string(punct) + strings.Repeat("本", 30)
+		out := WrapText(word, 20)
+		if strings.ReplaceAll(out, "\n", "") != word {
+			t.Errorf("%c: wrapping lost text: %q", punct, out)
+		}
+		for line := range strings.SplitSeq(out, "\n") {
+			if VisibleStringWidth(line) > 20 {
+				t.Errorf("%c: line over width: %q", punct, line)
+			}
+			for _, r := range line {
+				if strings.ContainsRune(closingPunctAtLineStart, r) {
+					t.Errorf("%c: a line starts with closing punctuation: %q\n%s", punct, line, out)
+				}
+				break
+			}
+		}
+	}
+	sentence := strings.Repeat("日本語の本文です。", 20)
+	for _, width := range []int{20, 40, 58} {
+		out := WrapText(sentence, width)
+		if strings.ReplaceAll(out, "\n", "") != sentence {
+			t.Errorf("width %d: wrapping lost text", width)
+		}
+		for line := range strings.SplitSeq(out, "\n") {
+			for _, r := range line {
+				if strings.ContainsRune(closingPunctAtLineStart, r) {
+					t.Errorf("width %d: a line starts with %c: %q", width, r, line)
+				}
+				break
+			}
+		}
 	}
 }

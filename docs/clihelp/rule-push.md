@@ -5,7 +5,7 @@ parent: 'feral rule'
 
 # feral rule push
 
-Export local rules to mail server filters (e.g. Gmail filters or Sieve script).
+Export local rules to mail server filters (e.g. Gmail filters or Sieve script). Mailing-list rules are skipped — feral applies them itself — and the export says so once.
 
 ## Usage
 

@@ -145,7 +145,7 @@ func TestFlagKeyRefusedInReadOnlyMode(t *testing.T) {
 
 	mMod, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'*'}})
 	tm := mMod.(*tuiModel)
-	if cmd != nil {
+	if !onlyNoticeExpiry(cmd) {
 		t.Error("* must not dispatch in read-only mode")
 	}
 	assertReadOnlyNotice(t, tm, "Simulated: would flag 1 message — nothing changed")

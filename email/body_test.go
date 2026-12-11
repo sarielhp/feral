@@ -183,6 +183,25 @@ func TestExtractPlainBodyText_UnwrapsURLDefense(t *testing.T) {
 	}
 }
 
+// TestExtractPlainBodyText_KeepsEmptyBracketsLine: a "[]" line the
+// sender wrote in a text/plain part is real text and stays -- only
+// w3m's empty image placeholder in an HTML dump is dropped (see
+// TestLabelLinks).
+func TestExtractPlainBodyText_KeepsEmptyBracketsLine(t *testing.T) {
+	raw := "Content-Type: text/plain; charset=utf-8\r\n\r\nbefore\n[]\nafter\r\n"
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage failed: %v", err)
+	}
+	got, err := ExtractPlainBodyText(msg)
+	if err != nil {
+		t.Fatalf("ExtractPlainBodyText failed: %v", err)
+	}
+	if !strings.Contains(got, "\n[]\n") {
+		t.Errorf("a text/plain [] line was dropped: %q", got)
+	}
+}
+
 func TestExtractAlternativeBodyParts(t *testing.T) {
 	multipartRaw := "Content-Type: multipart/alternative; boundary=\"alt-boundary\"\r\n\r\n" +
 		"--alt-boundary\r\n" +

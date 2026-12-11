@@ -532,6 +532,49 @@ func (s stubSend) Reply(c *cfg_g.Config, opts ReplyOptions) error {
 	return s.ReplyFn(c, opts)
 }
 
+type stubSendAs struct {
+	AddFn    func(*cfg_g.Config, SendAsAddOptions) error
+	ImportFn func(*cfg_g.Config) error
+	ListFn   func(*cfg_g.Config) error
+	RemoveFn func(*cfg_g.Config, string) error
+	TestFn   func(*cfg_g.Config, SendAsTestOptions) error
+}
+
+func (s stubSendAs) Add(c *cfg_g.Config, opts SendAsAddOptions) error {
+	if s.AddFn == nil {
+		return ErrNotConfigured
+	}
+	return s.AddFn(c, opts)
+}
+
+func (s stubSendAs) Import(c *cfg_g.Config) error {
+	if s.ImportFn == nil {
+		return ErrNotConfigured
+	}
+	return s.ImportFn(c)
+}
+
+func (s stubSendAs) List(c *cfg_g.Config) error {
+	if s.ListFn == nil {
+		return ErrNotConfigured
+	}
+	return s.ListFn(c)
+}
+
+func (s stubSendAs) Remove(c *cfg_g.Config, address string) error {
+	if s.RemoveFn == nil {
+		return ErrNotConfigured
+	}
+	return s.RemoveFn(c, address)
+}
+
+func (s stubSendAs) Test(c *cfg_g.Config, opts SendAsTestOptions) error {
+	if s.TestFn == nil {
+		return ErrNotConfigured
+	}
+	return s.TestFn(c, opts)
+}
+
 type stubOutbox struct {
 	ListFn    func(*cfg_g.Config) ([]outbox.Entry, error)
 	FlushFn   func(*cfg_g.Config) ([]outbox.FlushResult, error)

@@ -137,11 +137,12 @@ func TestTUI_DetailView_ICSAttachmentBadge(t *testing.T) {
 	m.attachments = []email.Attachment{
 		{Filename: "invite.ics", ContentType: "text/calendar", Data: []byte("BEGIN:VCALENDAR\nEND:VCALENDAR")},
 	}
+	m.detailH = "From: Cal <cal@example.com>\nDate: Tue, 24 Nov 2026 09:00:00 +0000"
 	m.detail = "Meeting invitation body"
 
 	content := m.buildDetailContent(80)
-	if !strings.Contains(content, "⏰📎 Attachments (1): invite.ics") {
-		t.Errorf("expected detail content to contain '⏰📎 Attachments (1): invite.ics', got:\n%s", content)
+	if !strings.Contains(email.StripEscapeSequences(content), "⏰ 📎 1: invite.ics <v>") {
+		t.Errorf("expected detail content to contain '⏰ 📎 1: invite.ics <v>', got:\n%s", email.StripEscapeSequences(content))
 	}
 }
 
@@ -153,14 +154,15 @@ func TestTUI_DetailView_RegularAttachmentBadge(t *testing.T) {
 	m.attachments = []email.Attachment{
 		{Filename: "document.pdf", ContentType: "application/pdf", Data: []byte("%PDF...")},
 	}
+	m.detailH = "From: Ann <ann@example.com>\nDate: Tue, 24 Nov 2026 09:00:00 +0000"
 	m.detail = "Document email body"
 
 	content := m.buildDetailContent(80)
-	if !strings.Contains(content, "📎 Attachments (1): document.pdf") {
-		t.Errorf("expected detail content to contain '📎 Attachments (1): document.pdf', got:\n%s", content)
+	if !strings.Contains(email.StripEscapeSequences(content), "📎 1: document.pdf <v>") {
+		t.Errorf("expected detail content to contain '📎 1: document.pdf <v>', got:\n%s", email.StripEscapeSequences(content))
 	}
-	if strings.Contains(content, "⏰📎") {
-		t.Errorf("did not expect '⏰📎' in detail content for regular attachment, got:\n%s", content)
+	if strings.Contains(content, "⏰") {
+		t.Errorf("did not expect '⏰' in detail content for regular attachment, got:\n%s", content)
 	}
 }
 

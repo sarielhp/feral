@@ -5,7 +5,7 @@ has_children: true
 
 # feral rule
 
-Configure local routing rules and sync them as remote server-side filters (e.g. Gmail filters or JMAP/Sieve scripts) to automatically label or discard incoming messages.
+Configure local routing rules and sync them as remote server-side filters (e.g. Gmail filters or JMAP/Sieve scripts) to automatically label or discard incoming messages. Mailing-list rules (`rule add-list`) are the exception: feral applies them itself and does not export them to server filters.
 
 ## Usage
 

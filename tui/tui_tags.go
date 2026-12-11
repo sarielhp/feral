@@ -164,18 +164,19 @@ func (m *tuiModel) kTagPrefix(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 // where each one lives, ghosts each message with pending and clears the
 // selection. The plan is taken before the rows go: afterwards there is nothing
 // left to say which account a unified-inbox message belongs to. ok is false
-// when there is nothing to act on.
-func (m *tuiModel) beginBulkTagged(pending pendingOpType) ([]email.ID, actionPlan, bool) {
+// when there is nothing to act on; cmd is then a refusal notice's expiry
+// tick for the caller to return, or nil when there is none.
+func (m *tuiModel) beginBulkTagged(pending pendingOpType) ([]email.ID, actionPlan, bool, tea.Cmd) {
 	ids := m.getTaggedIDs()
 	if len(ids) == 0 {
-		return nil, actionPlan{}, false
+		return nil, actionPlan{}, false, nil
 	}
 	if m.isReadOnly() {
-		m.showReadOnlyWould(pendingVerb(pending), len(ids), "")
-		return nil, actionPlan{}, false
+		cmd := m.showReadOnlyWould(pendingVerb(pending), len(ids), "")
+		return nil, actionPlan{}, false, cmd
 	}
 	if m.refuseInSearchView() {
-		return nil, actionPlan{}, false
+		return nil, actionPlan{}, false, nil
 	}
 	plan := m.planAction(ids, m.currentF)
 	for _, id := range ids {
@@ -183,7 +184,7 @@ func (m *tuiModel) beginBulkTagged(pending pendingOpType) ([]email.ID, actionPla
 		m.addPending(id, pending)
 	}
 	m.taggedIDs = nil
-	return ids, plan, true
+	return ids, plan, true, nil
 }
 
 // bulkDispatch performs a bulk action against the servers the plan names.
@@ -192,9 +193,9 @@ type bulkDispatch func(actionPlan, []email.ID) bulkOutcome
 // bulkActTagged runs dispatch on the tagged messages and reports its outcome
 // as the done message of the pending operation.
 func (m *tuiModel) bulkActTagged(pending pendingOpType, dispatch bulkDispatch) (tea.Model, tea.Cmd) {
-	ids, plan, ok := m.beginBulkTagged(pending)
+	ids, plan, ok, cmd := m.beginBulkTagged(pending)
 	if !ok {
-		return m, nil
+		return m, cmd
 	}
 	return m, func() tea.Msg {
 		return bulkDoneMsg(pending, dispatch(plan, ids))
@@ -277,8 +278,11 @@ func (m *tuiModel) promptBulkMoveToFolder() (tea.Model, tea.Cmd) {
 func (m *tuiModel) executeBulkMoveToFolder(targetFolder label.Folder) (tea.Model, tea.Cmd) {
 	ids := m.getTaggedIDs()
 	m.bulkMovingToFolder = false
-	if len(ids) == 0 || m.refuseInSearchView() || m.refuseReadOnly("move", len(ids), targetFolder.String()) {
+	if len(ids) == 0 || m.refuseInSearchView() {
 		return m, nil
+	}
+	if refused, cmd := m.refuseReadOnly("move", len(ids), targetFolder.String()); refused {
+		return m, cmd
 	}
 	m.taggedIDs = nil
 

@@ -8,9 +8,9 @@ import (
 )
 
 // OwnAddresses is the set of addresses that are the user's own, lower-cased:
-// the global my_emails list, plus every account's user_email and any username
-// that is itself an address. A message from one of them is mail the user
-// wrote, wherever it is filed.
+// the global my_emails list, plus every account's user_email, any username
+// that is itself an address, and each account's send-as addresses.
+// A message from one of them is mail the user wrote, wherever it is filed.
 func (c *Config) OwnAddresses() map[string]bool {
 	own := map[string]bool{}
 	for _, a := range c.OwnAddressSources() {
@@ -25,6 +25,7 @@ const (
 	OwnFromMyEmails  = "my_emails"
 	OwnFromUserEmail = "user_email"
 	OwnFromUsername  = "username"
+	OwnFromSendAs    = "send_as"
 )
 
 // OwnSource is one place an own address is configured: Field is one of the
@@ -71,6 +72,9 @@ func (c *Config) OwnAddressSources() []OwnAddress {
 	for _, acc := range c.Accounts {
 		add(acc.UserEmail, OwnSource{Field: OwnFromUserEmail, Account: acc.Name})
 		add(acc.Username, OwnSource{Field: OwnFromUsername, Account: acc.Name})
+		for _, sa := range acc.SendAs {
+			add(sa.Address, OwnSource{Field: OwnFromSendAs, Account: acc.Name})
+		}
 	}
 	return out
 }

@@ -30,6 +30,8 @@ func TestLabelLinks(t *testing.T) {
 		{"image placeholder is named by its host, unwrapped", "[3]\u25cf" + mark, "[social.example][3]"},
 		{"brackets and quotes cannot end the link early", `[4]see ["this"]` + mark, "[see ('this')][4]"},
 		{"image placeholder named by w3m keeps the name", "[4][x]" + mark, "[x][4]"},
+		{"empty image placeholder line is dropped", "one\n\n[]\n\ntwo", "one\n\ntwo"},
+		{"inline empty brackets are text, kept", "a [] here", "a [] here"},
 		{"mailto", "[5]Help" + mark, "[Help][5]"},
 		{"anchor with no end keeps w3m's form", "[1]Sign in\nmore text", "[1]Sign in\nmore text"},
 		{"number with no target is left alone", "[9]Nine" + mark, "[9]Nine"},
@@ -63,5 +65,10 @@ func TestLabelLinksTitlesTheReferences(t *testing.T) {
 func TestLabelLinksWithoutReferences(t *testing.T) {
 	if got := labelLinks("no links here mlnkend", "mlnkend"); got != "no links here " {
 		t.Errorf("got %q", got)
+	}
+	// An unlinked image is w3m's empty placeholder even with no
+	// References list to cut at: it is not a line of body text.
+	if got := labelLinks("one\n\n[]\n\ntwo mlnkend", "mlnkend"); got != "one\n\ntwo " {
+		t.Errorf("empty placeholder without References: got %q", got)
 	}
 }

@@ -115,7 +115,7 @@ func TestReadToggleRefusedInReadOnlyMode(t *testing.T) {
 	} {
 		mMod, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.key}})
 		tm := mMod.(*tuiModel)
-		if cmd != nil {
+		if !onlyNoticeExpiry(cmd) {
 			t.Errorf("%q must not dispatch in read-only mode", tc.key)
 		}
 		assertReadOnlyNotice(t, tm, tc.want)

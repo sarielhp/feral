@@ -205,7 +205,7 @@ func renderRecentFolders(m *tuiModel) string {
 		if i == m.recentCursor {
 			prefix, style = "> ", head
 		}
-		row := fmt.Sprintf("%s%s  %s", prefix, recentDigitLabel(i), truncateTo(folder, 60))
+		row := fmt.Sprintf("%s%s  %s", prefix, recentDigitLabel(i), truncateTo(folderDisplayName(folder), 60))
 		lines = append(lines, rowZone(frameRecent, i, 0, style.Render(row)))
 	}
 	lines = append(lines, "", dim.Render(markHints(

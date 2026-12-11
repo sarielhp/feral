@@ -337,12 +337,6 @@ func (m *tuiModel) renderTriageView(topBar string) string {
 		footerLines = strings.Count(footer, "\n") + 1
 	}
 	extra := m.bannerLines() + 2 // top bar and header
-	if m.undoSpamBanner != "" && time.Since(m.lastSpammedTime) < 3*time.Second {
-		extra++
-	}
-	if m.noticeVisible() {
-		extra++
-	}
 	vh := m.height - extra - footerLines
 	if m.height < 1 {
 		vh = 15
@@ -350,12 +344,6 @@ func (m *tuiModel) renderTriageView(topBar string) string {
 	m.refreshDetailViewport(max(20, width-2), max(1, vh))
 
 	parts := []string{topBar, m.triageHeaderLine(width), m.vp.View()}
-	if m.undoSpamBanner != "" && time.Since(m.lastSpammedTime) < 3*time.Second {
-		parts = append(parts, renderUndoSpamBanner(m))
-	}
-	if m.noticeVisible() {
-		parts = append(parts, renderNotice(m))
-	}
 	if footer != "" {
 		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render(footer))
 	}

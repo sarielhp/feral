@@ -208,6 +208,13 @@ func gpgKeyring(t *testing.T) string {
 		t.Fatalf("create gpg temp dir: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	// gpg starts an agent for the keyring that outlives the test; stop it
+	// before the directory goes (cleanups run last-registered first).
+	t.Cleanup(func() {
+		stop := exec.Command("gpgconf", "--kill", "gpg-agent")
+		stop.Env = append(os.Environ(), "GNUPGHOME="+home)
+		_ = stop.Run()
+	})
 	t.Setenv("GNUPGHOME", home)
 	cmd := exec.Command("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
 		"--quick-generate-key", "Test User <test@example.com>", "default", "default", "never")

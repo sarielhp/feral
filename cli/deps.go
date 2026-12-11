@@ -169,6 +169,9 @@ type ComposeOptions struct {
 	OriginalID  email.ID
 	// DraftPath resumes a saved local draft instead of starting empty.
 	DraftPath string
+	// From is the From header to open the compose session with, when the
+	// caller already chose it (a reply's send-as address, or --from).
+	From string
 }
 
 // TUILauncher starts the interactive client.
@@ -231,6 +234,9 @@ type SendOptions struct {
 	// PgpKeyID names the signing key; empty falls back to the account's key
 	// and then to gpg's default.
 	PgpKeyID string
+	// From is a send-as address to send from (--from): the account's
+	// primary or one of its send-as addresses. Empty is primary.
+	From string
 }
 
 // ReplyOptions contains parameters for replying to an email.
@@ -252,6 +258,47 @@ type ReplyOptions struct {
 	DryRun      bool
 	// NoSignature leaves the account's signature off a --headless reply.
 	NoSignature bool
+	// From is a send-as address to reply from (--from); it wins over the
+	// send-as address the original was sent to. Empty chooses automatically.
+	From string
+}
+
+// SendAsAddOptions contains parameters for `account send-as add`.
+type SendAsAddOptions struct {
+	Address string
+	// Name is the display name the address sends under; empty keeps an
+	// existing entry's name on --recheck, else the account's sender name.
+	Name string
+	// Wait bounds the poll for the check message; zero means the default.
+	Wait time.Duration
+	// Recheck runs the check again for an address already recorded and
+	// refreshes its verified date.
+	Recheck bool
+}
+
+// SendAsTestOptions contains parameters for `account send-as test`.
+type SendAsTestOptions struct {
+	// To is the account the test messages are sent to: a configured
+	// account's name, display name or alias.
+	To string
+	// Addresses limits the trial to these From addresses; empty tests
+	// every From address of the selected account.
+	Addresses []string
+	// Wait bounds the shared poll for all the test messages; zero means
+	// the default.
+	Wait time.Duration
+	// Keep leaves the test messages where they landed instead of
+	// moving the copies to the trash.
+	Keep bool
+}
+
+// SendAsOps verifies and manages an account's send-as addresses.
+type SendAsOps interface {
+	Add(config *cfg_g.Config, opts SendAsAddOptions) error
+	Import(config *cfg_g.Config) error
+	List(config *cfg_g.Config) error
+	Remove(config *cfg_g.Config, address string) error
+	Test(config *cfg_g.Config, opts SendAsTestOptions) error
 }
 
 // SendOps delivers outbound mail.
@@ -339,6 +386,7 @@ type Deps struct {
 	Watch    WatchOps
 	Snooze   SnoozeOps
 	Followup FollowupOps
+	SendAs   SendAsOps
 }
 
 // One stub per interface, rather than one type implementing all of them:
@@ -660,6 +708,21 @@ func (noFollowup) List(*cfg_g.Config) ([]followup.Entry, error) { return nil, Er
 
 func (noFollowup) Forget(*cfg_g.Config, []string) ([]followup.Entry, error) {
 	return nil, ErrNotConfigured
+}
+
+type noSendAs struct{}
+
+func (noSendAs) Add(*cfg_g.Config, SendAsAddOptions) error   { return ErrNotConfigured }
+func (noSendAs) Import(*cfg_g.Config) error                  { return ErrNotConfigured }
+func (noSendAs) List(*cfg_g.Config) error                    { return ErrNotConfigured }
+func (noSendAs) Remove(*cfg_g.Config, string) error          { return ErrNotConfigured }
+func (noSendAs) Test(*cfg_g.Config, SendAsTestOptions) error { return ErrNotConfigured }
+
+func (s *Session) sendAs() SendAsOps {
+	if s.Deps.SendAs == nil {
+		return noSendAs{}
+	}
+	return s.Deps.SendAs
 }
 
 func (s *Session) followuper() FollowupOps {

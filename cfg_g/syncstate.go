@@ -162,7 +162,7 @@ func firstContactBase(local, remote syncFiles) (syncFiles, error) {
 	for k, v := range seed {
 		_, inL := l[k]
 		_, inR := r[k]
-		if inL && inR && k != "accounts" && k != "links" {
+		if inL && inR && k != "accounts" && k != "links" && k != "list_views" {
 			base[k] = v
 		}
 	}

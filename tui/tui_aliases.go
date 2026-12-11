@@ -57,6 +57,21 @@ type aliasBrowser struct {
 	// renaming is the alias the naming stage replaces: the picked contact's
 	// own alias, edited rather than joined by a second one. Empty adds.
 	renaming string
+	// displayName and origName are the naming stage's second field and what
+	// it held when the stage opened: the person's name, edited beside the
+	// alias and saved with it. origName is the name of the contact in the
+	// book when there is one, else the name the picked address came with.
+	// nameFocus says the Name field is focused; the stage opens on Alias.
+	// nameInit is set once displayName holds that opening name, which
+	// beginAliasNaming sets and a stage built by hand gains on first use.
+	displayName string
+	origName    string
+	// pickedInBook says the book held a contact for the picked address
+	// when the stage opened: its name is then the user's to keep or
+	// change, never to clear, where a new contact's may start empty.
+	pickedInBook bool
+	nameFocus    bool
+	nameInit     bool
 	// history is the harvested address history, read once when the add
 	// flow starts rather than on every key.
 	history *contacts.HistoryBook
@@ -213,6 +228,8 @@ func (m *tuiModel) startAddAlias() (tea.Model, tea.Cmd) {
 	b.adding, b.nickStage = true, false
 	b.addQuery, b.addCursor, b.nickname, b.status = "", 0, "", ""
 	b.renaming = ""
+	b.displayName, b.origName, b.nameFocus, b.nameInit = "", "", false, false
+	b.pickedInBook = false
 	b.history, _ = contacts.LoadHistory(contacts.DefaultHistoryPath(m.cfg))
 	m.refreshAliasCandidates()
 	return m, nil
@@ -294,41 +311,68 @@ func (m *tuiModel) pickAliasAddress() {
 	m.beginAliasNaming(b.addResults[b.addCursor].Contact)
 }
 
-// beginAliasNaming opens the naming stage for c. When the book's contact for
-// that address already has an alias of the user's, the stage edits it --
-// starting from it, and saving replaces it -- so naming someone twice renames
-// instead of piling up aliases; otherwise it starts from a suggestion.
+// beginAliasNaming opens the naming stage for c, on the Alias field as it
+// always has, with the Name field holding the person's name: the book's
+// contact for that address when there is one, else the name c came with --
+// a harvested address's, a sender's -- or empty. When the book's contact
+// already has an alias of the user's, the stage edits it -- starting from
+// it, and saving replaces it -- so naming someone twice renames instead of
+// piling up aliases; otherwise the Alias field starts from a suggestion. A
+// group is named from the book's own entry for it, its alias included,
+// with its name shown but not editable.
 func (m *tuiModel) beginAliasNaming(c contacts.Contact) {
 	b := m.aliasView
 	b.picked, b.nickStage, b.renaming, b.status = c, true, "", ""
-	if held := contacts.FindByAddress(b.book, c.PrimaryEmail()); held != nil && len(held.Aliases) > 0 {
-		b.renaming = held.Aliases[0]
-		b.nickname = b.renaming
+	b.nameFocus = false
+	if c.IsGroup() {
+		b.beginGroupNaming(c)
 		return
 	}
+	held := contacts.FindByAddress(b.book, c.PrimaryEmail())
+	b.pickedInBook = held != nil
+	b.displayName, b.origName, b.nameInit = c.Name, c.Name, true
+	if held != nil {
+		b.displayName, b.origName = held.Name, held.Name
+		if len(held.Aliases) > 0 {
+			b.renaming = held.Aliases[0]
+			b.nickname = b.renaming
+			return
+		}
+	}
 	b.nickname = suggestAliasNickname(c)
+	if b.nickname != "" && contacts.AliasHolder(b.book, b.nickname, c.PrimaryEmail()) != nil {
+		b.nickname = ""
+	}
 }
 
 // editEntryAlias is e in an entry's window: the naming stage over that
-// person, editing their alias, or adding one when they have none. A group's
-// name comes from its source, so it is not edited here.
+// person, editing their alias and name, or adding an alias when they have
+// none. A group's name is shown read-only there: it comes from its source.
 func (m *tuiModel) editEntryAlias() (tea.Model, tea.Cmd) {
+	return m.editAliasOf(*m.aliasView.detail)
+}
+
+// editAliasOf opens the naming stage over c, from an entry's window (e) or
+// straight from the highlighted list row (Ctrl+E): editing their first
+// alias and their name, or adding an alias when they have none -- a row
+// that is not in the book yet, harvested history included, simply adds. A
+// group's name is shown read-only in the stage, for the same reason.
+func (m *tuiModel) editAliasOf(c contacts.Contact) (tea.Model, tea.Cmd) {
 	b := m.aliasView
 	switch {
 	case b.book == nil:
 		b.status = "Cannot edit aliases: contacts.json could not be read"
-	case b.detail.IsGroup():
-		b.status = "A group's name comes from its source; edit it there."
-	case b.detail.PrimaryEmail() == "":
+	case c.PrimaryEmail() == "":
 		b.status = "This entry has no address to name."
 	default:
-		m.beginAliasNaming(*b.detail)
+		m.beginAliasNaming(c)
 	}
 	return m, nil
 }
 
 // suggestAliasNickname is where the naming stage starts from: the display
 // name collapsed to alias tail, else the address's local part.
+// beginAliasNaming drops it when it already names another contact.
 func suggestAliasNickname(c contacts.Contact) string {
 	name := strings.TrimSpace(c.Name)
 	if name == "" {
@@ -351,52 +395,19 @@ func suggestAliasNickname(c contacts.Contact) string {
 // commitAliasNickname saves the nickname for the picked address into the
 // contacts book and back to contacts.json.
 func (m *tuiModel) commitAliasNickname() (tea.Model, tea.Cmd) {
+	return m.commitAliasNicknameMode(false)
+}
+
+// commitAliasNicknameDisplacing is Ctrl+O on a collision: the other
+// holder's alias is renamed to its _old name and this nickname saved, in
+// one Update. Without a collision it does nothing.
+func (m *tuiModel) commitAliasNicknameDisplacing() (tea.Model, tea.Cmd) {
 	b := m.aliasView
 	nick := strings.TrimSpace(b.nickname)
-	if nick == "" && b.renaming == "" {
-		b.status = "Type a name for the alias first"
+	if nick == "" || contacts.AliasHolder(b.book, nick, b.picked.PrimaryEmail()) == nil {
 		return m, nil
 	}
-	if nick == b.renaming {
-		b.status = fmt.Sprintf("Alias %q unchanged", nick)
-		return m.leaveAliasNaming()
-	}
-	addr := strings.ToLower(parsedAddress(b.picked.PrimaryEmail()))
-	var isNew bool
-	setAlias := func(book *contacts.Book) error {
-		var err error
-		_, isNew, err = contacts.SetAlias(book, addr, b.picked.Name, b.renaming, nick)
-		return err
-	}
-	done := aliasChangeSummary(b.renaming, nick, addr)
-	// The change is applied to the book as it is on disk now, under its lock:
-	// an import or sync since the browser opened must not be overwritten by
-	// the copy it loaded. A dry run checks it on a copy and saves nothing.
-	path := contacts.DefaultPath(m.cfg)
-	var book *contacts.Book
-	var err error
-	if m.isDryRun() {
-		if book, err = contacts.LoadBook(path); err == nil {
-			err = setAlias(book)
-		}
-	} else {
-		book, err = contacts.Update(path, setAlias)
-	}
-	if err != nil {
-		// A collision keeps the stage open, so the name can be changed.
-		b.status = fmt.Sprintf("Alias not saved: %v", err)
-		return m, nil
-	}
-	if m.isDryRun() {
-		b.status = "Dry run, not saved: " + done
-		return m, nil
-	}
-	b.book = book
-	b.status = done
-	if isNew {
-		b.status += " (new contact)"
-	}
-	return m.leaveAliasNaming()
+	return m.commitAliasNicknameMode(true)
 }
 
 // aliasChangeSummary says what saving the naming stage did: added, renamed
@@ -421,9 +432,13 @@ func (m *tuiModel) leaveAliasNaming() (tea.Model, tea.Cmd) {
 		m.saveStatus = b.status
 		return m.closeAliasBrowser()
 	}
-	b.nickStage, b.renaming = false, ""
+	b.nickStage, b.renaming, b.nameFocus = false, "", false
 	if b.detail != nil {
-		if held := contacts.FindByAddress(b.book, b.detail.PrimaryEmail()); held != nil {
+		held := contacts.FindByAddress(b.book, b.detail.PrimaryEmail())
+		if b.detail.IsGroup() {
+			held = contacts.FindByID(b.book, b.detail.ID)
+		}
+		if held != nil {
 			entry := *held
 			b.detail = &entry
 		}
@@ -522,6 +537,10 @@ func (m *tuiModel) kAliasList(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "ctrl+n":
 		return m.startAddAlias()
+	case "ctrl+e":
+		if b.cursor >= 0 && b.cursor < len(b.results) {
+			return m.editAliasOf(b.results[b.cursor])
+		}
 	case "up":
 		b.cursor = max(0, b.cursor-1)
 	case "down":
@@ -582,35 +601,48 @@ func (m *tuiModel) kAliasPick(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// kAliasNick is the naming stage of a new alias: a one-line input that Enter
-// saves through, Esc abandons.
+// kAliasNick is the naming stage: two one-line fields, Name and Alias,
+// that Tab, Shift+Tab and the arrows move between, the Alias field focused
+// when the stage opens. Enter saves both through, Esc abandons them. A
+// group's Name field is read-only, so moving focus skips it and every
+// editing key lands on the Alias field.
 func (m *tuiModel) kAliasNick(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	b := m.aliasView
+	b.ensureNameField()
 	switch k.String() {
 	case "esc":
 		if b.quick {
 			return m.closeAliasBrowser()
 		}
-		b.nickStage, b.renaming = false, ""
+		b.nickStage, b.renaming, b.nameFocus = false, "", false
 		b.status = ""
 	case "enter":
 		return m.commitAliasNickname()
+	case "ctrl+o":
+		return m.commitAliasNicknameDisplacing()
+	case "tab", "shift+tab", "up", "down":
+		if !b.nameReadOnly() {
+			b.nameFocus = !b.focusedName()
+		}
+	case "ctrl+u":
+		*b.focusedField() = ""
 	case "backspace":
-		if r := []rune(b.nickname); len(r) > 0 {
-			b.nickname = string(r[:len(r)-1])
+		field := b.focusedField()
+		if r := []rune(*field); len(r) > 0 {
+			*field = string(r[:len(r)-1])
 		}
 	case "space":
-		b.nickname += " "
+		*b.focusedField() += " "
 	default:
 		if len(k.Runes) > 0 {
-			b.nickname += string(k.Runes)
+			*b.focusedField() += string(k.Runes)
 		}
 	}
 	return m, nil
 }
 
 // kAliasDetail is the open entry's window: c writes to the person, l reads
-// their latest mail, e edits their alias, Enter and Esc return to the list.
+// their latest mail, e edits their alias and name, Enter and Esc return.
 func (m *tuiModel) kAliasDetail(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	b := m.aliasView
 	switch k.String() {
@@ -781,21 +813,8 @@ func renderAliasBrowser(m *tuiModel) string {
 // renderAliasStage is each stage's header, search or prompt and rows.
 func renderAliasStage(m *tuiModel, b aliasBrowser, head, fg, dim lipgloss.Style, inner int) []string {
 	switch {
-	case b.nickStage && b.renaming != "":
-		return []string{
-			head.Render("ALIASES  ▸  edit alias"),
-			"",
-			fg.Render(fmt.Sprintf("  For:    %s", aliasTargetLine(b.picked))),
-			dim.Render(fmt.Sprintf("  Was:    %s", b.renaming)),
-			fmt.Sprintf("  Alias:  %s▏", b.nickname),
-		}
 	case b.nickStage:
-		return []string{
-			head.Render("ALIASES  ▸  name it"),
-			"",
-			fg.Render(fmt.Sprintf("  For:    %s", aliasTargetLine(b.picked))),
-			fmt.Sprintf("  Alias:  %s▏", b.nickname),
-		}
+		return renderAliasNickStage(b, head, fg, dim, inner)
 	case b.detail != nil:
 		return renderAliasDetail(b, head, fg, dim, inner)
 	case b.adding:
@@ -863,10 +882,13 @@ func renderAliasDetail(b aliasBrowser, head, fg, dim lipgloss.Style, inner int) 
 		lines = append(lines, fmt.Sprintf("  %s   the latest %d emails from %s",
 			head.Render("l"), aliasLastEmailsLimit, truncateTo(c.PrimaryEmail(), 40)))
 	}
-	if !c.IsGroup() && c.PrimaryEmail() != "" {
-		verb := "add an alias"
-		if len(c.Aliases) > 0 {
-			verb = "edit the alias " + truncateTo(c.Aliases[0], 30)
+	if c.PrimaryEmail() != "" {
+		verb := "add an alias and name"
+		switch {
+		case c.IsGroup() && c.DisplayAlias() != "":
+			verb = "edit alias and name " + truncateTo(c.DisplayAlias(), 30)
+		case len(c.Aliases) > 0:
+			verb = "edit alias and name " + truncateTo(c.Aliases[0], 30)
 		}
 		lines = append(lines, fmt.Sprintf("  %s   %s", head.Render("e"), verb))
 	}
@@ -897,27 +919,23 @@ func aliasTargetLine(c contacts.Contact) string {
 // aliasHints is the stage's navigation hint line.
 func aliasHints(b aliasBrowser) string {
 	switch {
-	case b.nickStage && b.renaming != "":
-		if b.quick {
-			return "Enter: save (empty removes it)   Esc: cancel"
-		}
-		return "Enter: save (empty removes it)   Esc: back"
-	case b.nickStage && b.quick:
-		return "Enter: save   Esc: cancel"
 	case b.nickStage:
-		return "Enter: save   Esc: back"
+		return aliasNickHints(b)
 	case b.detail != nil:
-		if b.detail.IsGroup() || b.detail.PrimaryEmail() == "" {
+		if b.detail.PrimaryEmail() == "" {
 			return "c: write to them   Enter: back   Esc: back"
 		}
-		return "c: write   l: latest mail   e: alias   Enter: back   Esc: back"
+		if b.detail.IsGroup() {
+			return "c: write   e: alias and name   Enter: back   Esc: back"
+		}
+		return "c: write   l: latest mail   e: alias and name   Enter: back"
 	case b.adding:
 		return "type: search   ↑/↓: move   Enter: choose   Esc: back"
 	default:
 		if b.fromPicker {
-			return "type: search   ↑/↓: move   Enter: add   Ctrl+n: new alias   Esc: back to picker"
+			return "type: search   ↑/↓: move   Enter: add   Ctrl+E: edit alias and name   Ctrl+n: new alias   Esc: back"
 		}
-		return "type: search   ↑/↓: move   Ctrl+n: new alias   Esc: close   F6: close"
+		return "type: search   ↑/↓: move   Ctrl+E: edit alias and name   Ctrl+n: new alias   Esc: close"
 	}
 }
 

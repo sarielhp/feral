@@ -96,7 +96,7 @@ func renderRuleForm(m *tuiModel) string {
 			b.WriteString(strings.Join(ruleFormPlainLines("Finding the archive folder…", inner, lipgloss.Color("#888888"), false), "\n") + "\n")
 		}
 		if form.err != "" {
-			b.WriteString(strings.Join(ruleFormPlainLines(form.err, inner, lipgloss.Color("#ff5555"), false), "\n") + "\n")
+			b.WriteString(strings.Join(ruleFormErrorLines(form.err, inner, lipgloss.Color("#ff5555"), false), "\n") + "\n")
 		}
 		footer := "[Tab] next field  [↑/↓] change  [Ctrl+G] pick folder  [Enter] save  [Esc] cancel"
 		b.WriteString(strings.Join(ruleFormPlainLines(footer, inner, lipgloss.Color("#888888"), false), "\n") + "\n")
@@ -113,7 +113,7 @@ func renderRuleForm(m *tuiModel) string {
 
 // applyLine is the prompt after saving: "Apply to <folder> now? (y/N)".
 func (f *ruleFormState) applyLine() string {
-	return fmt.Sprintf("Apply to %s now? (y/N)", f.savedFolder)
+	return fmt.Sprintf("Apply to %s now? (y/N)", folderDisplayName(f.savedFolder))
 }
 
 // matchLabel is the match selector's value: "sender", "subject" or "list".
@@ -199,6 +199,38 @@ func ruleFormFieldLines(label, value string, focused bool, inner int) []string {
 		} else {
 			lines = append(lines, strings.Repeat(" ", len(prefix)+labelW)+style.Render(text))
 		}
+	}
+	return lines
+}
+
+// ruleFormErrorLines draws the form's error, which names what failed
+// before its first ": " ("archive folder: archive target folder not
+// found on server (neither Archive nor All Mail exists here)").
+// Continuation lines indent under the value's first column, as a
+// field's do in ruleFormFieldLines, instead of flush under the label.
+// An error with no short label before a colon is plain text, as before.
+func ruleFormErrorLines(s string, inner int, color lipgloss.Color, bold bool) []string {
+	label, value, ok := strings.Cut(s, ": ")
+	if !ok || label == "" || terminal.Cells(label) > 24 {
+		return ruleFormPlainLines(s, inner, color, bold)
+	}
+	head := "  " + label + ": "
+	room := inner - terminal.Cells(head)
+	if room < 12 {
+		return ruleFormPlainLines(s, inner, color, bold)
+	}
+	style := lipgloss.NewStyle().Foreground(color)
+	if bold {
+		style = style.Bold(true)
+	}
+	indent := strings.Repeat(" ", terminal.Cells(head))
+	var lines []string
+	for i, part := range wrapRuleText(value, room) {
+		if i == 0 {
+			lines = append(lines, head+style.Render(part))
+			continue
+		}
+		lines = append(lines, indent+style.Render(part))
 	}
 	return lines
 }

@@ -5,7 +5,7 @@ parent: 'feral msg'
 
 # feral msg reply
 
-Reply to an email with auto-quoting, Re: subject, and threading headers.
+Reply to an email with auto-quoting, Re: subject, and threading headers. Without --from, a reply goes out as the send-as address the original was sent to, if the account has one; --from must name the primary or a send-as address, and wins over that choice.
 
 ## Usage
 
@@ -42,6 +42,7 @@ feral msg reply [flags] <message-id>
 | `--no-quote` | Omit quoted text from original email. |
 | `--no-signature` | With --headless, send without the signature. |
 | `--headless` | Send directly without interactive editor or TUI review. |
+| `--from <address>` | Reply from this send-as address. |
 
 ## Examples
 

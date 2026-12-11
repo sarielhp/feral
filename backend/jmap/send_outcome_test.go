@@ -36,7 +36,7 @@ func TestSubmitEmail_FailureIsNeverSuccess(t *testing.T) {
 			server.submitError = tc.submitErr
 			ft := &backendtest.FaultTransport{Fault: tc.fault, Match: callsMethod("EmailSubmission/set")}
 			c := faultedClient(t, server, ft, clientTimeout(tc.fault))
-			err := c.submitEmail("m1", "id-1", rcpt)
+			err := c.submitEmail("m1", "id-1", rcpt, "me@example.com")
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("submitEmail = %v, want error %v", err, tc.wantErr)
 			}

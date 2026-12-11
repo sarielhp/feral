@@ -176,7 +176,9 @@ func getOAuthClientContext(ctx context.Context, rep report.Reporter, config *oau
 		} else {
 			return nil, fmt.Errorf("token refresh failed: %w", err)
 		}
-	} else {
+	} else if appConfig == nil || !appConfig.DryRun {
+		// --dry-run promises no writes: the renewed access token is used
+		// for this run only, and the refresh token on disk still works.
 		persistRefreshed(rep, tokenPath, tok, refreshed)
 	}
 

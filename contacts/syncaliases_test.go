@@ -249,3 +249,33 @@ func TestAliasSync_RemovingTheLastAliasIsNotAWholeFileConflict(t *testing.T) {
 		}
 	}
 }
+
+// A displaced rename -- Mirko's bob becomes bob_old while Dror takes bob --
+// travels as two ordinary key edits (bob changes address, bob_old is added),
+// not as a deletion plus an unrelated addition that conflicts: B ends with
+// both holders swapped and no conflict.
+func TestAliasSync_ADisplacedRenameTravelsAsEdits(t *testing.T) {
+	a, b, syncDir := pairWithAlias(t)
+	book := a.book()
+	_, _, renamedTo, err := SetAliasDisplacing(book, "dror@haifa.example", "Dror Cohen", "", "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renamedTo != "bob_old" {
+		t.Fatalf("renamedTo = %q, want bob_old", renamedTo)
+	}
+	a.save(book)
+	a.sync(syncDir, cfg_g.SyncOptions{})
+	if rep := b.sync(syncDir, cfg_g.SyncOptions{}); len(rep.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v; want none", rep.Conflicts)
+	}
+	if got := b.holder("bob"); !slices.Equal(got, []string{"dror@haifa.example"}) {
+		t.Errorf("B's bob = %v; want Dror", got)
+	}
+	if got := b.holder("bob_old"); !slices.Equal(got, []string{"mirko@zagreb.example"}) {
+		t.Errorf("B's bob_old = %v; want Mirko", got)
+	}
+	if rep := a.sync(syncDir, cfg_g.SyncOptions{}); len(rep.Conflicts) != 0 {
+		t.Errorf("A's second sync conflicts = %+v", rep.Conflicts)
+	}
+}

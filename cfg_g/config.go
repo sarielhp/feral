@@ -521,6 +521,9 @@ func applyFileToolPrefs(config *Config, fc *FileConfig) {
 	if fc.TuiKeyHints != nil {
 		config.TuiKeyHints = *fc.TuiKeyHints
 	}
+	if fc.ListViews != nil {
+		config.ListViews = fc.ListViews
+	}
 	if fc.DetachUnread != nil {
 		config.DetachUnread = *fc.DetachUnread
 	}

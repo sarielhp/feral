@@ -623,7 +623,11 @@ func (c *client) SendEmail(rawBytes []byte) error {
 		return err
 	}
 
-	identityID, err := c.getIdentityID()
+	fromAddr, err := c.messageFromAddress(rawBytes)
+	if err != nil {
+		return err
+	}
+	identityID, err := c.getIdentityID(fromAddr)
 	if err != nil {
 		return err
 	}
@@ -653,7 +657,7 @@ func (c *client) SendEmail(rawBytes []byte) error {
 		}
 	}
 
-	return c.submitEmail(createdEmailID, identityID, rcptTo)
+	return c.submitEmail(createdEmailID, identityID, rcptTo, fromAddr)
 }
 
 // alreadySubmitted reports whether an EmailSubmission already exists for the
@@ -790,7 +794,10 @@ func stripBccHeader(rawBytes []byte) []byte {
 	return buf.Bytes()
 }
 
-func (c *client) submitEmail(createdEmailID, identityID jmap.ID, rcptTo []*emailsubmission.Address) error {
+func (c *client) submitEmail(createdEmailID, identityID jmap.ID, rcptTo []*emailsubmission.Address, mailFrom string) error {
+	if strings.TrimSpace(mailFrom) == "" {
+		mailFrom = c.account.GetSendAddress()
+	}
 	req := &jmap.Request{}
 	req.Invoke(&emailsubmission.Set{
 		Account: c.accID,
@@ -799,7 +806,7 @@ func (c *client) submitEmail(createdEmailID, identityID jmap.ID, rcptTo []*email
 				EmailID:    createdEmailID,
 				IdentityID: identityID,
 				Envelope: &emailsubmission.Envelope{
-					MailFrom: &emailsubmission.Address{Email: c.account.GetSendAddress()},
+					MailFrom: &emailsubmission.Address{Email: mailFrom},
 					RcptTo:   rcptTo,
 				},
 			},

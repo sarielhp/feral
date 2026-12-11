@@ -481,27 +481,46 @@ func (m *tuiModel) deleteCurrentAttachment() (tea.Model, tea.Cmd) {
 // compose session and re-syncs the draft to it. The account overlay's
 // selection lands here while composing.
 func (m *tuiModel) switchComposeAccountTo(idx int) (tea.Model, tea.Cmd) {
+	return m.switchComposeToRow(accountRow{account: idx})
+}
+
+// switchComposeToRow makes one picker row the compose session's sending
+// identity: its account, sending as the row's send-as address when it has
+// one and as the primary address on an account row. Choosing another
+// account's row re-signs the body with that account's signature and
+// resolves its client, as an account switch always has; choosing a
+// send-as row of the same account only changes the From.
+func (m *tuiModel) switchComposeToRow(row accountRow) (tea.Model, tea.Cmd) {
 	accounts := m.getAccounts()
-	if m.compose == nil || idx < 0 || idx >= len(accounts) || idx == m.compose.AccountIndex {
+	if m.compose == nil || row.account < 0 || row.account >= len(accounts) {
+		return m, nil
+	}
+	targetAcc := accounts[row.account]
+	from := formatFromHeaderForSendAs(targetAcc, m.cfg, row.sendAs)
+	if row.account == m.compose.AccountIndex && from == m.compose.From {
 		return m, nil
 	}
 
-	m.compose.AccountIndex = idx
-	targetAcc := accounts[idx]
-	// The signature belongs to the account it is sent from: an unedited copy
-	// of the old account's goes, and the new account's takes its place.
-	m.compose.Body = email.ReplaceSignature(m.compose.Body,
-		m.composeSignature(m.compose.AccountName), m.composeSignature(targetAcc.Name))
-	m.compose.Vp.SetContent(m.compose.Body)
+	changedAccount := row.account != m.compose.AccountIndex
+	if changedAccount {
+		// The signature belongs to the account it is sent from: an unedited copy
+		// of the old account's goes, and the new account's takes its place.
+		m.compose.Body = email.ReplaceSignature(m.compose.Body,
+			m.composeSignature(m.compose.AccountName), m.composeSignature(targetAcc.Name))
+		m.compose.Vp.SetContent(m.compose.Body)
+	}
+	m.compose.AccountIndex = row.account
 	m.compose.AccountName = targetAcc.Name
-	m.compose.From = formatFromHeader(targetAcc, m.cfg)
+	m.compose.From = from
 
-	// resolveClientForSwitch builds from the root config, as the index view's
-	// account switch does. Deriving it from the current client's copy once
-	// nested the new account's cache inside the old one's, when the root and
-	// the account directory shared a field; CacheRoot is now never rewritten.
-	if newClient, err := m.resolveClientForSwitch(targetAcc); err == nil && newClient != nil {
-		m.client = newClient
+	if changedAccount {
+		// resolveClientForSwitch builds from the root config, as the index view's
+		// account switch does. Deriving it from the current client's copy once
+		// nested the new account's cache inside the old one's, when the root and
+		// the account directory shared a field; CacheRoot is now never rewritten.
+		if newClient, err := m.resolveClientForSwitch(targetAcc); err == nil && newClient != nil {
+			m.client = newClient
+		}
 	}
 
 	return m, m.saveAndSyncDraftCmd()

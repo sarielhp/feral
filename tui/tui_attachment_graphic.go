@@ -216,10 +216,23 @@ func renderRightGraphicPane(m *tuiModel, att email.Attachment, width int, height
 		titleStyle = titleStyle.Foreground(lipgloss.Color("#ffd700"))
 	}
 
-	header := titleStyle.Render(icon+typeName+": ") + valStyle.Bold(true).Render(att.Filename) + " " + dimStyle.Render("("+formatFileSize(len(att.Data))+") "+focusHint)
-
 	graphicH := max(4, height-2)
 	graphicW := max(10, width-3)
+
+	size := "(" + formatFileSize(len(att.Data)) + ")"
+	// The filename gives way first (fitMiddle keeps its extension), so
+	// the title line itself fits the pane.
+	filename := fitMiddle(att.Filename, max(1, graphicW-terminal.Cells(icon+typeName+": "+size+" ")))
+	title := titleStyle.Render(icon+typeName+": ") + valStyle.Bold(true).Render(filename) + " " + dimStyle.Render(size)
+	// The hint is kept whole: on the title line when it fits there,
+	// on its own line when it does not -- never wrapped inside the
+	// brackets ("[p: hide, Tab:" / "focus]").
+	var header string
+	if terminal.Cells(icon+typeName+": "+filename+" "+size+" "+focusHint) <= graphicW {
+		header = title + " " + dimStyle.Render(focusHint)
+	} else {
+		header = title + "\n" + dimStyle.Render(focusHint)
+	}
 
 	if m.rightVp.Width != graphicW || m.rightVp.Height != graphicH || m.rightVpAttFilename != att.Filename {
 		var content string

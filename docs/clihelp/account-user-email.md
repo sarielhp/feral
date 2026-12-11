@@ -5,7 +5,7 @@ parent: 'feral account'
 
 # feral account user-email
 
-Set the From address used when sending from an account, which may differ from the login username -- a Fastmail alias or a verified send-as identity, for example. The login credential is unchanged; only the From header and the submission envelope use this address.
+Set the From address used when sending from an account, which may differ from the login username -- a Fastmail alias or a send-as identity, for example. The login credential is unchanged; only the From header and the submission envelope use this address.
 
 ## Usage
 

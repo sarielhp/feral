@@ -5,7 +5,7 @@ parent: 'feral msg'
 
 # feral msg send
 
-Send an email via configured account or standard input pipe, with optional attachments and Cc/Bcc recipients. Without -s, and with an LLM endpoint configured, the subject line is written by the model from the body and the attachment names and printed before the send; set llm_auto_subject to false to keep sending without one. The account's signature (`account signature`) is appended under a "-- " line unless the body already has such a line or --no-signature is given; a --raw message is sent as it is.
+Send an email via configured account or standard input pipe, with optional attachments and Cc/Bcc recipients. Without -s, and with an LLM endpoint configured, the subject line is written by the model from the body and the attachment names and printed before the send; set llm_auto_subject to false to keep sending without one. The account's signature (`account signature`) is appended under a "-- " line unless the body already has such a line or --no-signature is given; a --raw message is sent as it is. --from sends as the account's primary address or a send-as address (`account send-as import` or `account send-as add`); any other address is refused, and --from does not apply to a --raw message, which already carries its From.
 
 ## Usage
 
@@ -44,6 +44,7 @@ feral msg send [flags] <recipient...>
 | `--sign` | PGP-sign the message body. |
 | `--encrypt` | PGP-encrypt; fails unless all recipients have keys. |
 | `--pgp-key <id>` | Key to sign with (default: account key, else gpg's). |
+| `--from <address>` | Send from this send-as address. |
 
 ## Examples
 

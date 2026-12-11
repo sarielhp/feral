@@ -19,7 +19,7 @@ import (
 
 // indexLines is how many rows of the message list the screen shows.
 func (m *tuiModel) indexLines() int {
-	availH := m.height - 2 - m.bannerLines()
+	availH := m.height - 1 - m.bannerLines()
 	numLines := availH
 	if m.splitPreview && len(m.emails) > 0 {
 		numLines = max(3, (availH-1)/2)
@@ -68,10 +68,10 @@ func (m *tuiModel) handleWindowSize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) 
 func (m *tuiModel) resizePrimaryViewports() {
 	if m.mode == modeDetail {
 		m.vp.Width = max(20, m.width-2)
-		m.vp.Height = max(5, m.height-3)
+		m.vp.Height = max(5, m.height-2)
 	} else {
 		m.vp.Width = max(20, m.width-2)
-		m.vp.Height = max(5, m.height-2)
+		m.vp.Height = max(5, m.height-1)
 	}
 	if m.compose != nil {
 		boxW := max(40, m.width)
@@ -492,7 +492,8 @@ func (m *tuiModel) handleErrMsg(msg errMsg) (tea.Model, tea.Cmd) {
 	// A simulated action is not a failure: the cleanup above still
 	// holds (the ghosted row comes back below), but what is shown
 	// is the notice, never the error banner.
-	if !m.noticeReadOnlyWould(msg.err) {
+	would, noticeCmd := m.noticeReadOnlyWould(msg.err)
+	if !would {
 		m.err = msg.err
 		m.showError = true
 	}
@@ -502,14 +503,14 @@ func (m *tuiModel) handleErrMsg(msg errMsg) (tea.Model, tea.Cmd) {
 		// too, so triage shows the message the cursor now names and
 		// the error above it, rather than a body for a row that left.
 		m.triagePendingID = ""
-		return m, m.triageShowCurrent()
+		return m, tea.Batch(noticeCmd, m.triageShowCurrent())
 	}
 	if msg.id != "" && m.currentF != "" && !isSearchView(m.currentF) && !isVirtualView(m.currentF) {
 		// The row was dropped at the key and the server refused, so the
 		// message is still in this folder: reload it back into the list.
-		return m, m.loadEmailsCmd(m.currentF)
+		return m, tea.Batch(noticeCmd, m.loadEmailsCmd(m.currentF))
 	}
-	return m, nil
+	return m, noticeCmd
 }
 
 // cacheSummary records a generated summary and its parsed form.
@@ -701,7 +702,7 @@ func (m *tuiModel) handleICSMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 // clearSpamUndoBanner drops the "U undoes the spam mark" banner once its three
 // seconds are up.
 func (m *tuiModel) clearSpamUndoBanner() (tea.Model, tea.Cmd) {
-	if time.Since(m.lastSpammedTime) >= 3*time.Second {
+	if !m.undoSpamVisible() {
 		m.undoSpamBanner = ""
 	}
 	return m, nil

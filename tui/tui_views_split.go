@@ -31,33 +31,8 @@ func (m *tuiModel) buildDetailHeaders(vw int) string {
 	if pill, color := securityPill(m.detailCrypto); pill != "" {
 		hdrs.WriteString(render.Plain(pill).WithFg(color).Render(m.theme.Theme()) + "\n")
 	}
-	if len(m.attachments) > 0 {
-		var names []string
-		hasICS := false
-		for _, a := range m.attachments {
-			names = append(names, a.Filename)
-			if email.IsICSAttachment(a) {
-				hasICS = true
-			}
-		}
-		if !hasICS && m.eIdx >= 0 && m.eIdx < len(m.emails) && m.emails[m.eIdx].HasICS {
-			hasICS = true
-		}
-		prefix := "📎"
-		if hasICS {
-			prefix = "⏰📎"
-		}
-		head := fmt.Sprintf("%s Attachments (%d): ", prefix, len(m.attachments))
-		hint := fmt.Sprintf(" (Press '%s' to manage)", m.keyHint(m.screenGroup(), actAttachments))
-		// One line: the names give way to the hint, since the pane below
-		// lists every one of them in full.
-		room := vw - runewidth.StringWidth(head) - runewidth.StringWidth(hint)
-		badge := fitCells(head+fitCells(strings.Join(names, ", "), room)+hint, vw)
-		hdrs.WriteString(render.Plain(badge).WithFg(render.ColorDate).Render(m.theme.Theme()) + "\n")
-	}
-	if note := m.headerLevelNote(); note != "" {
-		hdrs.WriteString(render.Plain(note).WithFg(render.ColorDate).Render(m.theme.Theme()) + "\n")
-	}
+	// The attachment badge rides a header row, or keeps a line above the
+	// headers when no row has room for it: renderHeaderRows places it.
 	m.renderHeaderRows(&hdrs, m.detailHeaderRows(), vw)
 	return hdrs.String()
 }
@@ -224,6 +199,9 @@ func (m *tuiModel) renderInlineAttachments(vw int) string {
 		divLen = 60
 	}
 	topTitle := fmt.Sprintf("── Attachments (%d) ── [v/a: focus, Enter: open] ", len(m.attachments))
+	if terminal.Cells(topTitle) > divLen-2 {
+		topTitle = terminal.Truncate(topTitle, divLen-2)
+	}
 	remLen := max(2, divLen-terminal.Cells(topTitle))
 	topBar := yellowBold.Render(topTitle + strings.Repeat("─", remLen))
 	bottomBar := yellowBold.Render(strings.Repeat("─", divLen))
@@ -250,7 +228,7 @@ func renderSplitView(m *tuiModel) string {
 	width := m.width
 	t := m.theme.Theme()
 
-	availH := m.height - 2 - m.bannerLines()
+	availH := m.height - 1 - m.bannerLines()
 	if availH < 6 {
 		availH = 6
 	}
@@ -258,16 +236,13 @@ func renderSplitView(m *tuiModel) string {
 	topLines := max(3, (availH-1)/2)
 	bottomLines := max(3, availH-topLines-1)
 
-	headerWidth := m.indexHeaderWidth(width)
-	subjWidth := width - headerWidth
-
-	start := m.indexStart
+	start := max(0, m.indexStart)
 	end := start + topLines
 	if end > len(m.emails) {
 		end = len(m.emails)
 	}
 
-	indexRows := m.emailRows(start, end, width, subjWidth)
+	indexRows := m.emailRows(start, end, width)
 	for len(indexRows) < topLines {
 		indexRows = append(indexRows, "")
 	}

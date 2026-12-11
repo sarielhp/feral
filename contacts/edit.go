@@ -119,6 +119,47 @@ func Edit(book *Book, id string, ch Change) (*Contact, error) {
 	return c, nil
 }
 
+// Rename gives the contact holding addr the display name name, through Edit
+// with everything else kept as it is, so an imported contact gains the
+// rename as an overlay that survives a re-import of its source. A group is
+// refused: its name comes from its source. The same name is no change. The
+// caller saves the book; nothing is written here.
+func Rename(book *Book, addr, name string) (*Contact, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("the name is empty")
+	}
+	c := FindByAddress(book, addr)
+	if c == nil {
+		if groupHoldingAddress(book, addr) != nil {
+			return nil, errors.New("a group's name comes from its source")
+		}
+		return nil, fmt.Errorf("no contact for %q", strings.TrimSpace(addr))
+	}
+	if c.IsGroup() {
+		return nil, errors.New("a group's name comes from its source")
+	}
+	if name == strings.TrimSpace(c.Name) {
+		return c, nil
+	}
+	return Edit(book, c.ID, Change{Name: name, Emails: c.Emails, Groups: c.Groups,
+		Aliases: c.Aliases, Notes: c.Notes})
+}
+
+// groupHoldingAddress is the group carrying addr among its members, or nil.
+func groupHoldingAddress(book *Book, addr string) *Contact {
+	address := normalizeAliasAddr(addr)
+	if book == nil || address == "" {
+		return nil
+	}
+	for i := range book.Contacts {
+		if c := &book.Contacts[i]; c.IsGroup() && holdsAddress(c, address) {
+			return c
+		}
+	}
+	return nil
+}
+
 // editsFrom is the overlay that turns origin into the wanted fields.
 func editsFrom(origin Origin, name string, emails, groups []string) *Edits {
 	e := &Edits{

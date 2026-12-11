@@ -98,7 +98,7 @@ func TestFollowupKeyRefusedReadOnly(t *testing.T) {
 	m.emails = []email.Email{sentMessage("fu-ro")}
 	m.eIdx, m.selectedID, m.mode = 0, "fu-ro", modeDetail
 
-	if cmd := press(m, "Q"); cmd != nil || m.inFollowupPrompt {
+	if cmd := press(m, "Q"); !onlyNoticeExpiry(cmd) || m.inFollowupPrompt {
 		t.Fatal("Q opened the prompt under --read-only")
 	}
 	if len(followupRecord(t, root)) != 0 {

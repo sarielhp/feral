@@ -120,7 +120,7 @@ var helpActionInfoByName = map[string]helpActionInfo{
 	"flag":        {group: "Tagging", desc: "Flag / unflag (star)"},
 	"tag":         {group: "Tagging", desc: "Tag the message"},
 	"tag_pattern": {group: "Tagging", desc: "Tag by pattern"},
-	"tag_prefix":  {group: "Tagging", desc: "Tagged-set prefix (; then v, x or a)"},
+	"tag_prefix":  {group: "Tagging", desc: "Tagged-set menu (; then an action key)"},
 	"tag_all":     {group: "Tagging", desc: "Tag all visible"},
 	"clear_tags":  {group: "Tagging", desc: "Clear tags"},
 	// Spam and blocking.
@@ -139,11 +139,14 @@ var helpActionInfoByName = map[string]helpActionInfo{
 	"attachment_finder": {group: "Reading", desc: "Find attachments in this folder"},
 	actSort:             {group: "View", desc: "Sort folder"},
 	actSortReverse:      {group: "View", desc: "Reverse-sort folder"},
+	actNextView:         {group: "View", desc: "Next list view"},
+	actPrevView:         {group: "View", desc: "Previous list view"},
+	actEditViews:        {group: "View", desc: "Edit list views"},
 	"triage":            {group: "View", desc: "Triage: one message at a time"},
 	"refresh":           {group: "View", desc: "Refresh folder"},
 	"lock_folder":       {group: "View", desc: "Lock folder (read-only)"},
 	// Contacts.
-	"aliases":      {group: "Contacts", desc: "Aliases — view & add"},
+	"aliases":      {group: "Contacts", desc: "Aliases — view, add & edit"},
 	"alias_sender": {group: "Contacts", desc: "Alias the sender"},
 	// Tools and general.
 	"menu":              {group: "Tools", desc: "Menu (spam, account, exit)"},
@@ -152,7 +155,7 @@ var helpActionInfoByName = map[string]helpActionInfo{
 	"rule_from_message": {group: "Moving", desc: "Make a rule from this message"},
 	"meeting_ics":       {group: "Tools", desc: "Meeting time to .ics (LLM)"},
 	"followup":          {group: "Tools", desc: "Remind me if no reply by a time"},
-	"help_search":       {group: "General", desc: "Search help"},
+	"help_search":       {group: "General", desc: "Search help (synonyms understood)"},
 }
 
 // helpActionInfoOverrides are the actions whose description differs between

@@ -469,6 +469,7 @@ func (s TUIService) Compose(config *cfg_g.Config, opts cli.ComposeOptions) error
 		References:  opts.References,
 		OriginalID:  opts.OriginalID,
 		DraftPath:   opts.DraftPath,
+		From:        opts.From,
 	}
 
 	cfgCopy := *config

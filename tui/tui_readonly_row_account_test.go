@@ -179,7 +179,7 @@ func TestSaveToFolderRefusesReadOnlyRowAccount(t *testing.T) {
 	m, personal, workBackend := fixEWorkRO(t)
 
 	_, cmd := m.saveEmailToFolder("w1", "INBOX", "Archive")
-	if cmd != nil {
+	if !onlyNoticeExpiry(cmd) {
 		t.Fatalf("save of Work's w1 dispatched a copy command")
 	}
 	if m.showError || m.err != nil || m.notice != "Simulated: would copy 1 to Archive — nothing changed" {

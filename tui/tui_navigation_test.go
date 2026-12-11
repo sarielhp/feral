@@ -40,15 +40,15 @@ func TestIndexModeScrolling(t *testing.T) {
 	m.eIdx = 8
 	m.adjustScrollOffset()
 	renderIndex(m)
-	if m.indexStart != 1 {
-		t.Errorf("expected indexStart to scroll to 1 when eIdx is 8, got %d", m.indexStart)
+	if m.indexStart != 0 {
+		t.Errorf("expected indexStart to stay 0 when eIdx is 8 (nine rows show), got %d", m.indexStart)
 	}
 
 	m.eIdx = 19
 	m.adjustScrollOffset()
 	renderIndex(m)
-	if m.indexStart != 12 {
-		t.Errorf("expected indexStart to be 12 at the end, got %d", m.indexStart)
+	if m.indexStart != 11 {
+		t.Errorf("expected indexStart to be 11 at the end, got %d", m.indexStart)
 	}
 }
 
@@ -292,5 +292,39 @@ func TestEscapeToQuit(t *testing.T) {
 	res, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEscape})
 	if !res.(*tuiModel).done || cmd == nil {
 		t.Error("esc in the dialog did not quit")
+	}
+}
+
+// The list keeps the screen's bottom row with or without a notice: a
+// notice is drawn over it (or over the last list row), so indexLines is
+// the same either way and nothing shifts.
+func TestIndexLines_KeptWithOrWithoutANotice(t *testing.T) {
+	m := newTuiModel(nil, "", nil)
+	m.width = 80
+	m.height = 10
+	for i := range 20 {
+		m.emails = append(m.emails, email.Email{ID: email.ID(fmt.Sprintf("id%d", i)), Subject: fmt.Sprintf("row %d", i)})
+	}
+	if got, want := m.indexLines(), 10-1-m.bannerLines(); got != want {
+		t.Fatalf("indexLines %d, want %d (top bar only)", got, want)
+	}
+	if got := strings.Count(m.View(), "\n") + 1; got != m.height {
+		t.Errorf("view has %d lines, want the full height %d", got, m.height)
+	}
+	m.eIdx = 8
+	m.adjustScrollOffset()
+	m.notice = "Saved"
+	m.noticeTime = time.Now()
+	if got, want := m.indexLines(), 10-1-m.bannerLines(); got != want {
+		t.Errorf("with a notice indexLines %d, want %d (the same as without)", got, want)
+	}
+	// The cursor was on the last visible row, which the notice now
+	// covers instead of the window shifting to keep it drawn.
+	view := m.View()
+	if !strings.Contains(view, "row 7") || !strings.Contains(view, "Saved") || strings.Contains(view, "row 8") {
+		t.Errorf("with a notice the row above the covered last row or the notice is missing:\n%s", view)
+	}
+	if got := strings.Count(view, "\n") + 1; got != m.height {
+		t.Errorf("view with a notice has %d lines, want %d", got, m.height)
 	}
 }

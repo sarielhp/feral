@@ -229,6 +229,12 @@ func completeAttachments(toComplete string) []string {
 	if keep == "" {
 		return nil
 	}
+	return completeFileCandidates(keep, rest)
+}
+
+// completeFileCandidates lists the files rest names the head of, keeping keep
+// (what a shell must not lose) ahead of each.
+func completeFileCandidates(keep, rest string) []string {
 	dir, base := filepath.Split(rest)
 	entries, err := os.ReadDir(expandHome(orDot(dir)))
 	if err != nil {

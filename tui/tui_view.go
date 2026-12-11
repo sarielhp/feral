@@ -3,7 +3,6 @@ package tui
 import (
 	zone "github.com/lrstanley/bubblezone"
 	"strings"
-	"time"
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/tui/render"
@@ -50,14 +49,13 @@ func (m *tuiModel) renderDetailView(topBar string) string {
 
 	var selectedLine string
 	if m.eIdx >= 0 && m.eIdx < len(m.emails) {
-		sjw := leftWidth - m.indexHeaderWidth(leftWidth)
 		sel := m.emails[m.eIdx]
-		m.selectedRow = render.EmailRowStyled(sel, leftWidth, sjw, m.eIdx+1, render.RowStyle{
+		m.selectedRow = m.listView().Row(sel, leftWidth, m.eIdx+1, render.RowStyle{
 			Highlight: true, Ghosted: m.isPending(sel.ID), Tagged: m.isTagged(sel.ID),
 		})
 		selectedLine = m.selectedRow.Render(m.theme.Theme())
 	}
-	vh := max(5, m.height-3-m.bannerLines())
+	vh := max(5, m.height-2-m.bannerLines())
 	vw := max(20, leftWidth-2)
 	m.refreshDetailViewport(vw, vh)
 	viewportStr := m.vp.View()
@@ -71,7 +69,7 @@ func (m *tuiModel) renderDetailView(topBar string) string {
 
 	bodyStr := leftBodyStr
 	if isWideSplit {
-		rightPane := renderRightGraphicPane(m, *viewableAtt, rightWidth, m.height-3)
+		rightPane := renderRightGraphicPane(m, *viewableAtt, rightWidth, vh+1)
 		bodyStr = lipgloss.JoinHorizontal(lipgloss.Top, leftBodyStr, rightPane)
 	}
 	if m.menuOpen {
@@ -83,12 +81,6 @@ func (m *tuiModel) renderDetailView(topBar string) string {
 		parts = append(parts, topBar)
 	}
 	parts = append(parts, bodyStr)
-	if m.undoSpamBanner != "" && time.Since(m.lastSpammedTime) < 3*time.Second {
-		parts = append(parts, renderUndoSpamBanner(m))
-	}
-	if m.noticeVisible() {
-		parts = append(parts, renderNotice(m))
-	}
 	return m.withBanners(strings.Join(parts, "\n"))
 }
 
@@ -116,8 +108,9 @@ func (m *tuiModel) renderIndexView(topBar string) string {
 		bodyStr = renderIndex(m)
 	}
 	// The move picker's rows cover the list body's bottom rows, above
-	// the prompt on the bottom line: nothing shifts, and a notice the
-	// prompt just raised stays under them, above the prompt.
+	// the prompt on the bottom line: nothing shifts, and a notice waits
+	// under the picker while the prompt is open (withBanners draws none
+	// then), to take the bottom line once it closes.
 	if m.inMovePrompt {
 		bodyStr = m.coverWithMovePicker(bodyStr)
 	}
@@ -128,12 +121,6 @@ func (m *tuiModel) renderIndexView(topBar string) string {
 		bodyStr = overlayMenuOnBody(m, bodyStr)
 	}
 	parts = append(parts, bodyStr)
-	if m.undoSpamBanner != "" && time.Since(m.lastSpammedTime) < 3*time.Second {
-		parts = append(parts, renderUndoSpamBanner(m))
-	}
-	if m.noticeVisible() {
-		parts = append(parts, renderNotice(m))
-	}
 	return m.withBanners(strings.Join(parts, "\n"))
 }
 

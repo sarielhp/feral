@@ -15,10 +15,37 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/filebrowser"
+	"github.com/sarielhp/feral/terminal"
 )
 
-// noticeTTL is how long a notice stays on screen.
-const noticeTTL = 4 * time.Second
+// noticeTTL is how long a done or info notice stays on screen, drawn
+// over the bottom line or the last content row so nothing shifts.
+const noticeTTL = 2 * time.Second
+
+// simulatedNoticeTTL is how long a "Simulated: would ..." notice stays:
+// a refusal the user may be reading, a little longer than a confirmation.
+const simulatedNoticeTTL = 3 * time.Second
+
+// undoSpamTTL is how long the undo-spam banner stays.
+const undoSpamTTL = 3 * time.Second
+
+// noticeKind says what a notice means, and so how it is coloured and how
+// long it stays. noticeDone is the zero value, for a notice set directly.
+type noticeKind int
+
+const (
+	noticeDone noticeKind = iota
+	noticeInfo
+	noticeSimulated
+)
+
+// ttl is how long a notice of this kind stays on screen.
+func (k noticeKind) ttl() time.Duration {
+	if k == noticeSimulated {
+		return simulatedNoticeTTL
+	}
+	return noticeTTL
+}
 
 // messageReadyToSaveMsg carries a message F2 fetched, to be saved where the
 // user chooses.
@@ -179,23 +206,72 @@ func writeNewFile(dir, name string, data []byte) (string, error) {
 	return "", fmt.Errorf("too many files named %s in %s", name, dir)
 }
 
-// showNotice puts a transient confirmation under the index and detail views.
-func (m *tuiModel) showNotice(text string) tea.Cmd {
+// showNoticeKind puts a notice of kind k up and schedules the redraw
+// that takes it down at its expiry, so the line it covers comes back
+// without a key press.
+func (m *tuiModel) showNoticeKind(text string, k noticeKind) tea.Cmd {
 	m.notice = text
+	m.noticeKind = k
 	m.noticeTime = time.Now()
-	return tea.Tick(noticeTTL, func(time.Time) tea.Msg { return noticeExpiredMsg{} })
+	return noticeExpiry(k.ttl())
+}
+
+// noticeExpiry is the redraw at a notice's expiry. Tests replace it with
+// one that answers at once, so a refusal's tick can be run and checked to
+// be nothing but that redraw.
+var noticeExpiry = func(d time.Duration) tea.Cmd {
+	return tea.Tick(d, func(time.Time) tea.Msg { return noticeExpiredMsg{} })
+}
+
+// showNotice puts a transient confirmation of something done up.
+func (m *tuiModel) showNotice(text string) tea.Cmd {
+	return m.showNoticeKind(text, noticeDone)
+}
+
+// showInfoNotice puts a transient piece of information up, for callers
+// that report something rather than confirm an action.
+func (m *tuiModel) showInfoNotice(text string) tea.Cmd {
+	return m.showNoticeKind(text, noticeInfo)
 }
 
 // noticeVisible reports whether a notice is still on screen.
 func (m *tuiModel) noticeVisible() bool {
-	return m.notice != "" && time.Since(m.noticeTime) < noticeTTL
+	return m.notice != "" && time.Since(m.noticeTime) < m.noticeKind.ttl()
 }
 
+// noticeColours are a kind's background and foreground. render.Theme has
+// named colour slots, but nothing a user can change them through --
+// `feral utils color` only tests the terminal -- so the kinds keep
+// constants here beside their rendering, as the undo-spam banner does.
+func noticeColours(k noticeKind) (bg, fg string) {
+	switch k {
+	case noticeInfo:
+		return "#1565c0", "#ffffff"
+	case noticeSimulated:
+		return "#ff8f00", "#000000"
+	default:
+		return "#2e7d32", "#ffffff"
+	}
+}
+
+// renderNotice draws the notice full width with a one-space margin, cut
+// to the width before styling so it is never wider than the screen and
+// never wraps onto a second row.
 func renderNotice(m *tuiModel) string {
+	bg, fg := noticeColours(m.noticeKind)
+	text := " " + m.notice + " "
+	if m.noticeKind == noticeDone {
+		text = " ✔ " + m.notice + " "
+	}
+	if m.width > 0 {
+		text = terminal.Truncate(text, m.width)
+	}
 	return lipgloss.NewStyle().
 		Width(m.width).
-		Background(lipgloss.Color("#2e7d32")).
-		Foreground(lipgloss.Color("#ffffff")).
+		MaxWidth(m.width).
+		MaxHeight(1).
+		Background(lipgloss.Color(bg)).
+		Foreground(lipgloss.Color(fg)).
 		Bold(true).
-		Render(" ✔ " + m.notice + " ")
+		Render(text)
 }

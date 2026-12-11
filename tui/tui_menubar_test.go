@@ -46,7 +46,7 @@ func TestMenuBar_SwitchMenusWithLeftRight(t *testing.T) {
 func TestMenuBar_DropdownAllLinesEqualWidth(t *testing.T) {
 	m := newTuiModel(nil, "INBOX", nil)
 	m.menuOpen = true
-	for idx, menu := range topMenus() {
+	for idx, menu := range m.topMenus() {
 		m.menuIndex = idx
 		m.menuCursor = 0
 		lines := strings.Split(stripANSI(renderMenuDropdown(m)), "\n")
