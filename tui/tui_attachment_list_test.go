@@ -102,8 +102,8 @@ func TestAttachmentList_DeleteAndUndelete(t *testing.T) {
 		t.Fatalf("expected attachmentDeleted[0]=true")
 	}
 	viewStr := tm.View()
-	if !strings.Contains(viewStr, "[DELETED]") {
-		t.Errorf("expected view to contain [DELETED] badge, got:\n%s", viewStr)
+	if !strings.Contains(viewStr, "[HIDDEN]") {
+		t.Errorf("expected view to contain [HIDDEN] badge, got:\n%s", viewStr)
 	}
 
 	// Press 'u' to undelete
@@ -183,7 +183,7 @@ func TestAttachmentList_SaveTrigger(t *testing.T) {
 	}
 }
 
-func TestAttachmentList_AppliesDeletionToEML(t *testing.T) {
+func TestAttachmentList_HidesLocallyWithoutChangingEML(t *testing.T) {
 	tmpDir := t.TempDir()
 	mockClient := &mailclient.MockMailClient{Cfg: &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: tmpDir}, AccountCache: cachedir.At(tmpDir)}}
 	m := newTuiModel(mockClient, "INBOX", nil)
@@ -212,10 +212,7 @@ func TestAttachmentList_AppliesDeletionToEML(t *testing.T) {
 	m.emails = []email.Email{{ID: "msg-del-1", Subject: "Test Message"}}
 	m.eIdx = 0
 	m.currentF = "INBOX"
-	m.attachments = []email.Attachment{
-		{Filename: "trash.pdf", ContentType: "application/pdf", Data: []byte("trash-data")},
-	}
-	m.attachmentListOpen = true
+	m.openAttachmentList()
 	m.attachmentDeleted = map[int]bool{0: true}
 
 	// Press 'Esc' to exit and commit deletion
@@ -231,9 +228,14 @@ func TestAttachmentList_AppliesDeletionToEML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to read cached msg: %v", err)
 	}
-	if !strings.Contains(string(cachedData), "[Attachment deleted: trash.pdf]") {
-		t.Errorf("expected '[Attachment deleted: trash.pdf]' in cached message, got:\n%s", string(cachedData))
+	if string(cachedData) != rawEML {
+		t.Fatal("hiding an attachment changed the canonical message")
 	}
+	tm.loadAttachmentsForCurrentEmail()
+	if len(tm.attachments) != 0 || tm.showError {
+		t.Fatalf("hidden file reappeared: %+v, %v", tm.attachments, tm.err)
+	}
+
 }
 
 func TestAttachmentList_QuickSave(t *testing.T) {
@@ -402,7 +404,7 @@ func TestAttachmentDrawer_StaleAttCursorDoesNotPanic(t *testing.T) {
 
 // The attachment list is laid out for the pane it has: below ~72
 // columns the MIME column goes, the name takes the leftover width
-// (keeping its start and extension when cut), and a [DELETED] badge
+// (keeping its start and extension when cut), and a [HIDDEN] badge
 // always fits on its row instead of wrapping mid-word.
 func TestAttachmentList_ResponsiveColumns(t *testing.T) {
 	name := "Quarterly report draft 1 with a very long descriptive filename (final) (2).pdf"
@@ -443,8 +445,8 @@ func TestAttachmentList_ResponsiveColumns(t *testing.T) {
 			t.Errorf("width %d: MIME column kept on a narrow pane: %q", width, row)
 		}
 		if width == 80 {
-			if !strings.Contains(row, "[DELETED]") {
-				t.Errorf("width 80: [DELETED] badge wrapped or overflowed off its row: %q", row)
+			if !strings.Contains(row, "[HIDDEN]") {
+				t.Errorf("width 80: [HIDDEN] badge wrapped or overflowed off its row: %q", row)
 			}
 			if !strings.Contains(row, "….pdf") && !strings.Contains(row, ".pdf") {
 				t.Errorf("width 80: truncated name lost its extension: %q", row)

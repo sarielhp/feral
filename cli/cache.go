@@ -15,7 +15,6 @@ import (
 	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/cache/msg"
-	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/email"
 
 	"github.com/sarielhp/clihelp"
@@ -107,12 +106,12 @@ func runCachePrune(session *Session, args []string, wipe bool) error {
 		fmt.Fprintf(session.out(), "[DRY-RUN] would delete cached files older than %d day(s) from %s\n", days, resolveAccountCacheDir(session))
 		return nil
 	}
-	if wipe {
-		_ = os.Remove(contacts.DefaultHistoryPath(session.Config))
-	}
 
 	cutoff := time.Now().AddDate(0, 0, -days)
 	pruneDir := resolveAccountCacheDir(session)
+	if err := cachedir.CheckOwned(session.Config.CacheRoot, pruneDir); err != nil {
+		return err
+	}
 	// Pruning rewrites the index: never in a cache this build does not know.
 	if err := meta.Check(pruneDir, ""); err != nil {
 		return err
@@ -136,13 +135,13 @@ func runCacheReset(session *Session) error {
 	// The account cache holds what cannot be downloaded again: spam overrides,
 	// the training ledgers, read state. --dry-run used to delete it.
 	if session.Config.DryRun {
-		fmt.Fprintf(session.out(), "[DRY-RUN] would delete the cache directory %s and the contact history\n", resolveAccountCacheDir(session))
+		fmt.Fprintf(session.out(), "[DRY-RUN] would delete the cache directory %s\n", resolveAccountCacheDir(session))
 		return nil
 	}
-	if err := os.Remove(contacts.DefaultHistoryPath(session.Config)); err != nil && !os.IsNotExist(err) {
-		slog.Warn("failed to remove contact history during cache reset", slog.Any("error", err))
-	}
 	resetDir := resolveAccountCacheDir(session)
+	if err := cachedir.CheckOwned(session.Config.CacheRoot, resetDir); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(resetDir.Path()); err != nil {
 		return fmt.Errorf("failed to remove cache directory %s: %w", resetDir, err)
 	}
@@ -184,7 +183,7 @@ func newCacheResetCmd(session *Session) clihelp.Command {
 		NoAbbrev:        true,
 		Aliases:         []string{"reset"},
 		Description:     "Recreate cache directory and wipe data.",
-		LongDescription: "Recreate the cache directory for the current account, wiping all cached data.",
+		LongDescription: "Recreate the cache directory for the current account, wiping all cached data. The contacts history, which all accounts share, is kept.",
 		UsageLine:       "feral utils cache clear [--yes]",
 		Args:            clihelp.NoArgs,
 		Options: []clihelp.Option{

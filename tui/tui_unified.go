@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/cachedir"
@@ -18,6 +20,8 @@ import (
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/report"
+	"github.com/sarielhp/feral/spam"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -112,20 +116,6 @@ func stampAccount(em *email.Email, idx int, acc cfg_acc.AccountConfig) {
 	em.AccountIndex = idx
 }
 
-func (m *tuiModel) findEmailByID(id email.ID) *email.Email {
-	for i := range m.emails {
-		if m.emails[i].ID == id {
-			return &m.emails[i]
-		}
-	}
-	for i := range m.rawEmails {
-		if m.rawEmails[i].ID == id {
-			return &m.rawEmails[i]
-		}
-	}
-	return nil
-}
-
 func (m *tuiModel) loadUnifiedCachedEmails() {
 	var allEmails []email.Email
 	accounts := m.getAccounts()
@@ -147,6 +137,7 @@ func (m *tuiModel) loadUnifiedCachedEmails() {
 		if err := meta.Check(accCache, acc.Type); err != nil {
 			slog.Warn("unified inbox: skipping an account cache", slog.String("account", acc.Name), slog.Any("error", err))
 			m.saveStatus = fmt.Sprintf("%s left out: %v", acc.Name, err)
+			m.saveStatusTime = time.Now()
 			continue
 		}
 
@@ -158,9 +149,7 @@ func (m *tuiModel) loadUnifiedCachedEmails() {
 		allEmails = append(allEmails, unifiedAccountRows(accCache, idx, acc, ids)...)
 	}
 
-	sort.Slice(allEmails, func(i, j int) bool {
-		return allEmails[i].EmailDate.Before(allEmails[j].EmailDate)
-	})
+	sortEmailsByDateThenID(allEmails)
 
 	isRead, isReplied := rowFlags(allEmails)
 	m.isRead = mergeFlags(m.isRead, isRead)
@@ -202,9 +191,7 @@ func (m *tuiModel) loadUnifiedEmailsCmd() tea.Cmd {
 			allEmails = append(allEmails, unifiedAccountRows(accCache, idx, acc, ids)...)
 		}
 
-		sort.Slice(allEmails, func(i, j int) bool {
-			return allEmails[i].EmailDate.Before(allEmails[j].EmailDate)
-		})
+		sortEmailsByDateThenID(allEmails)
 		isRead, isReplied := rowFlags(allEmails)
 		return emailsLoadedMsg{client: client, folder: folder, emails: allEmails, isRead: isRead, isReplied: isReplied, mergeFlags: true, flagGen: gen}
 	}
@@ -220,6 +207,7 @@ type actionPlan struct {
 	// active is the client the session had when the action began; it takes
 	// every id outside a unified inbox.
 	active mailclient.MailClient
+	router *tuiModel
 	// folder is the folder the action was taken in.
 	folder string
 	// accounts names the owning account of each id; set only in a unified
@@ -234,7 +222,7 @@ type actionPlan struct {
 // each id's account, or in a saved set each id's folder. Call it on the Update
 // goroutine, before removing rows.
 func (m *tuiModel) planAction(ids []email.ID, folder string) actionPlan {
-	p := actionPlan{active: m.client, folder: folder}
+	p := actionPlan{active: m.client, folder: folder, router: &tuiModel{client: m.client, cfg: m.cfg, bk: m.bk}}
 	switch {
 	case isUnifiedInbox(folder):
 		p.accounts = make(map[email.ID]string, len(ids))
@@ -247,6 +235,13 @@ func (m *tuiModel) planAction(ids []email.ID, folder string) actionPlan {
 		p.folders = m.savedSetFolders(folder, ids)
 	}
 	return p
+}
+
+func (p actionPlan) route(fallback *tuiModel) *tuiModel {
+	if p.router != nil {
+		return p.router
+	}
+	return fallback
 }
 
 func (p actionPlan) unified() bool { return isUnifiedInbox(p.folder) }
@@ -332,7 +327,7 @@ func (m *tuiModel) seedAccount(seed *email.Email) (mailclient.MailClient, *cfg_g
 // folder at all, and a saved set's rows are not all placed in one.
 func (m *tuiModel) targetClient(p actionPlan, id email.ID) (mailclient.MailClient, error) {
 	if p.unified() {
-		return m.clientForAccountName(p.active, p.accounts[id])
+		return p.route(m).clientForAccountName(p.active, p.accounts[id])
 	}
 	if p.active == nil {
 		return nil, errors.New("no active account")
@@ -408,12 +403,13 @@ func (m *tuiModel) clientBatches(p actionPlan, ids []email.ID) ([]accountBatch, 
 func (m *tuiModel) batchesByAccount(p actionPlan, ids []email.ID) ([]accountBatch, error) {
 	byName := make(map[string][]email.ID)
 	for _, id := range ids {
-		byName[p.accounts[id]] = append(byName[p.accounts[id]], id)
+		_, backendID := splitScope(id)
+		byName[p.accounts[id]] = append(byName[p.accounts[id]], backendID)
 	}
 	var out []accountBatch
 	var errs []error
 	for _, name := range sortedKeys(byName) {
-		cl, err := m.clientForAccountName(p.active, name)
+		cl, err := p.route(m).clientForAccountName(p.active, name)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%d message(s): %w", len(byName[name]), err))
 			continue
@@ -554,13 +550,9 @@ func (m *tuiModel) dispatchBulkMarkUnread(p actionPlan, ids []email.ID, record b
 // read-only forbids.
 func setReadOnServer(b accountBatch, read, record bool) error {
 	record = record && b.client.Config() != nil
+	var sent cache.ReadSubmission
 	if record {
-		account := b.client.Config().AccountCache
-		if read {
-			_ = cache.MarkIDsRead(account, b.ids, nil)
-		} else {
-			_ = cache.MarkIDsUnread(account, b.ids)
-		}
+		sent, _ = cache.BeginRead(b.client.Config().AccountCache, b.ids, read)
 	}
 	var err error
 	if read {
@@ -570,7 +562,7 @@ func setReadOnServer(b accountBatch, read, record bool) error {
 	}
 	// A failed mark stays pending, for the next folder load to retry.
 	if err == nil && record {
-		_ = cache.ConfirmReads(b.client.Config().AccountCache, b.ids)
+		_ = sent.Finish(b.client.Config().AccountCache, b.ids, true)
 	}
 	return err
 }
@@ -579,12 +571,13 @@ func setReadOnServer(b accountBatch, read, record bool) error {
 // again, confirming those it accepts and counting a failure against the rest.
 // It runs before a folder is listed, so the listing already reflects them.
 func retryPendingReads(client mailclient.MailClient) {
-	if client == nil || client.Config() == nil {
+	if client == nil || client.Config() == nil || mailclient.Refuses(client) {
 		return
 	}
 	account := client.Config().AccountCache
 	var read, unread []email.ID
-	for id, p := range cache.LoadPendingReads(account) {
+	sent := cache.LoadPendingReads(account)
+	for id, p := range sent {
 		if p.Read {
 			read = append(read, id)
 		} else {
@@ -597,34 +590,93 @@ func retryPendingReads(client mailclient.MailClient) {
 		}
 		if err := mark(ids); err != nil {
 			slog.Warn("retrying pending read marks failed", slog.Int("count", len(ids)), slog.Any("error", err))
-			_ = cache.NoteReadRetryFailed(account, ids)
+			_ = sent.Finish(account, ids, false)
 			return
 		}
-		_ = cache.ConfirmReads(account, ids)
+		_ = sent.Finish(account, ids, true)
 	}
 	retry(read, client.MarkAsRead)
 	retry(unread, client.MarkAsUnread)
 }
 
-// dispatchBulkSpam reports ids as spam. An account whose spam folder cannot be
-// named still reports; its batch is recorded as one undo cannot move back.
+// dispatchBulkSpam marks ids as spam as S marks one: each message is taught to
+// the filter, then the batch is reported. Undo takes the training back with the move. An account whose
+// spam folder cannot be named still reports; its batch is recorded as one undo
+// cannot move back.
 func (m *tuiModel) dispatchBulkSpam(p actionPlan, ids []email.ID) bulkOutcome {
 	var undo []undoBatch
 	o := m.eachBatch(p, ids, func(b accountBatch) error {
+		cfg := b.client.Config()
+		prior := priorOverrides(cfg.AccountCache, b.ids)
+		training := m.learnSpamBatch(b)
+		if mailclient.IsSpamFolder(b.client, b.folder) {
+			return nil // learned, not moved, as S does there
+		}
 		err := b.client.ReportSpam(b.ids, label.FromServer(b.folder))
 		accepted := mailclient.AcceptedIDs(b.ids, err)
 		if len(accepted) > 0 {
 			dest, destErr := m.bk.folders().ResolveSpamTarget(b.client)
 			batch := newUndoBatch(b.client, dest, label.FromServer(b.folder), accepted)
+			batch.overrides = subsetByID(prior, accepted)
+			batch.training = subsetByID(training, accepted)
 			if destErr != nil {
 				batch.blocked = "the spam folder is unknown: " + destErr.Error()
 			}
 			undo = append(undo, batch)
 		}
+		if err != nil {
+			err = errors.Join(err, unlearnRefused(b, accepted, training, prior))
+		}
+		// The copies carry the marks, so they go only where the move gave
+		// the messages other IDs (spam.MarkByID does the same).
+		if meta.IDsChangeOnMove(cfg.AccountCache) {
+			if _, delErr := msg.DeleteBatch(cfg.AccountCache, accepted); delErr != nil {
+				slog.Warn("cached copies of reported spam were not dropped", slog.Any("error", delErr))
+			}
+		}
 		return err
 	})
 	o.undo = undo
 	return o
+}
+
+// learnSpamBatch teaches the filter each message of the batch. A message that
+// cannot be taught -- one no longer cached -- is still reported.
+func (m *tuiModel) learnSpamBatch(b accountBatch) map[email.ID]spam.Training {
+	training := make(map[email.ID]spam.Training, len(b.ids))
+	for _, id := range b.ids {
+		t, err := spam.ClassifyAsSpam(report.Or(m.rep), b.client, b.client.Config(), string(id))
+		if err != nil {
+			slog.Warn("message reported as spam without training", slog.String("id", string(id)), slog.Any("error", err))
+			continue
+		}
+		training[id] = t
+	}
+	return training
+}
+
+// unlearnRefused undoes the marking of the messages the server refused: they
+// stay where they were, and a second try would teach the filter twice.
+func unlearnRefused(b accountBatch, accepted []email.ID, training map[email.ID]spam.Training, prior map[email.ID]msg.Override) error {
+	cfg := b.client.Config()
+	var errs []error
+	for id, t := range training {
+		if slices.Contains(accepted, id) {
+			continue
+		}
+		// prior has no entry for a message without an override: the zero
+		// value, OverrideNone, clears the mark.
+		errs = append(errs, msg.SetOverride(cfg.AccountCache, id, prior[id]))
+		raw, err := msg.Read(cfg.AccountCache, id)
+		if err == nil {
+			err = spam.UnmarkTraining(cfg.ConfigDir, id, raw, t)
+		}
+		errs = append(errs, err)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("a refused message is still marked as spam: %w", err)
+	}
+	return nil
 }
 
 // unifiedAccountRows is one account's inbox rows for the unified inbox, read
@@ -666,8 +718,8 @@ func rowFlags(emails []email.Email) (isRead, isReplied map[email.ID]bool) {
 	isRead = make(map[email.ID]bool, len(emails))
 	isReplied = make(map[email.ID]bool, len(emails))
 	for _, em := range emails {
-		isRead[em.ID] = em.IsRead
-		isReplied[em.ID] = em.IsReplied
+		isRead[scopedID(em.Account, em.ID)] = em.IsRead
+		isReplied[scopedID(em.Account, em.ID)] = em.IsReplied
 	}
 	return isRead, isReplied
 }

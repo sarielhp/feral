@@ -19,9 +19,20 @@ const browserPolicy = "default-src 'none'; img-src data: cid:; style-src 'unsafe
 
 var doctypeRE = regexp.MustCompile(`(?i)^\s*<!doctype[^>]*>`)
 
+var httpEquivRE = regexp.MustCompile(`(?i)http-equiv`)
+
 // stripMetaRefresh removes <meta http-equiv="refresh" ...> tags using an HTML5
 // tokenizer so HTML character references (e.g. &#114;efresh) and '>' inside
 // quoted attributes cannot bypass removal.
+//
+// A tokenizer does not see every tag a browser does: it reads the inside of
+// <style> as text, while a browser inside <svg> reads tags there, and a page
+// can be built so that no way of reading it in advance is the browser's. A
+// refresh hidden like that reached the browser and told the sender that the
+// message was read. So an http-equiv anywhere but as an attribute of a <meta>
+// understood here is written http&#45;equiv: the same to a reader, in text and
+// in a value, and never the name of an attribute, where no reference is
+// decoded.
 func stripMetaRefresh(htmlDoc string) string {
 	z := html.NewTokenizer(strings.NewReader(htmlDoc))
 	var out strings.Builder
@@ -31,31 +42,44 @@ func stripMetaRefresh(htmlDoc string) string {
 		if tt == html.ErrorToken {
 			break
 		}
-		raw := z.Raw()
+		raw := string(z.Raw())
+		equiv := ""
 		if tt == html.StartTagToken || tt == html.SelfClosingTagToken {
-			if isMetaRefreshToken(z) {
-				continue
-			}
+			equiv = metaHTTPEquiv(z)
 		}
-		out.Write(raw)
+		switch {
+		case strings.EqualFold(strings.TrimSpace(equiv), "refresh"):
+		case equiv != "" && len(httpEquivRE.FindAllStringIndex(raw, 2)) == 1:
+			out.WriteString(raw)
+		default:
+			out.WriteString(httpEquivRE.ReplaceAllStringFunc(raw, func(name string) string {
+				return strings.Replace(name, "-", "&#45;", 1)
+			}))
+		}
 	}
 	return out.String()
 }
 
-func isMetaRefreshToken(z *html.Tokenizer) bool {
-	name, hasAttr := z.TagName()
-	if string(name) != "meta" || !hasAttr {
-		return false
+// metaHTTPEquiv is the http-equiv of a <meta> tag, which is "refresh" if any
+// of several is, or "" for one without it and for any other tag.
+func metaHTTPEquiv(z *html.Tokenizer) string {
+	name, more := z.TagName()
+	if string(name) != "meta" {
+		return ""
 	}
-	for {
-		key, val, more := z.TagAttr()
-		if string(key) == "http-equiv" && strings.EqualFold(strings.TrimSpace(string(val)), "refresh") {
-			return true
+	equiv := ""
+	for more {
+		var key, val []byte
+		key, val, more = z.TagAttr()
+		if string(key) != "http-equiv" {
+			continue
 		}
-		if !more {
-			return false
+		equiv = string(val)
+		if strings.EqualFold(strings.TrimSpace(equiv), "refresh") {
+			break
 		}
 	}
+	return equiv
 }
 
 // ForBrowser prepares a message's HTML for a browser: the policy goes first,

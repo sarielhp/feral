@@ -236,7 +236,11 @@ func (m *tuiModel) handleAccountCopyDone(msg accountCopyDoneMsg) (tea.Model, tea
 	if msg.copied == 0 && msg.existed > 0 {
 		return m, m.showNotice("Already in " + msg.dest + "; nothing copied")
 	}
-	return m, m.showNotice("Copied message to " + msg.dest)
+	cmd := m.showNotice("Copied message to " + msg.dest)
+	if msg.copied > 0 {
+		return m, m.withFolderRefresh(cmd)
+	}
+	return m, cmd
 }
 
 // spamCurrentMessage trains the current message as spam and records it as
@@ -262,7 +266,7 @@ func (m *tuiModel) spamCurrentMessage() (tea.Model, tea.Cmd) {
 	m.saveStatus = "Learned as spam; marked [SPAM]"
 	m.saveStatusTime = time.Now()
 	return m, func() tea.Msg {
-		err := spam.ClassifyAsSpam(rep, client, cfg, string(targetID))
+		_, err := spam.ClassifyAsSpam(rep, client, cfg, string(targetID))
 		return spamClassifiedMsg{id: targetID, err: err}
 	}
 }
@@ -390,7 +394,7 @@ func renderSpamMenu(m *tuiModel) string {
 		Width(dialogWidth).
 		Render(content.String())
 
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), dialogBox)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), dialogBox)
 }
 
 func spamMenuTitle(copying bool) string {

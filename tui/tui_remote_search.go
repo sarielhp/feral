@@ -160,7 +160,7 @@ func (m *tuiModel) handleRemoteSearchDone(msg remoteSearchDoneMsg) (tea.Model, t
 	m.endListFilter()
 	m.pushHistory(view)
 	m.rawEmails = rawList
-	m.currentF = view
+	m.setCurrentFolder(view)
 	m.remoteSearchLimit = msg.limit
 	m.remoteSearchMore = msg.more
 	m.rebuildVisibleEmails()

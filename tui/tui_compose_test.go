@@ -341,8 +341,8 @@ func TestTUI_Compose_IdentitySwitching(t *testing.T) {
 	if !strings.Contains(m.compose.From, "user@work.com") {
 		t.Errorf("expected From containing user@work.com, got %q", m.compose.From)
 	}
-	if m.client.BackendType() != "jmap" {
-		t.Errorf("expected active client backend switched to jmap, got %q", m.client.BackendType())
+	if m.composeClient().BackendType() != "jmap" || m.client.BackendType() != "gmail" {
+		t.Errorf("sending client %q, folder's client %q; want jmap and gmail", m.composeClient().BackendType(), m.client.BackendType())
 	}
 }
 
@@ -545,8 +545,8 @@ func TestTUI_Compose_AccountSwitch_OnlyThroughPicker(t *testing.T) {
 		res, _ = m.Update(k)
 		m = res.(*tuiModel)
 	}
-	if m.compose.AccountIndex != 1 || m.compose.AccountName != "Work" || m.client.BackendType() != "jmap" {
-		t.Fatalf("expected switched to Work via picker, got %s (%d) client %s", m.compose.AccountName, m.compose.AccountIndex, m.client.BackendType())
+	if m.compose.AccountIndex != 1 || m.compose.AccountName != "Work" || m.composeClient().BackendType() != "jmap" {
+		t.Fatalf("expected switched to Work via picker, got %s (%d) client %s", m.compose.AccountName, m.compose.AccountIndex, m.composeClient().BackendType())
 	}
 	if m.mode != modeCompose || m.compose == nil {
 		t.Fatal("picking a sender must keep the compose session open")

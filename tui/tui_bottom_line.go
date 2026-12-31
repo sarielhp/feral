@@ -52,9 +52,17 @@ func (m *tuiModel) reservedKeyHint(what string) string {
 }
 
 // listHintParts are the hint line's entries, each "<key> <label>" with the
-// key the action is bound to now, so a remapped key shows its own key.
+// key the action is bound to now, so a remapped key shows its own key. The
+// exit hints -- help and the folder tree -- come first, so dropping whole
+// entries from the end at a narrow width keeps them longest.
 func (m *tuiModel) listHintParts() []string {
 	var parts []string
+	if k := m.reservedKeyHint("help"); k != "" {
+		parts = append(parts, fmt.Sprintf("%s help", k))
+	}
+	if k := m.reservedKeyHint("the folder tree"); k != "" {
+		parts = append(parts, fmt.Sprintf("%s folders", k))
+	}
 	for _, item := range []struct{ action, label string }{
 		{"archive", "archive"},
 		{"snooze", "snooze"},
@@ -65,12 +73,6 @@ func (m *tuiModel) listHintParts() []string {
 		if k := m.keyHint(groupList, item.action); k != "" {
 			parts = append(parts, fmt.Sprintf("%s %s", k, item.label))
 		}
-	}
-	if k := m.reservedKeyHint("the folder tree"); k != "" {
-		parts = append(parts, fmt.Sprintf("%s folders", k))
-	}
-	if k := m.reservedKeyHint("help"); k != "" {
-		parts = append(parts, fmt.Sprintf("%s help", k))
 	}
 	return parts
 }
@@ -156,6 +158,9 @@ func (m *tuiModel) bottomLineVisible() bool {
 	}
 	if !m.keyHintsEnabled() {
 		return false
+	}
+	if m.overlayBase {
+		return true
 	}
 	switch m.drawnLayer().id {
 	case scrList, scrListSearch:

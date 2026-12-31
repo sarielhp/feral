@@ -232,6 +232,10 @@ func showPoliticalSpamInGmailREST(rep report.Reporter, config *Config, act bool)
 	if err != nil {
 		return err
 	}
+	return showPoliticalSpam(rep, srv, config, act)
+}
+
+func showPoliticalSpam(rep report.Reporter, srv *gmailapi.Service, config *Config, act bool) error {
 	added, err := sweepPoliticalSpam(rep, srv, config, act)
 	if err != nil || !act {
 		return err

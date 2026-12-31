@@ -43,6 +43,9 @@ func PipeCmd(session *Session) clihelp.Command {
 }
 
 func runPipe(session *Session, msgID string, cmdArgs []string) error {
+	if flagPipeHeadersOnly && flagPipeBody {
+		return fmt.Errorf("%w: --body and --headers-only cannot be combined", app.ErrUsage)
+	}
 	msgID = strings.TrimSpace(msgID)
 	if msgID == "" {
 		return fmt.Errorf("%w: pipe requires a non-empty message ID", app.ErrUsage)

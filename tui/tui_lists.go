@@ -90,6 +90,9 @@ func (m *tuiModel) toggleMuteSelectedThread() (tea.Model, tea.Cmd) {
 	}
 	notice, err := toggleMute(cfg.ConfigDir, account, em, muteMode{readOnly: readOnly, dryRun: cfg.DryRun})
 	if err != nil {
+		if errors.Is(err, errMuteReadOnly) {
+			return m, m.showReadOnlyWould("mute", 1, "")
+		}
 		m.err = err
 		m.showError = true
 		return m, nil

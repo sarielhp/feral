@@ -173,7 +173,8 @@ func TestRemoteSearchLoadsNewestPageThenMore(t *testing.T) {
 	kept := m.selectedID
 
 	_, cmd = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
-	if run(cmd); cl.LastSearchLimit != remoteSearchPageSize || len(m.rawEmails) != remoteSearchPageSize {
+	drain(t, m, cmd)
+	if cl.LastSearchLimit != remoteSearchPageSize || len(m.rawEmails) != remoteSearchPageSize {
 		t.Fatalf("R must refresh the same page: limit %d, rows %d", cl.LastSearchLimit, len(m.rawEmails))
 	}
 

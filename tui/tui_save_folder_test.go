@@ -305,14 +305,14 @@ func TestTUI_SaveFolderModalViewLook(t *testing.T) {
 	}
 
 	view := m.View()
-	if !strings.Contains(view, "SELECT SAVE LABEL / FOLDER") {
-		t.Errorf("expected view to contain header 'SELECT SAVE LABEL / FOLDER', got:\n%s", view)
+	if !strings.Contains(view, "COPY TO FOLDER/LABEL") {
+		t.Errorf("expected view to contain header 'COPY TO FOLDER/LABEL', got:\n%s", view)
 	}
 	if !strings.Contains(view, "Target Folder:") {
 		t.Errorf("expected view to contain 'Target Folder:', got:\n%s", view)
 	}
-	if !strings.Contains(view, "[Enter/F2] Save to Label") {
-		t.Errorf("expected view to contain '[Enter/F2] Save to Label', got:\n%s", view)
+	if !strings.Contains(view, "[Enter/F2] Copy to folder/label") {
+		t.Errorf("expected view to contain '[Enter/F2] Copy to folder/label', got:\n%s", view)
 	}
 	if !strings.Contains(view, "[F3] Save to Disk") {
 		t.Errorf("expected view to contain '[F3] Save to Disk', got:\n%s", view)
@@ -336,8 +336,8 @@ func TestTUI_SaveFolderModalViewLook(t *testing.T) {
 	model, _ = m.Update(tea.KeyMsg{Type: tea.KeyF3})
 	m = model.(*tuiModel)
 	labelView := m.View()
-	if !strings.Contains(labelView, "SELECT SAVE LABEL / FOLDER") {
-		t.Errorf("expected label view after flip back to contain 'SELECT SAVE LABEL / FOLDER', got:\n%s", labelView)
+	if !strings.Contains(labelView, "COPY TO FOLDER/LABEL") {
+		t.Errorf("expected label view after flip back to contain 'COPY TO FOLDER/LABEL', got:\n%s", labelView)
 	}
 }
 

@@ -12,7 +12,9 @@
 # Isolation is demo_gif's and the interactive harness's, never weaker than
 # either (interactive/harness_test.go, interactive/sandbox_test.go):
 #
-#   * always `--read-only tui`; no flag turns that off;
+#   * `--read-only tui`, except under `--live ACCOUNT --writable`, which runs
+#     a test account writable, after filling a run-named folder with
+#     synthetic copies to act on (tools/tui_probe_writable.rb);
 #   * a private HOME with its own config.json (download_dir and browser
 #     inside the session; the browser only records the URLs it is given);
 #   * kitty `--config NONE` on a private Xvfb display, no WAYLAND_DISPLAY,
@@ -36,6 +38,10 @@
 #                     token (plus gmail's credentials.json) are copied into
 #                     the private HOME, and anything else is refused before
 #                     starting. See tools/tui_probe_live.rb.
+#   --writable        with --live only: no --read-only; a folder FeralProbe-<id>
+#                     is filled with fixture copies first, and `stop` (or
+#                     `drift`) lists every change to the account's folder
+#                     counts since the start.
 #
 # Keys: each argument is sent in order. A known special key (enter, escape,
 # tab, space, f1..f12, ...), a common alias of one (pgdn, pagedown, esc,
@@ -56,6 +62,7 @@
 #   tools/tui_probe screen SESSION
 #   tools/tui_probe shot SESSION FILE.png
 #   tools/tui_probe resize SESSION COLS ROWS
+#   tools/tui_probe drift SESSION
 #   tools/tui_probe stop SESSION
 #
 # Needs xvfb-run/Xvfb, kitty, ImageMagick (import), xdotool and go (when a
@@ -70,6 +77,7 @@ require 'optparse'
 require_relative 'demo_mbox'
 require_relative 'tmp_space'
 require_relative 'tui_probe_live'
+require_relative 'tui_probe_writable'
 
 ProjectTmp.project = 'feral'
 
@@ -110,11 +118,12 @@ SETTLE_LIMIT = 5.0
 SETTLE_STABLE = 0.3
 SETTLE_POLL = 0.1
 USAGE = <<~USAGE
-  usage: tools/tui_probe start [--demo | --fixtures DIR | --live ACCOUNT] [--cols N --rows N]  (prints SESSION)
+  usage: tools/tui_probe start [--demo | --fixtures DIR | --live ACCOUNT [--writable]] [--cols N --rows N]  (prints SESSION)
          tools/tui_probe keys SESSION <key names or text>...
          tools/tui_probe screen SESSION
          tools/tui_probe shot SESSION FILE.png
          tools/tui_probe resize SESSION COLS ROWS
+         tools/tui_probe drift SESSION   (--writable: folder counts changed since start)
          tools/tui_probe stop SESSION
   keys: a known key name or alias (enter, tab, pgdn, pageup, esc, slash,
         f1, ctrl+c, ...) or key:NAME sends a key; a single character is
@@ -211,18 +220,18 @@ def demo_accounts(work)
   end
 end
 
-def mbox_date_for(path)
-  header = File.binread(path).lines.find { |line| line.start_with?('Date:') }
-  date = header&.sub(/\ADate:\s*/, '')&.strip
-  date.nil? || date.empty? ? 'Mon, 01 Jan 2024 00:00:00 +0000' : date.gsub(/\s+/, ' ')
+def mbox_raw_entry(raw)
+  date = raw.lines.find { |line| line.start_with?('Date:') }&.sub(/\ADate:\s*/, '')&.strip
+  date = 'Mon, 01 Jan 2024 00:00:00 +0000' if date.nil? || date.empty?
+  body = raw.gsub(/^(>*From )/, '>')
+  body += "\n" unless body.end_with?("\n")
+  "From MAILER-DAEMON #{date.gsub(/\s+/, ' ')}\n#{body}\n"
 end
 
 # One mbox entry: a From_ separator, then the message byte for byte with
 # mboxrd escaping (as demo_mbox does), terminated by a blank line.
 def mbox_entry(path)
-  body = File.binread(path).gsub(/^(>*From )/, '>\1')
-  body += "\n" unless body.end_with?("\n")
-  "From MAILER-DAEMON #{mbox_date_for(path)}\n#{body}\n"
+  mbox_raw_entry(File.binread(path))
 end
 
 def fixtures_account(work, fixtures_dir)
@@ -242,7 +251,9 @@ def home_inputs(work, opts, live)
   extra = {}
   extra[live.fetch(:token_name)] = live.fetch(:token_data) if live[:token_name]
   extra[live.fetch(:credentials_name)] = live.fetch(:credentials_data) if live[:credentials_name]
-  [[live.fetch(:account)], extra]
+  account = live.fetch(:account)
+  account = account.merge('read_only' => false) if opts[:writable]
+  [[account], extra]
 end
 
 # --- the sandbox PATH: sandbox_test.go's lists, in Ruby ---------------------
@@ -604,7 +615,8 @@ def spawn_session(work, opts, live, runner, sandbox_dir, bin)
   launcher = File.join(work, 'launch.sh')
   write_executable(launcher, launcher_script(width_px, height_px))
   sock = "unix:#{File.join(work, 'kitty.sock')}"
-  args = [runner, File.join(work, 'exit.code'), sandbox_dir, bin, '--read-only']
+  args = [runner, File.join(work, 'exit.code'), sandbox_dir, bin]
+  args << '--read-only' unless opts[:writable]
   args += ['--account', live.fetch(:account).fetch('name')] if opts[:mode] == :live
   args << 'tui'
   log = File.join(work, 'xvfb.log')
@@ -621,7 +633,7 @@ def initial_state(work, pid, opts, live, bin)
     'sock' => "unix:#{File.join(work, 'kitty.sock')}",
     'display_env' => File.join(work, 'display.env'),
     'exit_file' => File.join(work, 'exit.code'),
-    'bin' => bin, 'created_at' => Time.now.to_i }
+    'bin' => bin, 'created_at' => Time.now.to_i, 'writable' => opts[:writable] == true }
 end
 
 def cleanup_failed_start(work, session)
@@ -641,6 +653,7 @@ def parse_start_options(argv)
     o.on('--demo', 'the synthetic demo mbox accounts (default)') { opts[:demo] = true }
     o.on('--fixtures DIR', 'one mbox account from DIR\'s .eml files') { |v| opts[:fixtures] = v }
     o.on('--live ACCOUNT', 'a test account of the user config (token copied)') { |v| opts[:live] = v }
+    o.on('--writable', 'with --live: run without --read-only, in a run folder') { opts[:writable] = true }
     o.on('--cols N', 'terminal columns (default 120)') { |v| opts[:cols] = v }
     o.on('--rows N', 'terminal rows (default 40)') { |v| opts[:rows] = v }
     o.on('-h', '--help', 'show this help') { opts[:help] = true }
@@ -656,6 +669,7 @@ def parse_start_options(argv)
   abort 'tui_probe: --demo, --fixtures and --live are alternatives; give only one' if chosen > 1
   opts[:mode] = :fixtures if opts[:fixtures]
   opts[:mode] = :live if opts[:live]
+  abort 'tui_probe: --writable needs --live ACCOUNT (a test account)' if opts[:writable] && opts[:mode] != :live
   puts "#{parser.banner}\n#{USAGE}" if opts[:help]
   exit 0 if opts[:help]
   opts[:cols] = bounded_size(opts[:cols], '--cols', MIN_COLS, MAX_COLS) if opts[:cols].is_a?(String)
@@ -673,6 +687,17 @@ def validate_mode_options(opts)
   opts[:fixtures] = dir
 end
 
+def sandbox_env(dir)
+  clean_env(dir).merge('PATH' => File.join(dir, 'sandbox-bin'))
+end
+
+def prepare_writable(work, opts, live, _sandbox_dir, bin)
+  return nil unless opts[:writable]
+
+  text = TuiProbeWritable.fixture_messages(ROOT, File.basename(work)).map { |raw| mbox_raw_entry(raw) }.join
+  TuiProbeWritable.prepare(work, sandbox_env(work), bin, live.fetch(:account).fetch('name'), text)
+end
+
 def cmd_start(argv)
   opts = parse_start_options(argv)
   require_tools(START_TOOLS)
@@ -685,8 +710,9 @@ def cmd_start(argv)
     write_config(work, accounts, extra)
     sandbox_dir = build_sandbox(work, File.join(work, 'tools.log'))
     runner = write_runner(work)
+    folder = prepare_writable(work, opts, live, sandbox_dir, bin)
     pid = spawn_session(work, opts, live, runner, sandbox_dir, bin)
-    session = ProbeSession.new(work, initial_state(work, pid, opts, live, bin))
+    session = ProbeSession.new(work, initial_state(work, pid, opts, live, bin).merge('folder' => folder))
     session.save_state
     wait_ready(session)
     unless session.resize_to?(opts.fetch(:cols), opts.fetch(:rows))
@@ -866,9 +892,29 @@ def cmd_resize(argv)
   abort "tui_probe: could not resize session #{session.id} to #{cols}x#{rows} (window is #{session.window_cells.inspect} cells)"
 end
 
+def report_drift(session)
+  state = session.state
+  return false unless state['writable']
+
+  TuiProbeWritable.report(session.dir, sandbox_env(session.dir), state.fetch('bin'), state.fetch('account'), state.fetch('folder'))
+  true
+end
+
+def cmd_drift(argv)
+  exact_args(argv, 1, 'tools/tui_probe drift SESSION')
+  abort 'tui_probe: drift applies only to a --writable session' unless report_drift(load_session(argv.fetch(0)))
+rescue RuntimeError => e
+  abort "tui_probe: #{e.message}"
+end
+
 def cmd_stop(argv)
   exact_args(argv, 1, 'tools/tui_probe stop SESSION')
   session = load_session(argv.fetch(0))
+  begin
+    report_drift(session)
+  rescue SystemExit, StandardError => e
+    warn "tui_probe: could not report the folder drift: #{e.message}"
+  end
   session.stop!
 end
 
@@ -881,6 +927,7 @@ def main(argv)
   when 'screen' then cmd_screen(argv[1..])
   when 'shot' then cmd_shot(argv[1..])
   when 'resize' then cmd_resize(argv[1..])
+  when 'drift' then cmd_drift(argv[1..])
   when 'stop' then cmd_stop(argv[1..])
   when '-h', '--help', 'help' then puts USAGE
   else

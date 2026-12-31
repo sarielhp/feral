@@ -2,6 +2,8 @@ package usage
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -111,6 +113,107 @@ func TestUsage_RenderMarkdown(t *testing.T) {
 	}
 	if changed2 {
 		t.Errorf("expected no changes on second run due to hash caching")
+	}
+}
+
+func TestUsage_RenderMarkdownDetectsStaleDiskContent(t *testing.T) {
+	tempDir := t.TempDir()
+	changed, err := RenderMarkdown(MarkdownOptions{Dir: tempDir})
+	if err != nil {
+		t.Fatalf("first render: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected first render to report changes")
+	}
+
+	indexPath := filepath.Join(tempDir, "index.md")
+	want, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("reading generated index.md: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(tempDir, ".clihelp-hash")); statErr != nil {
+		t.Fatalf("expected .clihelp-hash to exist: %v", statErr)
+	}
+	if writeErr := os.WriteFile(indexPath, []byte("stale 0.0.0\n"), 0o644); writeErr != nil {
+		t.Fatalf("writing stale index.md: %v", writeErr)
+	}
+
+	changed, err = RenderMarkdown(MarkdownOptions{Dir: tempDir})
+	if err != nil {
+		t.Fatalf("second render after stale edit: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected render to regenerate stale markdown even with matching hash")
+	}
+	got, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("reading regenerated index.md: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("regenerated index.md does not match expected content")
+	}
+
+	changed, err = RenderMarkdown(MarkdownOptions{Dir: tempDir})
+	if err != nil {
+		t.Fatalf("third render: %v", err)
+	}
+	if changed {
+		t.Fatal("expected third render to report no changes")
+	}
+}
+
+func TestUsage_DocumentationCommandDetectsStaleDiskContent(t *testing.T) {
+	t.Chdir("..")
+	tempDir := t.TempDir()
+	cliApp := GetApp()
+	var stdout, stderr bytes.Buffer
+	cliApp.Stdout = &stdout
+	cliApp.Stderr = &stderr
+
+	if err := cliApp.Execute([]string{"docs", "-o", tempDir}); err != nil {
+		t.Fatalf("first docs run: %v", err)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", stdout.String())
+	}
+	wantGen := "help pages generated under " + tempDir
+	if !strings.Contains(stderr.String(), wantGen) {
+		t.Fatalf("expected stderr to contain %q, got %q", wantGen, stderr.String())
+	}
+
+	indexPath := filepath.Join(tempDir, "index.md")
+	want, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("reading generated index.md: %v", err)
+	}
+	if writeErr := os.WriteFile(indexPath, []byte("stale 0.0.0\n"), 0o644); writeErr != nil {
+		t.Fatalf("writing stale index.md: %v", writeErr)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if execErr := cliApp.Execute([]string{"docs", "-o", tempDir}); execErr != nil {
+		t.Fatalf("second docs run: %v", execErr)
+	}
+	if !strings.Contains(stderr.String(), wantGen) {
+		t.Fatalf("expected stderr to contain %q after stale edit, got %q", wantGen, stderr.String())
+	}
+	got, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("reading regenerated index.md: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("regenerated index.md does not match expected content")
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := cliApp.Execute([]string{"docs", "-o", tempDir}); err != nil {
+		t.Fatalf("third docs run: %v", err)
+	}
+	wantUpToDate := "help pages up to date under " + tempDir
+	if !strings.Contains(stderr.String(), wantUpToDate) {
+		t.Fatalf("expected stderr to contain %q, got %q", wantUpToDate, stderr.String())
 	}
 }
 

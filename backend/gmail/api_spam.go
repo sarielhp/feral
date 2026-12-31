@@ -13,13 +13,17 @@ import (
 	gmailapi "google.golang.org/api/gmail/v1"
 )
 
+// gmailService builds the service the REST helpers below use; a test
+// points it at a fake server.
+var gmailService = GetGmailService
+
 // reportSpamToGmailREST reports the emails as spam by adding the SPAM label and removing the source folder label.
 func reportSpamToGmailREST(rep report.Reporter, messageIDs []email.ID, config *Config, sourceLabelName string) error {
 	if len(messageIDs) == 0 {
 		return nil
 	}
 
-	srv, err := GetGmailService(rep, config)
+	srv, err := gmailService(rep, config)
 	if err != nil {
 		return err
 	}
@@ -34,7 +38,7 @@ func reportSpamToGmailREST(rep report.Reporter, messageIDs []email.ID, config *C
 		removeLabels = append(removeLabels, sourceLabelID)
 	}
 
-	if err := batchModifyChunked(srv, email.IDStrings(messageIDs), []string{"SPAM"}, removeLabels); err != nil {
+	if err := modifyMessages(srv, email.IDStrings(messageIDs), []string{"SPAM"}, removeLabels); err != nil {
 		return fmt.Errorf("failed to batch report spam: %w", err)
 	}
 
@@ -54,7 +58,7 @@ func moveToInboxGmailREST(rep report.Reporter, messageIDs []email.ID, config *Co
 		return nil
 	}
 
-	srv, err := GetGmailService(rep, config)
+	srv, err := gmailService(rep, config)
 	if err != nil {
 		return err
 	}
@@ -88,7 +92,7 @@ func moveToInboxGmailREST(rep report.Reporter, messageIDs []email.ID, config *Co
 		}
 	}
 
-	if err := batchModifyChunked(srv, email.IDStrings(messageIDs), addLabels, removeLabels); err != nil {
+	if err := modifyMessages(srv, email.IDStrings(messageIDs), addLabels, removeLabels); err != nil {
 		return fmt.Errorf("failed to batch move to inbox: %w", err)
 	}
 
@@ -97,7 +101,7 @@ func moveToInboxGmailREST(rep report.Reporter, messageIDs []email.ID, config *Co
 
 // deleteAllSpamInGmailREST permanently deletes all messages in the Gmail Spam folder forever.
 func deleteAllSpamInGmailREST(rep report.Reporter, config *Config) error {
-	srv, err := GetGmailService(rep, config)
+	srv, err := gmailService(rep, config)
 	if err != nil {
 		return err
 	}
@@ -171,7 +175,11 @@ func executeMailtoUnsubscribeREST(srv *gmailapi.Service, _ *Config, mailtoLink s
 // "Archive" is special on either side: an account with no such label archives
 // by removing the source label alone, so as a destination it adds nothing and
 // as a source -- moving archived mail back, as undo does -- it removes nothing.
-// A message is never taken out of SENT.
+// Gmail lets no edit add SENT or DRAFT to a message or take it off (checked
+// live: 400 "Invalid label"), so a move out of one leaves it on -- the trash
+// hides the message from Drafts all the same -- and a move from the trash or
+// spam back into one takes only that label off, the message having kept the
+// other.
 func moveLabelChange(resolve func(string) (string, error), source, dest string) (add, remove []string, err error) {
 	sourceID, err := resolveMoveSide(resolve, source)
 	if err != nil {
@@ -181,14 +189,21 @@ func moveLabelChange(resolve func(string) (string, error), source, dest string) 
 	if err != nil {
 		return nil, nil, err
 	}
-	if sourceID != "" && sourceID != destID && !strings.EqualFold(sourceID, "SENT") && !strings.EqualFold(source, "SENT") {
+	if sourceID == "DRAFT" && destID != "TRASH" && destID != "DRAFT" {
+		return nil, nil, fmt.Errorf("cannot move a draft to %q: Gmail keeps a draft in Drafts until it is sent or deleted", dest)
+	}
+	if sourceID != "" && sourceID != destID && !fixedLabel(sourceID) {
 		remove = []string{sourceID}
 	}
-	if destID != "" {
+	restoring := fixedLabel(destID) && (sourceID == "TRASH" || sourceID == "SPAM")
+	if destID != "" && !restoring {
 		add = []string{destID}
 	}
 	return add, remove, nil
 }
+
+// fixedLabel reports whether Gmail alone decides which messages carry id.
+func fixedLabel(id string) bool { return id == "SENT" || id == "DRAFT" }
 
 // resolveMoveSide resolves one side of a move, taking a missing "Archive"
 // label as no label at all. Only a label the list did not name is missing:
@@ -214,7 +229,7 @@ func moveEmailGmailREST(rep report.Reporter, messageIDs []email.ID, config *Conf
 		return nil
 	}
 
-	srv, err := GetGmailService(rep, config)
+	srv, err := gmailService(rep, config)
 	if err != nil {
 		return err
 	}
@@ -240,7 +255,7 @@ func copyEmailGmailREST(rep report.Reporter, config *Config, messageIDs []email.
 	if len(messageIDs) == 0 {
 		return nil
 	}
-	srv, err := GetGmailService(rep, config)
+	srv, err := gmailService(rep, config)
 	if err != nil {
 		return err
 	}
@@ -251,7 +266,7 @@ func copyEmailGmailREST(rep report.Reporter, config *Config, messageIDs []email.
 	if destLabelID == "" {
 		return nil
 	}
-	if err := batchModifyChunked(srv, email.IDStrings(messageIDs), []string{destLabelID}, nil); err != nil {
+	if err := modifyMessages(srv, email.IDStrings(messageIDs), []string{destLabelID}, nil); err != nil {
 		return fmt.Errorf("failed to copy messages from %s to %s: %w", sourceLabelName, destLabelName, err)
 	}
 	return nil
@@ -263,7 +278,8 @@ func validateSpamDestinationLabel(spamFolder, destLabel string) error {
 	}
 	// Never escalate a move into a permanent purge. Reached from "spam learn",
 	// "spam bye" and "spam pol unsub", none of which promise deletion.
-	if strings.EqualFold(spamFolder, destLabel) || strings.EqualFold("SPAM", destLabel) || strings.EqualFold("[Gmail]/Spam", destLabel) {
+	destID, _ := systemLabelID(destLabel)
+	if destID == "SPAM" || strings.EqualFold(spamFolder, destLabel) {
 		return fmt.Errorf("spam_learn is set to %q, which is the spam folder itself; refusing to silently purge it. Run 'feral spam del' to delete deliberately, or set spam_learn to a different folder", destLabel)
 	}
 	return nil
@@ -315,7 +331,7 @@ func moveAllSpamInGmailREST(rep report.Reporter, config *Config, destLabel strin
 		return err
 	}
 
-	srv, err := GetGmailService(rep, config)
+	srv, err := gmailService(rep, config)
 	if err != nil {
 		return err
 	}

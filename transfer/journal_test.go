@@ -127,6 +127,10 @@ func TestJournalReadsFormatOne(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a format-1 journal was refused: %v", err)
 	}
+	Recover(journal, func(label.Folder, []Removal) ([]email.ID, error) {
+		t.Fatal("legacy receipt authorized a deletion")
+		return nil, nil
+	}, report.Discard())
 	got := journal.Pending()
 	if len(got) != 1 || got[0].SourceFolder != "received" || got[0].SourceID != "m1" || got[0].DestID != "d1" {
 		t.Errorf("format-1 journal read as %+v", got)
@@ -137,7 +141,7 @@ func TestJournalReadsFormatOne(t *testing.T) {
 // record, and misreading it could leave a duplicate.
 func TestOpenJournalRefusesNewerFormat(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, JournalFile), []byte(`{"format":3,"entries":{}}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, JournalFile), []byte(`{"format":4,"entries":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_, err := OpenJournal(cachedir.At(dir))

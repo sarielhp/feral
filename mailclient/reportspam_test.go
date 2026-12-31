@@ -131,11 +131,9 @@ func TestReportSpamToWellKnownSpamFolder(t *testing.T) {
 	}
 	srv := &reportSpamServer{
 		MockMailClient: &MockMailClient{
-			Cfg:            cfg,
-			InboxFolderVal: "INBOX",
-			CapabilitiesVal: Capabilities{
-				WellKnownFolders: WellKnownFolders{Spam: "Junk Email"},
-			},
+			Cfg:              cfg,
+			InboxFolderVal:   "INBOX",
+			SystemFolderVals: map[label.Role]string{label.RoleSpam: "Junk Email"},
 		},
 		folders: map[string][]email.ID{},
 		spamKey: "junk email",

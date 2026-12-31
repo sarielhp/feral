@@ -226,19 +226,16 @@ func (c *client) SearchEmails(query string, limit int) ([]email.ID, error) {
 	if err != nil {
 		return nil, err
 	}
-	if query == "" {
-		if limit > 0 && len(ids) > limit {
-			return ids[:limit], nil
-		}
-		return ids, nil
-	}
+	// The file holds the oldest message first and the interface promises the
+	// newest match first, so the walk starts at the tail: walking from the
+	// head returned the oldest matches, and a limit kept the oldest.
 	qLower := strings.ToLower(query)
 	var matches []email.ID
-	for _, id := range ids {
-		if !c.messageMatches(id, qLower) {
+	for i := len(ids) - 1; i >= 0; i-- {
+		if query != "" && !c.messageMatches(ids[i], qLower) {
 			continue
 		}
-		matches = append(matches, id)
+		matches = append(matches, ids[i])
 		if limit > 0 && len(matches) >= limit {
 			break
 		}
@@ -329,6 +326,17 @@ func (c *client) UploadRawEmail(_ []byte, _ label.Folder) (email.ID, error) {
 // read-only unless its config says otherwise, and the read-only decorator
 // stops this call before it gets here. A single .eml file is not rewritten.
 func (c *client) DeleteMessages(ids []email.ID, folder label.Folder) error {
+	return c.deleteMessages(ids, folder, nil)
+}
+
+func (c *client) DeleteVerified(ids []email.ID, folder label.Folder, hashes map[email.ID]string) error {
+	if len(hashes) == 0 {
+		return fmt.Errorf("no upload digests for mbox removal")
+	}
+	return c.deleteMessages(ids, folder, hashes)
+}
+
+func (c *client) deleteMessages(ids []email.ID, folder label.Folder, hashes map[email.ID]string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -338,7 +346,7 @@ func (c *client) DeleteMessages(ids []email.ID, folder label.Folder) error {
 	if !strings.EqualFold(folder.String(), c.inboxName()) {
 		return fmt.Errorf("mbox %s has no folder %q, only %s", c.mboxPath, folder, c.inboxName())
 	}
-	return deleteFromMbox(c.mboxPath, c.localCfg.AccountCache, ids)
+	return rewriteVerified(c.mboxPath, c.localCfg.AccountCache, ids, hashes)
 }
 
 // SpamManager stubs
@@ -418,4 +426,12 @@ func (c *client) RecentWith(ctx context.Context, _ string, _ []string, _ time.Ti
 		return nil, err
 	}
 	return nil, nil
+}
+
+// SystemFolder is the inbox, the one folder an mbox account has.
+func (c *client) SystemFolder(role label.Role) (label.Folder, error) {
+	if role == label.RoleInbox {
+		return c.InboxFolder(), nil
+	}
+	return label.Folder{}, label.NoSystemFolder(role)
 }

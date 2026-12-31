@@ -142,7 +142,7 @@ func setupJMAPAccount(name string) (cfg_acc.AccountConfig, error) {
 		AccountType:    "regular",
 		SpamFolder:     "Spam",
 		UnspamLearn:    "Inbox",
-		ReceivedFolder: "Inbox",
+		ReceivedFolder: "Archive",
 		Whitelist:      []string{},
 		Blacklist:      []string{},
 		Rules:          []cfg_acc.Rule{},

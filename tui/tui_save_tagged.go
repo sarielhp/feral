@@ -116,15 +116,6 @@ func (m *tuiModel) saveTaggedAsVirtualFolder(name string) (tea.Model, tea.Cmd) {
 		m.showError = true
 		return m, nil
 	}
-	// A curated set is the user's work, so a name that is taken is refused
-	// rather than overwritten: virtual.Save replaces the file unconditionally,
-	// and a typo would otherwise lose the set without a word. F7's `d` is how
-	// one is removed, so the refusal names it.
-	if _, err := virtual.Load(account, name); err == nil {
-		m.err = fmt.Errorf("a saved search named %q already exists; delete it in F7 to save over it", name)
-		m.showError = true
-		return m, nil
-	}
 	folderMap := make(map[email.ID]string, len(ids))
 	for _, id := range batch.ids {
 		folderMap[id] = batch.folder
@@ -132,13 +123,19 @@ func (m *tuiModel) saveTaggedAsVirtualFolder(name string) (tea.Model, tea.Cmd) {
 	vm := &virtual.Mailbox{
 		Name:        name,
 		Description: fmt.Sprintf("Tagged set of %d message(s)", len(ids)),
-		MessageIDs:  ids,
+		MessageIDs:  batch.ids,
 		FolderMap:   folderMap,
 	}
 	if m.isDryRun() {
 		return m, m.showNotice(fmt.Sprintf("Dry-run: would save %q (%d message(s))", name, len(ids)))
 	}
-	if err := virtual.Save(account, vm); err != nil {
+	if err := virtual.Create(account, vm); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			m.err = fmt.Errorf("a saved search named %q already exists; delete it in F7 to save over it", name)
+			m.showError = true
+			return m, nil
+		}
+
 		m.err = fmt.Errorf("cannot save %q: %w", name, err)
 		m.showError = true
 		return m, nil

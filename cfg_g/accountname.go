@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cfg_acc"
 )
 
@@ -37,21 +38,30 @@ const maxAccountName = 64
 
 // ValidateAccountName reports why name cannot be an account's name, or nil.
 func ValidateAccountName(name string) error {
+	return validateName("account", name, maxAccountName, "its provider or what it is for")
+}
+
+// validateName holds an account or machine name to the shared rule.
+func validateName(kind, name string, maxLen int, example string) error {
 	switch {
 	case name == "":
-		return fmt.Errorf("an account name cannot be empty")
-	case IsReservedAccountName(name):
-		return fmt.Errorf("%q is reserved and cannot name an account; choose a name for the account itself, such as its provider or what it is for", name)
-	case len(name) > maxAccountName:
-		return fmt.Errorf("account name %q is longer than %d characters", name, maxAccountName)
+		return fmt.Errorf("a %s name cannot be empty", kind)
+	case isReservedSelector(name) || (kind == "account" && cachedir.Reserved(name)):
+		return fmt.Errorf("%q is reserved and cannot name a %s; choose a name for the %s itself, such as %s", name, kind, kind, example)
+	case len(name) > maxLen:
+		return fmt.Errorf("%s name %q is longer than %d characters", kind, name, maxLen)
 	case !accountNamePattern.MatchString(name):
-		return fmt.Errorf("account name %q may hold only letters, digits, '-' and '_', and must start with a letter", name)
+		return fmt.Errorf("%s name %q may hold only letters, digits, '-' and '_', and must start with a letter", kind, name)
 	}
 	return nil
 }
 
-// IsReservedAccountName reports whether name is one of ReservedAccountNames.
+// IsReservedAccountName checks selectors and shared cache directory names.
 func IsReservedAccountName(name string) bool {
+	return isReservedSelector(name) || cachedir.Reserved(name)
+}
+
+func isReservedSelector(name string) bool {
 	for _, r := range ReservedAccountNames {
 		if strings.EqualFold(name, r) {
 			return true
@@ -90,9 +100,26 @@ func CheckNewAccountName(accounts []cfg_acc.AccountConfig, name string, self int
 		if i == self {
 			continue
 		}
-		if strings.EqualFold(acc.Name, name) || strings.EqualFold(acc.DisplayName, name) || matchesAlias(acc, name) {
+		if LegacySanitizeLabelForCache(acc.Name) == accountKey(name) || strings.EqualFold(acc.DisplayName, name) || matchesAlias(acc, name) {
 			return fmt.Errorf("account %q already exists (it names account %q)", name, acc.Name)
 		}
+	}
+	return nil
+}
+
+// CheckAccountPaths establishes ownership of both generations of file
+// names before resolving any settings, caches, or OAuth token backups.
+func CheckAccountPaths(accounts []cfg_acc.AccountConfig) error {
+	owners := map[string]string{}
+	for _, acc := range accounts {
+		current := SanitizeLabelForCache(acc.Name)
+		legacy := LegacySanitizeLabelForCache(acc.Name)
+		for _, key := range []string{current, legacy} {
+			if owner, ok := owners[key]; ok {
+				return fmt.Errorf("accounts %q and %q share the path %q; separate their settings and credentials before continuing", owner, acc.Name, key)
+			}
+		}
+		owners[current], owners[legacy] = acc.Name, acc.Name
 	}
 	return nil
 }

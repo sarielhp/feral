@@ -39,6 +39,7 @@ func DeleteRemover(src mailclient.MailClient, rep report.Reporter) Remover {
 		for _, id := range listed {
 			present[id] = true
 		}
+		hashes := make(map[email.ID]string)
 		var ids, kept []email.ID
 		for _, m := range msgs {
 			if !present[m.ID] {
@@ -50,11 +51,16 @@ func DeleteRemover(src mailclient.MailClient, rep report.Reporter) Remover {
 				continue
 			}
 			ids = append(ids, m.ID)
+			hashes[m.ID] = m.Hash
 		}
 		if len(ids) == 0 {
 			return kept, nil
 		}
-		return kept, src.DeleteMessages(ids, folder)
+		d, ok := src.(mailclient.VerifiedDeleter)
+		if !ok || mailclient.Refuses(src) {
+			return kept, errors.New("source cannot verify uploaded bytes during removal")
+		}
+		return kept, d.DeleteVerified(ids, folder, hashes)
 	}
 }
 

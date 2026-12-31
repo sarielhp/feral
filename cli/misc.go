@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/show"
 
 	"github.com/sarielhp/clihelp"
@@ -20,7 +21,7 @@ func ScanCmd(session *Session) clihelp.Command {
 			"`%all:inbox` scans every account. `feral %` is this command for the inbox.",
 		UsageLine: "feral scan <lbl_prefix> [flags]",
 		Parameters: []clihelp.Param{
-			{Name: "<lbl_prefix>", Description: "Label prefix to scan (e.g. inbox)", Complete: CompleteLabelRefs},
+			{Name: "<lbl_prefix>", Description: "Label prefix to scan (e.g. %inbox)", Complete: CompleteLabelRefs},
 		},
 		// Two flags, because they are two things. One string with an optional
 		// value carried a boolean as the literal "true" and an address
@@ -28,9 +29,9 @@ func ScanCmd(session *Session) clihelp.Command {
 		// shared with the root's bare `%label` form, which runs the same helper.
 		Options: scanOptions(),
 		Examples: []clihelp.Example{
-			{Line: "feral scan inbox"},
-			{Line: "feral scan inbox -m"},
-			{Line: "feral scan receipts --move-from spammer@example.com"},
+			{Line: "feral scan %inbox"},
+			{Line: "feral scan %inbox -m"},
+			{Line: "feral scan %receipts --move-from spammer@example.com"},
 		},
 		Args: clihelp.MaximumNArgs(1),
 		Run: func(ctx *clihelp.Context) error {
@@ -66,9 +67,9 @@ func ShowCmd(session *Session) clihelp.Command {
 			clihelp.Bool(&flagShowRaw, "--raw", false, "Output verbatim unformatted RFC822 message to stdout"),
 		},
 		Examples: []clihelp.Example{
-			{Line: "feral msg show receipts"},
-			{Line: "feral msg show receipts 1234abcd"},
-			{Line: "feral msg show receipts 1234abcd --web"},
+			{Line: "feral msg show %receipts"},
+			{Line: "feral msg show %receipts 1234abcd"},
+			{Line: "feral msg show %receipts 1234abcd --web"},
 			{Line: "feral msg show 1234abcd --raw", Description: "Output raw RFC822 message for piping"},
 			{Line: "feral msg show 19f3a8216d52dfc6", Description: "Show a message by ID alone, downloading it if needed"},
 			{Line: "feral msg show virtual/last", Description: "List a saved result set from the local cache"},
@@ -106,18 +107,6 @@ func ShowCmd(session *Session) clihelp.Command {
 			return session.mail().Show(show.Options{Web: flagShowWeb, Raw: flagShowRaw, JSON: wantJSON()}, session.Config, labelPrefix, targetMsgID)
 		},
 	}
-}
-
-// selectedAccountRefusesChanges reports whether the account session.Config
-// selects refuses server changes on its own setting (see
-// cfg_acc.AccountConfig.RefusesChanges). For a path with no client to ask
-// (the LLM subject), this is the config-side twin of mailclient.Refuses.
-func selectedAccountRefusesChanges(config *cfg_g.Config) bool {
-	if config == nil {
-		return false
-	}
-	acc, err := cfg_g.Lookup(config.Accounts, string(config.SelectedAccount))
-	return err == nil && acc != nil && acc.RefusesChanges()
 }
 
 // testCmd builds the diagnostic under the name it is mounted at.
@@ -253,7 +242,15 @@ func ScanSpamCmd(session *Session) clihelp.Command {
 		UsageLine:   "feral ss",
 		Args:        clihelp.NoArgs,
 		Run: func(_ *clihelp.Context) error {
-			return scanLabelRef(session, "spam")
+			client, err := session.clients().ForSelected(session.Config)
+			if err != nil {
+				return err
+			}
+			spam, err := client.SystemFolder(label.RoleSpam)
+			if err != nil {
+				return err
+			}
+			return scanLabelRef(session, cfg_g.LabelSigil+spam.String())
 		},
 		Examples: []clihelp.Example{
 			{Line: "feral ss", Description: "Scan the spam folder"},

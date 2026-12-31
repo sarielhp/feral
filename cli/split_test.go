@@ -212,7 +212,7 @@ func TestExecuteSplitMove_PerAccountReadOnly(t *testing.T) {
 			}
 
 			session := &Session{Config: &cfg_g.Config{}, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-			if err := executeSplitMove(session, srcClient, targetClient, []email.ID{email.ID(srcID)}, label.FromServer("INBOX"), label.FromServer("Archive"), cachedir.At(accDir), "src", "dst"); err != nil {
+			if err := executeSplitMove(session, srcClient, targetClient, []email.ID{email.ID(srcID)}, label.FromServer("INBOX"), label.FromServer("Archive"), "src", "dst"); err != nil {
 				t.Fatalf("executeSplitMove: %v", err)
 			}
 

@@ -373,3 +373,24 @@ func TestExecuteGmailOpWithRetry_ContextCanceled(t *testing.T) {
 		t.Errorf("expected early return on canceled context, took %v", elapsed)
 	}
 }
+
+// A limit of zero or less is no limit: the unread lane follows every page,
+// as the folder listing does. It used to stop after the first, and every
+// unread message past it was then recorded as read.
+func TestFetchFolderUnreadIDs_NoLimitFollowsEveryPage(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("pageToken") == "" {
+			_, _ = w.Write([]byte(`{"messages":[{"id":"u1"}],"nextPageToken":"p2"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"messages":[{"id":"u2"}]}`))
+	}))
+	defer ts.Close()
+	for _, limit := range []int{0, -1} {
+		ids, err := fetchFolderUnreadIDs(context.Background(), newGmailTestService(t, ts), "INBOX", "INBOX", limit)
+		if err != nil || strings.Join(ids, ",") != "u1,u2" {
+			t.Errorf("limit %d: ids = %v, %v; want both pages", limit, ids, err)
+		}
+	}
+}

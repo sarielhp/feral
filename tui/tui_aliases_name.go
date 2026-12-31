@@ -296,21 +296,20 @@ func aliasNamingSummary(b *aliasBrowser, addr, nick, typedName string, result al
 	return done
 }
 
-// aliasNickHints is the naming stage's hint line: Tab moves between its two
-// fields, which a group's read-only name has no part in.
-func aliasNickHints(b aliasBrowser) string {
-	tab := "   Tab: name/alias"
-	if b.picked.IsGroup() {
-		tab = ""
-	}
+// aliasNickHints are the naming stage's hint parts: Tab moves between its
+// two fields, which a group's read-only name has no part in.
+func aliasNickHints(b aliasBrowser) []string {
+	first, last := "Enter: save", "Esc: back"
 	switch {
 	case b.renaming != "" && b.quick:
-		return "Enter: save (empty removes it)" + tab + "   Esc: cancel"
+		first, last = "Enter: save (empty removes it)", "Esc: cancel"
 	case b.renaming != "":
-		return "Enter: save (empty removes it)" + tab + "   Esc: back"
+		first = "Enter: save (empty removes it)"
 	case b.quick:
-		return "Enter: save" + tab + "   Esc: cancel"
-	default:
-		return "Enter: save" + tab + "   Esc: back"
+		last = "Esc: cancel"
 	}
+	if b.picked.IsGroup() {
+		return []string{first, last}
+	}
+	return []string{first, "Tab: name/alias", last}
 }

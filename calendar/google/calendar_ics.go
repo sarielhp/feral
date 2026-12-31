@@ -65,8 +65,11 @@ func (s *Service) CheckICSEventDetailed(config *cfg_g.Config, icsData []byte) (C
 	var firstDiscrepancy string
 
 	for _, ev := range events {
-		existingItem, count := findExistingGoogleCalendarEvent(srv, ev)
-		if count == 0 {
+		existingItem, lookupErr := findExistingGoogleCalendarEvent(srv, ev)
+		if lookupErr != nil {
+			return res, lookupErr
+		}
+		if existingItem == nil {
 			allFound = false
 			allExact = false
 			break
@@ -108,6 +111,7 @@ func buildGoogleCalendarEvent(ev *ICSEvent) *calendar.Event {
 		Description: ev.Description,
 		Location:    ev.Location,
 		ICalUID:     ev.UID,
+		Sequence:    ev.Sequence,
 	}
 
 	tz := sanitizeGoogleTimeZone(ev.StartTimeZone)
@@ -165,39 +169,83 @@ func buildGoogleCalendarEvent(ev *ICSEvent) *calendar.Event {
 	return newEvent
 }
 
-func findExistingGoogleCalendarEvent(srv *calendar.Service, ev *ICSEvent) (*calendar.Event, int) {
-	if ev.UID != "" {
-		list, err := srv.Events.List("primary").ICalUID(ev.UID).Do()
-		if err == nil && len(list.Items) > 0 {
-			return list.Items[0], len(list.Items)
-		}
+// A recurrence override shares a UID with the master. Until we can address
+// individual instances, leave both untouched. A cancelled event must never
+// be inserted as an ordinary meeting.
+func supportedEvent(ev *ICSEvent) error {
+	switch {
+	case ev.RecurrenceID != "":
+		return fmt.Errorf("cannot import a single recurring occurrence of %q", ev.Summary)
+	case strings.EqualFold(strings.TrimSpace(ev.Status), "CANCELLED"):
+		return fmt.Errorf("cannot import cancellation of %q", ev.Summary)
 	}
-	if ev.StartParsed.IsZero() {
-		return nil, 0
-	}
+	return nil
+}
 
-	timeMin := ev.StartParsed.Add(-1 * time.Hour).Format(time.RFC3339)
-	timeMax := ev.StartParsed.Add(1 * time.Hour).Format(time.RFC3339)
-	list, err := srv.Events.List("primary").
-		TimeMin(timeMin).
-		TimeMax(timeMax).
-		SingleEvents(true).
-		Do()
+// A title and a nearby time are insufficient to authorize an edit.
+func findExistingGoogleCalendarEvent(srv *calendar.Service, ev *ICSEvent) (*calendar.Event, error) {
+	if err := supportedEvent(ev); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(ev.UID) == "" {
+		return nil, fmt.Errorf("event %q has no UID", ev.Summary)
+	}
+	list, err := srv.Events.List("primary").ICalUID(ev.UID).Do()
 	if err != nil {
-		return nil, 0
+		return nil, fmt.Errorf("looking up event %q: %w", ev.Summary, err)
 	}
+	if len(list.Items) > 1 || list.NextPageToken != "" {
+		return nil, fmt.Errorf("multiple events for UID %q", ev.UID)
+	}
+	if len(list.Items) == 0 {
+		return nil, checkNearbyEvents(srv, ev)
+	}
+	item := list.Items[0]
+	if item == nil || item.Id == "" || item.ICalUID != ev.UID || item.RecurringEventId != "" || item.OriginalStartTime != nil {
+		return nil, fmt.Errorf("event identity mismatch for %q", ev.Summary)
+	}
+	return item, nil
+}
 
-	var existingItem *calendar.Event
-	existingCount := 0
-	for _, item := range list.Items {
+// A missing UID match can still be a duplicate. A nearby event is a
+// reason to ask the user to check, never an object to update by title.
+func checkNearbyEvents(srv *calendar.Service, ev *ICSEvent) error {
+	if ev.StartParsed.IsZero() {
+		return fmt.Errorf("event %q has no start time", ev.Summary)
+	}
+	query := srv.Events.List("primary").SingleEvents(true).
+		TimeMin(ev.StartParsed.Add(-time.Hour).Format(time.RFC3339)).
+		TimeMax(ev.StartParsed.Add(time.Hour).Format(time.RFC3339))
+	page, err := query.Do()
+	if err != nil {
+		return fmt.Errorf("checking for a nearby event %q: %w", ev.Summary, err)
+	}
+	for _, item := range page.Items {
+		if item == nil {
+			return fmt.Errorf("invalid nearby event for %q", ev.Summary)
+		}
 		if strings.EqualFold(item.Summary, ev.Summary) {
-			existingCount++
-			if existingItem == nil {
-				existingItem = item
-			}
+			return fmt.Errorf("a nearby event has the same title %q but its identity differs, check the calendar before adding as new", ev.Summary)
 		}
 	}
-	return existingItem, existingCount
+	if page.NextPageToken != "" {
+		return fmt.Errorf("incomplete nearby event lookup for %q", ev.Summary)
+	}
+	return nil
+}
+
+// A patch preserves reminders, attendees and other calendar-owned fields.
+func patchEvent(srv *calendar.Service, ev *ICSEvent, existing *calendar.Event) (*calendar.Event, error) {
+	if existing.Sequence > ev.Sequence {
+		return nil, fmt.Errorf("event %q has a newer revision on the calendar", ev.Summary)
+	}
+	obj := buildGoogleCalendarEvent(ev)
+	obj.ICalUID = ""
+	call := srv.Events.Patch("primary", existing.Id, obj)
+	if existing.Etag != "" {
+		call.Header().Set("If-Match", existing.Etag)
+	}
+	return call.Do()
 }
 
 func insertNewICSEvent(srv *calendar.Service, ev *ICSEvent) error {
@@ -220,9 +268,7 @@ func saveOrUpdateICSEvent(srv *calendar.Service, ev *ICSEvent, existing *calenda
 	if existing == nil {
 		return insertNewICSEvent(srv, ev)
 	}
-	eventObj := buildGoogleCalendarEvent(ev)
-	eventObj.Id = existing.Id
-	updated, err := srv.Events.Update("primary", existing.Id, eventObj).Do()
+	updated, err := patchEvent(srv, ev, existing)
 	if err != nil {
 		return fmt.Errorf("failed to update event %q: %w", ev.Summary, err)
 	}
@@ -261,6 +307,11 @@ func (s *Service) AddICSDataAsNew(config *cfg_g.Config, icsData []byte) (string,
 	}
 
 	for _, ev := range events {
+		if err := supportedEvent(ev); err != nil {
+			return summary, err
+		}
+	}
+	for _, ev := range events {
 		if err := insertNewICSEvent(srv, ev); err != nil {
 			return summary, err
 		}
@@ -293,20 +344,26 @@ func (s *Service) AddICSDataWithVerification(config *cfg_g.Config, icsData []byt
 	}
 
 	allAlreadyExisted := true
-	anyDuplicates := false
-
-	for _, ev := range events {
-		existingItem, existingCount := findExistingGoogleCalendarEvent(srv, ev)
-		if existingCount > 1 {
-			anyDuplicates = true
+	existing := make([]*calendar.Event, len(events))
+	seen := make(map[string]bool)
+	for i, ev := range events {
+		if seen[ev.UID] {
+			return summary, false, false, false, fmt.Errorf("duplicate event UID %q", ev.UID)
 		}
-		if existingItem == nil {
+		seen[ev.UID] = true
+		item, lookupErr := findExistingGoogleCalendarEvent(srv, ev)
+		if lookupErr != nil {
+			return summary, false, false, false, lookupErr
+		}
+		existing[i] = item
+		if item == nil {
 			allAlreadyExisted = false
 		}
-		if err := saveOrUpdateICSEvent(srv, ev, existingItem); err != nil {
-			return summary, existingItem != nil, false, false, err
+	}
+	for i, ev := range events {
+		if err := saveOrUpdateICSEvent(srv, ev, existing[i]); err != nil {
+			return summary, existing[i] != nil, false, false, err
 		}
 	}
-
-	return summary, allAlreadyExisted, true, !anyDuplicates, nil
+	return summary, allAlreadyExisted, true, true, nil
 }

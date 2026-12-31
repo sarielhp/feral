@@ -19,6 +19,7 @@ import (
 )
 
 var (
+	flagLabelsMerge       bool
 	flagLabelsListExt     bool
 	flagLabelsListNoZero  bool
 	flagLabelsListFull    bool
@@ -162,7 +163,8 @@ func labelsRenameCmd(session *Session) clihelp.Command {
 			{Name: "<old_name>", Description: "The full path of the label to rename.", Complete: CompleteFolderNames},
 			{Name: "<new_name>", Description: "The new full path for the label."},
 		},
-		Args: clihelp.ExactArgs(2),
+		Options: []clihelp.Option{clihelp.Bool(&flagLabelsMerge, "--merge", false, "Merge into an existing Gmail user label.")},
+		Args:    clihelp.ExactArgs(2),
 		Run: func(ctx *clihelp.Context) error {
 			args := ctx.Args
 			newFolder, err := label.ForCreate(args[1])
@@ -177,7 +179,15 @@ func labelsRenameCmd(session *Session) clihelp.Command {
 			if err != nil {
 				return err
 			}
-			if renameErr := client.RenameLabel(oldFolder, newFolder); renameErr != nil {
+			change := client.RenameLabel
+			if flagLabelsMerge && !mailclient.Refuses(client) {
+				merger, ok := client.(mailclient.LabelMerger)
+				if !ok {
+					return fmt.Errorf("label merging is unavailable")
+				}
+				change = merger.MergeLabel
+			}
+			if renameErr := change(oldFolder, newFolder); renameErr != nil {
 				return renameErr
 			}
 			oldName, newName := oldFolder.String(), newFolder.String()
@@ -539,10 +549,20 @@ func exactFolder(client mailclient.LabelReader, name string) (label.Folder, erro
 	if err != nil {
 		return label.Folder{}, err
 	}
+	var matches []string
 	for _, l := range all {
-		if strings.EqualFold(l, name) {
+		if l == name {
 			return label.FromServer(l), nil
 		}
+		if strings.EqualFold(l, name) {
+			matches = append(matches, l)
+		}
+	}
+	if len(matches) == 1 {
+		return label.FromServer(matches[0]), nil
+	}
+	if len(matches) > 1 {
+		return label.Folder{}, fmt.Errorf("ambiguous folder %q: specify one of %q exactly", name, matches)
 	}
 	return label.Folder{}, &mailclient.NotFoundError{Input: name}
 }

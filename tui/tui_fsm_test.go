@@ -137,6 +137,8 @@ type fsmMailbox struct {
 	client   *mailclient.MockMailClient
 	template *mailclient.MockMailClient
 	dir      string
+	// second is another account's backend, for a walk over two.
+	second *fsmSecondAccount
 }
 
 // fresh gives the next program a backend of its own. A command a walk left
@@ -149,7 +151,7 @@ func (b *fsmMailbox) fresh(cfg *cfg_g.Config) *mailclient.MockMailClient {
 		downloaded[folder] = slices.Clone(ids)
 	}
 	b.client = &mailclient.MockMailClient{RawMessages: maps.Clone(t.RawMessages), DownloadedIDs: downloaded,
-		Labels: slices.Clone(t.Labels), LabelItems: slices.Clone(t.LabelItems), Cfg: cfg}
+		Labels: slices.Clone(t.Labels), LabelItems: slices.Clone(t.LabelItems), Cfg: cfg, InboxFolderVal: "INBOX"}
 	return b.client
 }
 
@@ -181,7 +183,7 @@ var fsmUnsubscribeHeaders = []string{
 func newFSMMailbox(t *testing.T) *fsmMailbox {
 	t.Helper()
 	dir := t.TempDir()
-	account := cachedir.At(dir)
+	account := cachedir.ForAccount(dir, fsmAccount)
 	folders := map[string][]int{"INBOX": nil, "Archive/2025/Q1": nil, "Projects/Alpha": nil, "Spam": nil}
 	raws := map[email.ID][]byte{}
 	for i := 0; i < 40; i++ {
@@ -247,10 +249,24 @@ type fsmDriver struct {
 	trail []string
 	seen  map[string][]string // problem -> the first trail that showed it
 	msgs  int                 // messages delivered for the current key
+	// late holds some answers back until after a later key, as a slow server
+	// does; nil delivers each at once. held are the answers waiting.
+	late       *rand.Rand
+	held       []tea.Msg
+	inSequence bool
+	// keys is what the walk presses, fsmKeys unless set; restart begins a new
+	// program after that many keys, so a walk returns to where it can act.
+	keys    []string
+	restart int
+	// What a two-account walk did: the messages changed on each server, of
+	// which counted by the current program, and the answers delivered late.
+	changes     [2]int
+	counted     [2]int
+	lateAnswers int
 }
 
 func newFSMDriver(t *testing.T, box *fsmMailbox) *fsmDriver {
-	d := &fsmDriver{t: t, box: box, seen: map[string][]string{}}
+	d := &fsmDriver{t: t, box: box, seen: map[string][]string{}, keys: fsmKeys}
 	d.reset()
 	return d
 }
@@ -260,23 +276,30 @@ func (d *fsmDriver) reset() {
 	cfgDir := d.t.TempDir()
 	cfg := &cfg_g.Config{
 		Paths:        cfg_g.Paths{CacheRoot: d.box.dir, ConfigDir: cfgDir},
-		AccountCache: cachedir.At(d.box.dir),
+		AccountCache: cachedir.ForAccount(d.box.dir, fsmAccount),
 		Prefs:        cfg_g.Prefs{Browser: "/nonexistent/browser", Editor: "/nonexistent/editor"},
 		// A writable type: the mock accepts every change, and a screen
 		// that asks before changing (send later) must be reachably open,
 		// which an imap account -- read-only by construction -- refuses.
-		Accounts: []cfg_acc.AccountConfig{{Name: "fsm", Type: "gmail", Username: "s1@fsm.example"}},
+		Accounts: []cfg_acc.AccountConfig{{Name: fsmAccount, Type: "gmail", Username: "s1@fsm.example"}},
 	}
 	client := d.box.fresh(cfg)
 	// The folders resolve, so archive, delete and their undo (z) act on the
 	// mock instead of failing before they start.
-	d.m = newTuiModel(client, "INBOX", &Backend{Folders: stubFolders{
-		ArchiveFn: fixedFolder("Archive"), TrashFn: fixedFolder("Trash"), SpamFn: fixedFolder("Spam")}})
+	backend := &Backend{Folders: stubFolders{
+		ArchiveFn: fixedFolder("Archive"), TrashFn: fixedFolder("Trash"), SpamFn: fixedFolder("Spam")}}
+	folder := "INBOX"
+	if d.box.second != nil {
+		folder = UnifiedInboxFolder
+		backend.Clients = d.box.second.join(cfg, client)
+	}
+	d.held, d.counted = nil, [2]int{}
+	d.m = newTuiModel(client, folder, backend)
 	d.m.width, d.m.height = 120, 40
 	d.trail = nil
 	d.deliver(tea.WindowSizeMsg{Width: 120, Height: 40})
 	d.run(d.m.Init(), 0)
-	d.run(d.m.loadEmailsCmd("INBOX"), 0)
+	d.run(d.m.loadEmailsCmd(folder), 0)
 }
 
 // press sends one key, delivers what follows from it, and checks the state.
@@ -290,6 +313,7 @@ func (d *fsmDriver) press(key string) {
 	d.trail = append(d.trail, key)
 	d.msgs = 0
 	d.deliver(fsmKey(key))
+	d.releaseHeld()
 }
 
 // click sends a mouse event at a random cell: a left click (press and
@@ -350,22 +374,51 @@ func (d *fsmDriver) safely(f func() (tea.Model, tea.Cmd)) (model tea.Model, cmd 
 	return f()
 }
 
+// record notes a problem with the keys that first led to it.
+func (d *fsmDriver) record(problem string, detail ...string) {
+	if _, ok := d.seen[problem]; !ok {
+		d.seen[problem] = append(append([]string(nil), d.trail...), detail...)
+	}
+}
+
+// commandPanic stands for the message of a command that panicked.
+type commandPanic struct {
+	value any
+	stack string
+}
+
+func commandName(cmd tea.Cmd) string {
+	return runtime.FuncForPC(reflect.ValueOf(cmd).Pointer()).Name()
+}
+
+// fsmCommandWait is how long the walk waits for a non-timer command: as long
+// as a busy machine may need, since a dropped answer is a transition not walked.
+const fsmCommandWait = 10 * time.Second
+
 // run executes a command and delivers its message; a batch or sequence is
-// unpacked. A command still running after a moment -- a tick, a timer -- is
-// left behind: its message would arrive after the next key anyway.
+// unpacked. A command that panics or never answers is a problem.
 func (d *fsmDriver) run(cmd tea.Cmd, depth int) {
-	if cmd == nil || depth > 6 || d.m.done {
+	if cmd == nil || depth > 6 || d.m.done || isTick(cmd) {
 		return
 	}
 	done := make(chan tea.Msg, 1)
 	go func() {
-		defer func() { _ = recover() }()
+		defer func() {
+			if r := recover(); r != nil {
+				done <- commandPanic{value: r, stack: string(debug.Stack())}
+			}
+		}()
 		done <- cmd()
 	}()
 	var message tea.Msg
 	select {
 	case message = <-done:
-	case <-time.After(150 * time.Millisecond):
+	case <-time.After(fsmCommandWait):
+		d.record("a command never answered: " + commandName(cmd))
+		return
+	}
+	if p, ok := message.(commandPanic); ok {
+		d.record(fmt.Sprintf("panic in a command: %v", p.value), p.stack)
 		return
 	}
 	if message == nil {
@@ -378,10 +431,17 @@ func (d *fsmDriver) run(cmd tea.Cmd, depth int) {
 		return
 	}
 	if v := reflect.ValueOf(message); v.Kind() == reflect.Slice && v.Type().Elem() == reflect.TypeOf(tea.Cmd(nil)) {
-		for i := 0; i < v.Len(); i++ { // tea.Sequence's unexported message
+		// tea.Sequence's unexported message: each waits for the one before.
+		defer func(was bool) { d.inSequence = was }(d.inSequence)
+		d.inSequence = true
+		for i := 0; i < v.Len(); i++ {
 			c, _ := v.Index(i).Interface().(tea.Cmd)
 			d.run(c, depth+1)
 		}
+		return
+	}
+	if d.late != nil && !d.inSequence && d.late.IntN(3) == 0 {
+		d.held = append(d.held, message)
 		return
 	}
 	d.deliver(message)
@@ -462,17 +522,8 @@ func sortedFSMTargets() []screen {
 	return targets
 }
 
-// Every screen in the table is reached by its keys, so the table -- and the
-// random walks that start from it -- describe the program as it is.
-func TestFSM_EveryScreenReachable(t *testing.T) {
-	fsmIsolate(t)
-	targets := sortedFSMTargets()
-	type outcome struct {
-		target screen
-		path   []string
-		got    screen
-	}
-	outcomes := make([]outcome, len(targets))
+// runFSMTargets invokes fn for each target across a bounded worker pool.
+func runFSMTargets(targets []screen, fn func(idx int, target screen)) {
 	workers := min(runtime.NumCPU(), len(targets))
 	jobs := make(chan int, len(targets))
 	for i := range targets {
@@ -485,17 +536,32 @@ func TestFSM_EveryScreenReachable(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				target := targets[idx]
-				path := fsmPaths[target]
-				d := newFSMDriver(t, newFSMMailbox(t))
-				for _, k := range path {
-					d.press(k)
-				}
-				outcomes[idx] = outcome{target: target, path: path, got: d.m.keyScreen()}
+				fn(idx, targets[idx])
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// Every screen in the table is reached by its keys, so the table -- and the
+// random walks that start from it -- describe the program as it is.
+func TestFSM_EveryScreenReachable(t *testing.T) {
+	fsmIsolate(t)
+	targets := sortedFSMTargets()
+	type outcome struct {
+		target screen
+		path   []string
+		got    screen
+	}
+	outcomes := make([]outcome, len(targets))
+	runFSMTargets(targets, func(idx int, target screen) {
+		path := fsmPaths[target]
+		d := newFSMDriver(t, newFSMMailbox(t))
+		for _, k := range path {
+			d.press(k)
+		}
+		outcomes[idx] = outcome{target: target, path: path, got: d.m.keyScreen()}
+	})
 	for _, o := range outcomes {
 		if o.got != o.target {
 			t.Errorf("%s: keys %q reached %s", o.target, o.path, o.got)
@@ -507,9 +573,16 @@ func TestFSM_EveryScreenReachable(t *testing.T) {
 // be in, and nothing panics.
 func TestFSM_RandomWalkFromEveryScreen(t *testing.T) {
 	fsmIsolate(t)
-	steps := 150
+	walkFromEveryScreen(t, 150, func(*rand.Rand) *fsmDriver { return newFSMDriver(t, newFSMMailbox(t)) })
+}
+
+// walkFromEveryScreen presses steps random keys from each screen in turn, each
+// on a driver of its own, and fails on every problem the walks met.
+func walkFromEveryScreen(t *testing.T, defaultSteps int, newDriver func(*rand.Rand) *fsmDriver) {
+	t.Helper()
+	steps := defaultSteps
 	if n, err := fmt.Sscan(testenv.Getenv(t, "FERAL_FSM_STEPS"), &steps); n != 1 || err != nil {
-		steps = 150
+		steps = defaultSteps
 	}
 	seed := uint64(time.Now().UnixNano())
 	if n, _ := fmt.Sscan(testenv.Getenv(t, "FERAL_FSM_SEED"), &seed); n == 1 {
@@ -536,20 +609,21 @@ func TestFSM_RandomWalkFromEveryScreen(t *testing.T) {
 				target := targets[idx]
 				path := fsmPaths[target]
 				rng := rand.New(rand.NewPCG(seed^uint64(idx+1), (seed>>1)^uint64(idx+1)*0x9e3779b97f4a7c15))
-				d := newFSMDriver(t, newFSMMailbox(t))
+				d := newDriver(rng)
 				for _, k := range path {
 					d.press(k)
 				}
 				localVisited := map[screen]int{}
 				for i := 0; i < steps; i++ {
-					if d.m.done {
+					if d.m.done || (d.restart > 0 && i%d.restart == d.restart-1) {
 						d.reset()
 					}
 					if rng.IntN(8) == 0 {
 						d.click(rng)
 					} else {
-						d.press(fsmKeys[rng.IntN(len(fsmKeys))])
+						d.press(d.keys[rng.IntN(len(d.keys))])
 					}
+					d.checkAccounts()
 					localVisited[d.m.keyScreen()]++
 				}
 				results[idx] = walkResult{visited: localVisited, seen: d.seen}

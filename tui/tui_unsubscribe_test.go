@@ -92,15 +92,23 @@ func TestUnsubscribeKeyAsksThenPosts(t *testing.T) {
 	}
 }
 
-func TestUnsubscribeKeyCancels(t *testing.T) {
-	for _, key := range []string{"n", "esc"} {
+// checkUnsubscribeKeys presses each key on a fresh unsubscribe dialog and
+// checks whether the dialog stayed open with nothing sent or posted.
+func checkUnsubscribeKeys(t *testing.T, keys []string, wantOpen bool) {
+	t.Helper()
+	for _, k := range keys {
 		m, client, posted := unsubModel(t, unsubOneClick)
 		m = unsubPress(t, m, "X")
-		m = unsubPress(t, m, key)
-		if m.unsubDialog != nil || len(*posted) != 0 || len(client.SentRawEmails) != 0 {
-			t.Errorf("%s: dialog %v, posted %q, sent %d", key, m.unsubDialog != nil, *posted, len(client.SentRawEmails))
+		m = unsubPress(t, m, k)
+		open := m.unsubDialog != nil
+		if open != wantOpen || len(*posted) != 0 || len(client.SentRawEmails) != 0 {
+			t.Errorf("%s: open %v (want %v), posted %q, sent %d", k, open, wantOpen, *posted, len(client.SentRawEmails))
 		}
 	}
+}
+
+func TestUnsubscribeKeyCancels(t *testing.T) {
+	checkUnsubscribeKeys(t, []string{"n", "esc"}, false)
 }
 
 // Read-only shows the plan and reports it on y; nothing is sent or logged.

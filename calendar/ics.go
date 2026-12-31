@@ -8,6 +8,7 @@ import (
 	"mime/quotedprintable"
 	"net/mail"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +50,8 @@ type ICSEvent struct {
 	RDates         []string
 	ExDates        []string
 	RecurrenceID   string
+	Sequence       int64
+	Stamp          time.Time
 	ConferenceURL  string
 }
 
@@ -114,6 +117,9 @@ func parseICSStartTime(startProp *ical.Prop, ev *ICSEvent, defaultCalTz string) 
 	startTz := startProp.Params.Get("TZID")
 	if startTz == "" {
 		startTz = defaultCalTz
+		if startTz == "" {
+			startTz = DetectSystemTimeZone()
+		}
 	}
 	rawTz := cleanTZID(startTz)
 	if resolved := ResolveTimeZone(rawTz); resolved != "" {
@@ -211,7 +217,16 @@ func parseICSEventTimes(child *ical.Component, ev *ICSEvent, defaultCalTz string
 	if ev.StartTimeZone == "" {
 		ev.StartTimeZone = DetectSystemTimeZone()
 	}
-	parseICSEndTime(child.Props.Get(ical.PropDateTimeEnd), ev)
+	end := child.Props.Get(ical.PropDateTimeEnd)
+	parseICSEndTime(end, ev)
+	if prop := child.Props.Get(ical.PropDuration); end == nil && prop != nil {
+		dur, err := prop.Duration()
+		if err != nil || dur <= 0 {
+			ev.StartParsed = time.Time{}
+			return
+		}
+		ev.EndParsed = ev.StartParsed.Add(dur)
+	}
 }
 
 func parseICSConferenceURL(child *ical.Component, location string) (string, string) {
@@ -275,6 +290,13 @@ func parseICSRecurrence(child *ical.Component, ev *ICSEvent) {
 // .ics attachment could manipulate the terminal through its property values.
 func parseSingleICSEvent(child *ical.Component, defaultCalTz string) *ICSEvent {
 	ev := &ICSEvent{}
+	if seq := child.Props.Get(ical.PropSequence); seq != nil {
+		ev.Sequence, _ = strconv.ParseInt(seq.Value, 10, 32)
+	}
+	if stamp := child.Props.Get(ical.PropDateTimeStamp); stamp != nil {
+		ev.Stamp, _ = stamp.DateTime(time.UTC)
+	}
+
 	if prop := child.Props.Get(ical.PropUID); prop != nil {
 		ev.UID = prop.Value
 	}
@@ -367,6 +389,9 @@ func ParseAllICSEvents(icsContent string) ([]*ICSEvent, error) {
 			continue
 		}
 		if ev := parseSingleICSEvent(child, defaultCalTz); ev != nil {
+			if method := cal.Props.Get(ical.PropMethod); method != nil && strings.EqualFold(method.Value, "CANCEL") {
+				ev.Status = "CANCELLED"
+			}
 			events = append(events, ev)
 		}
 	}

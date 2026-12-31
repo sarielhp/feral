@@ -63,6 +63,7 @@ func (m *tuiModel) getTaggedIDs() []email.ID {
 }
 
 func (m *tuiModel) toggleTag(id email.ID) {
+	id = m.scopedSelection(id)
 	if id == "" {
 		return
 	}
@@ -94,9 +95,20 @@ func (m *tuiModel) tagAllVisible() (tea.Model, tea.Cmd) {
 		m.taggedIDs = make(map[email.ID]bool)
 	}
 	for _, em := range m.emails {
-		m.taggedIDs[em.ID] = true
+		m.taggedIDs[m.rowKey(em)] = true
 	}
 	return m, nil
+}
+
+// setCurrentFolder names the folder on screen: the one place that does. Tags
+// end with the folder they were made in, because a bulk action takes its
+// source from the folder on screen: kept, messages tagged in the inbox were
+// "archived" out of the folder opened next.
+func (m *tuiModel) setCurrentFolder(folder string) {
+	if folder != m.currentF {
+		m.taggedIDs = nil
+	}
+	m.currentF = folder
 }
 
 func (m *tuiModel) clearTags() (tea.Model, tea.Cmd) {
@@ -117,7 +129,7 @@ func (m *tuiModel) tagByPattern(pattern string) {
 		if strings.Contains(strings.ToLower(em.Subject), lower) ||
 			strings.Contains(strings.ToLower(em.FromRaw), lower) ||
 			strings.Contains(strings.ToLower(em.FromEmail), lower) {
-			m.taggedIDs[em.ID] = true
+			m.taggedIDs[m.rowKey(em)] = true
 		}
 	}
 }
@@ -132,6 +144,9 @@ func (m *tuiModel) kTagPattern(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *tuiModel) kTagPrefix(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.inTagPrefix = false
 	s := k.String()
+	if m.countTagged() == 0 && len(s) == 1 && strings.ContainsRune("EdsamMSvx", rune(s[0])) {
+		return m, m.showNotice("Tag messages with t first, then ;" + s)
+	}
 	switch s {
 	case "E":
 		return m.bulkArchiveTagged()
@@ -240,12 +255,6 @@ func (m *tuiModel) bulkMarkReadTagged(read bool) (tea.Model, tea.Cmd) {
 		return m, m.showReadOnlyWould(verb, len(ids), "")
 	}
 	for _, id := range ids {
-		for i := range m.emails {
-			if m.emails[i].ID == id {
-				m.emails[i].IsRead = read
-				break
-			}
-		}
 		m.noteRead(id, read)
 	}
 	plan := m.planAction(ids, m.currentF)
@@ -272,6 +281,8 @@ func (m *tuiModel) promptBulkMoveToFolder() (tea.Model, tea.Cmd) {
 	m.treeOpen = true
 	m.folderSearch = ""
 	m.inFolderSearch = false
+	m.buildEntries()
+	m.focusFolderEntry(m.currentF)
 	return m, nil
 }
 
@@ -348,9 +359,15 @@ func (m *tuiModel) handleBulkDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if verb != "" {
 		// The action is over for every id it attempted, accepted or
 		// refused: no pending mark survives it.
+		if len(attempted) == 0 {
+			attempted = ids
+		}
 		m.clearPending(attempted)
-		m.clearPending(ids)
-		m.dropFromSavedSet(ids)
+		if len(attempted) > 0 {
+			if owner, _ := splitScope(attempted[0]); owner == "" {
+				m.dropFromSavedSet(ids)
+			}
+		}
 		m.saveStatus = fmt.Sprintf("%s %d message(s)%s", verb, len(ids), suffix) +
 			m.recordUndo(undoEntry{verb: undoVerb, batches: undo})
 	}
@@ -358,6 +375,9 @@ func (m *tuiModel) handleBulkDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if err != nil {
 		m.err = fmt.Errorf("bulk action failed: %w", err)
 		m.showError = true
+	}
+	if verb != "" && len(ids) > 0 {
+		return m, m.withFolderRefresh(nil)
 	}
 	return m, nil
 }

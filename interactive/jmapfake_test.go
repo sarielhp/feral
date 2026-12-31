@@ -3,8 +3,10 @@ package interactive
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -50,15 +52,27 @@ type mailboxMove struct {
 // Email/set that changes a mailbox, so a test can say which server was asked
 // to move which message.
 type fakeJMAP struct {
-	t        *testing.T
-	srv      *httptest.Server
-	user     string
-	mailbox  map[string]string // mailbox id -> name
-	mu       sync.Mutex
-	messages map[string]fakeMessage
-	in       map[string]map[string]bool // message id -> mailbox ids
-	moves    []mailboxMove
-	unknown  []string
+	t         *testing.T
+	srv       *httptest.Server
+	user      string
+	mailbox   map[string]string // mailbox id -> name
+	parents   map[string]any    // mailbox id -> parent id, or nil
+	mu        sync.Mutex
+	messages  map[string]fakeMessage
+	in        map[string]map[string]bool // message id -> mailbox ids
+	moves     []mailboxMove
+	unknown   []string
+	raws      map[string]string // message or uploaded blob id -> its text, where raw() is not it
+	diskPaths map[string]string // message id -> read-only source file served lazily as its blob
+	fault     func(method string) (status int, body string)
+	changes   []string // every method call that asked for a change, in order
+}
+
+// SetFault installs a hook that can answer a method call with a failure status.
+func (f *fakeJMAP) SetFault(fn func(method string) (status int, body string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fault = fn
 }
 
 // fakeMailboxes are every fake account's mailboxes, by id: the inbox, and the
@@ -71,19 +85,25 @@ var fakeMailboxes = map[string]string{
 // newFakeJMAP starts a server whose Inbox holds msgs; it stops with t.
 func newFakeJMAP(t *testing.T, user string, msgs ...fakeMessage) *fakeJMAP {
 	t.Helper()
-	f := &fakeJMAP{t: t, user: user, mailbox: fakeMailboxes,
+	f := &fakeJMAP{t: t, user: user, mailbox: maps.Clone(fakeMailboxes), parents: map[string]any{}, raws: map[string]string{},
 		messages: map[string]fakeMessage{}, in: map[string]map[string]bool{}}
 	for _, m := range msgs {
 		f.messages[m.id] = m
 		f.in[m.id] = map[string]bool{"mb-inbox": true}
 	}
+	f.serve(t)
+	return f
+}
+
+// serve starts the server; it stops with t.
+func (f *fakeJMAP) serve(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /session", f.session)
 	mux.HandleFunc("POST /api", f.api)
 	mux.HandleFunc("GET /download/{account}/{blob}/{name}", f.download)
+	mux.HandleFunc("POST /upload/{account}", f.upload)
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
-	return f
 }
 
 // account is the config.json entry that points feral at this server.
@@ -103,13 +123,13 @@ func (f *fakeJMAP) session(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{
 		"capabilities": map[string]any{
 			"urn:ietf:params:jmap:core": map[string]any{"maxSizeUpload": 50000000, "maxObjectsInGet": 500, "maxObjectsInSet": 500},
-			"urn:ietf:params:jmap:mail": map[string]any{},
+			"urn:ietf:params:jmap:mail": map[string]any{}, "urn:ietf:params:jmap:submission": map[string]any{},
 		},
 		"accounts": map[string]any{"acc1": map[string]any{
 			"name": f.user, "isPersonal": true,
-			"accountCapabilities": map[string]any{"urn:ietf:params:jmap:mail": map[string]any{}},
+			"accountCapabilities": map[string]any{"urn:ietf:params:jmap:mail": map[string]any{}, "urn:ietf:params:jmap:submission": map[string]any{}},
 		}},
-		"primaryAccounts": map[string]any{"urn:ietf:params:jmap:mail": "acc1"},
+		"primaryAccounts": map[string]any{"urn:ietf:params:jmap:mail": "acc1", "urn:ietf:params:jmap:submission": "acc1"},
 		"username":        f.user,
 		"apiUrl":          f.srv.URL + "/api",
 		"downloadUrl":     f.srv.URL + "/download/{accountId}/{blobId}/{name}?type={type}",
@@ -135,6 +155,15 @@ func (f *fakeJMAP) api(w http.ResponseWriter, r *http.Request) {
 		var name, callID string
 		_ = json.Unmarshal(call[0], &name)
 		_ = json.Unmarshal(call[2], &callID)
+		if f.fault != nil {
+			status, body := f.fault(name)
+			if status > 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(body))
+				return
+			}
+		}
 		method, args := f.call(name, call[1])
 		responses = append(responses, []any{method, args, callID})
 	}
@@ -150,10 +179,31 @@ func (f *fakeJMAP) call(name string, raw json.RawMessage) (string, any) {
 			InMailbox string `json:"inMailbox"`
 		} `json:"filter"`
 		Update  map[string]map[string]any `json:"update"`
+		Create  map[string]map[string]any `json:"create"`
+		Emails  map[string]map[string]any `json:"emails"`
 		Destroy []string                  `json:"destroy"`
 	}
 	_ = json.Unmarshal(raw, &args)
+	if strings.HasSuffix(name, "/set") || strings.HasSuffix(name, "/import") {
+		f.changes = append(f.changes, name)
+	}
 	switch name {
+	case "Mailbox/set":
+		answer := f.create(name, args.Create, nil)
+		answer["updated"] = f.updateMailboxes(args.Update)
+		for _, id := range args.Destroy {
+			delete(f.mailbox, id)
+			delete(f.parents, id)
+		}
+		answer["destroyed"] = args.Destroy
+		return name, answer
+	case "Email/import", "EmailSubmission/set":
+		return name, f.create(name, args.Create, args.Emails)
+	case "Identity/get":
+		return name, map[string]any{"accountId": "acc1", "state": "i1", "notFound": []string{},
+			"list": fakeIdentities(f.user, "as@example.com", "me@other.example")}
+	case "Thread/get":
+		return name, f.threads(args.IDs)
 	case "Mailbox/get":
 		return name, map[string]any{"accountId": "acc1", "state": "m1", "list": f.mailboxList(), "notFound": []string{}}
 	case "Email/query":
@@ -162,10 +212,29 @@ func (f *fakeJMAP) call(name string, raw json.RawMessage) (string, any) {
 	case "Email/get":
 		return name, f.get(args.IDs)
 	case "Email/set":
-		return name, f.set(args.Update, args.Destroy)
+		answer := f.set(args.Update, args.Destroy)
+		answer["created"] = f.create(name, args.Create, nil)["created"]
+		return name, answer
 	}
 	f.unknown = append(f.unknown, name)
 	return "error", map[string]any{"type": "unknownMethod"}
+}
+
+// fakeRole is a mailbox's role; one a client created has none.
+func fakeRole(id string) any {
+	if name, ok := fakeMailboxes[id]; ok {
+		return strings.ToLower(name)
+	}
+	return nil
+}
+
+// fakeIdentities are the addresses the account may send from.
+func fakeIdentities(addresses ...string) []any {
+	var list []any
+	for _, a := range addresses {
+		list = append(list, map[string]any{"id": "id-" + a, "name": "Me", "email": a})
+	}
+	return list
 }
 
 func (f *fakeJMAP) mailboxList() []any {
@@ -178,7 +247,7 @@ func (f *fakeJMAP) mailboxList() []any {
 			}
 		}
 		list = append(list, map[string]any{
-			"id": id, "name": name, "parentId": nil, "role": strings.ToLower(name),
+			"id": id, "name": name, "parentId": f.parents[id], "role": fakeRole(id),
 			"totalEmails": total, "unreadEmails": total, "isSubscribed": true,
 		})
 	}
@@ -217,6 +286,23 @@ func (f *fakeJMAP) get(ids []string) map[string]any {
 	return map[string]any{"accountId": "acc1", "state": "e1", "list": list, "notFound": notFound}
 }
 
+// mailboxPatch is patch with a replacement of all the message's mailboxes
+// spelled as the additions to and removals from in that it amounts to.
+func (f *fakeJMAP) mailboxPatch(patch map[string]any, in map[string]bool) map[string]any {
+	whole, ok := patch["mailboxIds"].(map[string]any)
+	if !ok {
+		return patch
+	}
+	out := map[string]any{}
+	for mb := range in {
+		out["mailboxIds/"+mb] = nil
+	}
+	for mb := range whole {
+		out["mailboxIds/"+mb] = true
+	}
+	return out
+}
+
 // set applies and records mailbox changes and destroys. A message this server
 // does not hold is refused as notFound, as a real server would.
 func (f *fakeJMAP) set(update map[string]map[string]any, destroy []string) map[string]any {
@@ -228,6 +314,7 @@ func (f *fakeJMAP) set(update map[string]map[string]any, destroy []string) map[s
 			continue
 		}
 		mv := mailboxMove{id: id}
+		patch = f.mailboxPatch(patch, in)
 		for key, val := range patch {
 			mb, isMailbox := strings.CutPrefix(key, "mailboxIds/")
 			if !isMailbox {
@@ -264,12 +351,27 @@ func (f *fakeJMAP) download(w http.ResponseWriter, r *http.Request) {
 	id, ok := strings.CutPrefix(path.Clean(r.PathValue("blob")), "blob-")
 	f.mu.Lock()
 	m, known := f.messages[id]
+	raw, hasRaw := f.raws[id]
+	diskPath := f.diskPaths[id]
 	f.mu.Unlock()
 	if !ok || !known {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "message/rfc822")
+	if hasRaw {
+		_, _ = fmt.Fprint(w, raw)
+		return
+	}
+	if diskPath != "" {
+		data, readErr := os.ReadFile(diskPath)
+		if readErr != nil {
+			http.Error(w, readErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(data)
+		return
+	}
 	_, _ = fmt.Fprint(w, m.raw(f.user))
 }
 

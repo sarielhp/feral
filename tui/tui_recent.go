@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/sarielhp/feral/cache"
+	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/tui/render"
@@ -104,12 +105,12 @@ func (m *tuiModel) reopenFolder(folder string) (tea.Model, tea.Cmd) {
 	m.endDetailFilter()
 	m.rememberPosition()
 	m.recordVisit(m.currentF, folder)
-	m.currentF = folder
+	m.setCurrentFolder(folder)
 	m.resetDetachedState()
 	// The selection belongs to the folder being left. Kept, the cache load
 	// took the switch for a reload of the same folder, found no such message,
 	// and kept the old row number -- an unrelated message in the new folder.
-	m.selectedID = ""
+	m.clearFolderRows()
 	m.closeTree()
 	m.inFolderSearch = false
 	m.folderSearch = ""
@@ -126,6 +127,27 @@ func (m *tuiModel) reopenFolder(folder string) (tea.Model, tea.Cmd) {
 // openRecentFolders shows the account's recently opened folders, newest
 // first. The folder on screen is left out, so the first row is the folder
 // before it and Enter goes back there.
+// recentFoldersFor lists the recent folders other than the current one,
+// folding two spellings of one folder by the index key so the picker never
+// lists a folder twice.
+func recentFoldersFor(folders []string, current string) []string {
+	currentKey := ""
+	if current != "" {
+		currentKey = folderindex.Key(current)
+	}
+	out := make([]string, 0, len(folders))
+	seen := make(map[string]bool, len(folders))
+	for _, folder := range folders {
+		key := folderindex.Key(folder)
+		if key == currentKey || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, folder)
+	}
+	return out
+}
+
 func (m *tuiModel) openRecentFolders() (tea.Model, tea.Cmd) {
 	if m.client == nil || m.client.Config() == nil || m.client.Config().AccountCache.IsZero() {
 		m.err = fmt.Errorf("no account cache to read recent folders from")
@@ -138,7 +160,7 @@ func (m *tuiModel) openRecentFolders() (tea.Model, tea.Cmd) {
 		m.showError = true
 		return m, nil
 	}
-	m.recentFolders = slices.DeleteFunc(folders, func(f string) bool { return f == m.currentF })
+	m.recentFolders = recentFoldersFor(folders, m.currentF)
 	m.recentCursor = 0
 	m.recentOpen = true
 	m.closeTree()
@@ -220,7 +242,7 @@ func renderRecentFolders(m *tuiModel) string {
 		Render(strings.Join(lines, "\n"))
 	return lipgloss.NewStyle().
 		Width(m.width).
-		Height(max(10, m.height)).
+		Height(max(10, m.height-m.errorBannerRows())).
 		Align(lipgloss.Center, lipgloss.Center).
 		Render(dialog)
 }

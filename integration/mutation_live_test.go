@@ -60,7 +60,7 @@ func mutationClient(t *testing.T) (mailclient.MailClient, string) {
 func mutationClientAccount(t *testing.T) (mailclient.MailClient, cfg_acc.AccountConfig) {
 	t.Helper()
 
-	if testenv.Getenv(t, mutateEnvVar) == "" {
+	if testenv.Getenv(t, mutateEnvVar) != "1" {
 		t.Skipf("mutating tests are opt-in; set %s=1 to run them", mutateEnvVar)
 	}
 	name := testenv.Getenv(t, mutateAcctVar)

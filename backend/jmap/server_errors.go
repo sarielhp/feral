@@ -116,3 +116,40 @@ func queryResponseIDs(resp *jmap.Response) ([]jmap.ID, error) {
 	// Unreachable: methodOutcomeError found a QueryResponse above.
 	return nil, fmt.Errorf("email/query: the server sent no response")
 }
+
+// A missing acknowledgement is a failure too. Updated values may be null
+// under JMAP, so use key presence and normalize omissions for all callers.
+func checkedEmailSet(resp *jmap.Response, updated, destroyed []jmap.ID) error {
+	if err := setOutcomeError(resp); err != nil {
+		return err
+	}
+	for _, inv := range resp.Responses {
+		r, ok := inv.Args.(*email.SetResponse)
+		if !ok {
+			continue
+		}
+		r.NotUpdated = unconfirmedIDs(updated, r.Updated, r.NotUpdated)
+		gone := make(map[jmap.ID]*email.Email, len(r.Destroyed))
+		for _, id := range r.Destroyed {
+			gone[id] = nil
+		}
+		r.NotDestroyed = unconfirmedIDs(destroyed, gone, r.NotDestroyed)
+	}
+	return nil
+}
+
+func unconfirmedIDs(ids []jmap.ID, accepted map[jmap.ID]*email.Email, refused map[jmap.ID]*jmap.SetError) map[jmap.ID]*jmap.SetError {
+	missing := "server did not confirm the requested change"
+	for _, id := range ids {
+		_, confirmed := accepted[id]
+		_, rejected := refused[id]
+		if (confirmed && !rejected) || refused[id] != nil {
+			continue
+		}
+		if refused == nil {
+			refused = make(map[jmap.ID]*jmap.SetError)
+		}
+		refused[id] = &jmap.SetError{Type: "unconfirmed", Description: &missing}
+	}
+	return refused
+}

@@ -16,18 +16,28 @@ import (
 
 const gmailBatchLimit = 1000
 
-func batchModifyChunked(srv *gmailapi.Service, ids []string, addLabels, removeLabels []string) error {
+// inBatches calls change with ids, at most gmailBatchLimit at a time. When a
+// later batch fails, the earlier ones have been applied: the error names the
+// messages that were not, so the caller records those that were. It used to
+// be the bare error, which every caller reads as "nothing changed".
+func inBatches(ids []string, change func(batch []string) error) error {
 	for i := 0; i < len(ids); i += gmailBatchLimit {
-		req := &gmailapi.BatchModifyMessagesRequest{
-			Ids:            ids[i:min(i+gmailBatchLimit, len(ids))],
-			AddLabelIds:    addLabels,
-			RemoveLabelIds: removeLabels,
+		err := change(ids[i:min(i+gmailBatchLimit, len(ids))])
+		if err != nil && i > 0 {
+			return &mailclient.PartialMoveError{Failed: email.IDs(ids[i:]), Err: err, What: "changed"}
 		}
-		if err := srv.Users.Messages.BatchModify("me", req).Do(); err != nil {
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func batchModifyChunked(srv *gmailapi.Service, ids []string, addLabels, removeLabels []string) error {
+	return inBatches(ids, func(batch []string) error {
+		req := &gmailapi.BatchModifyMessagesRequest{Ids: batch, AddLabelIds: addLabels, RemoveLabelIds: removeLabels}
+		return srv.Users.Messages.BatchModify("me", req).Do()
+	})
 }
 
 // modifyMessages changes the labels of ids. A single message goes through
@@ -51,15 +61,9 @@ func modifyMessages(srv *gmailapi.Service, ids []string, addLabels, removeLabels
 }
 
 func batchDeleteChunked(srv *gmailapi.Service, ids []string) error {
-	for i := 0; i < len(ids); i += gmailBatchLimit {
-		req := &gmailapi.BatchDeleteMessagesRequest{
-			Ids: ids[i:min(i+gmailBatchLimit, len(ids))],
-		}
-		if err := srv.Users.Messages.BatchDelete("me", req).Do(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return inBatches(ids, func(batch []string) error {
+		return srv.Users.Messages.BatchDelete("me", &gmailapi.BatchDeleteMessagesRequest{Ids: batch}).Do()
+	})
 }
 
 // setReadGmailREST adds or removes Gmail's UNREAD label. BatchModify accepts at
@@ -84,9 +88,8 @@ func setReadGmailREST(rep report.Reporter, config *Config, messageIDs []email.ID
 
 // setFlaggedGmail adds or removes Gmail's STARRED label, the flag. It
 // rides the same batchModify as the read flag above, chunked at the
-// same limit, so a faulted chunk fails the call whole: batchModify
-// cannot say which of its messages it refused, and this backend does
-// not guess per-message outcomes it cannot observe.
+// same limit. batchModify cannot say which of a batch's messages it
+// refused, so a failed batch counts as refused whole (inBatches).
 func setFlaggedGmail(srv *gmailapi.Service, messageIDs []email.ID, flagged bool) error {
 	var add, remove []string
 	if flagged {

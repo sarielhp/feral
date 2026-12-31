@@ -3,10 +3,12 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/outbox"
 	"github.com/sarielhp/feral/when"
@@ -35,7 +37,28 @@ func (m *tuiModel) beginSendLater() (tea.Model, tea.Cmd) {
 	m.inSendLaterPrompt = true
 	m.sendLaterQuery = ""
 	m.sendLaterErr = ""
+	// The prompt is this send's confirmation: an empty subject is filled as y
+	// fills it, and the prompt shows it (sendLaterSubjectNote).
+	if strings.TrimSpace(m.compose.Subject) == "" {
+		return m, m.autoSubject()
+	}
 	return m, nil
+}
+
+// sendLaterSubjectNote is what the prompt says of a message whose subject the
+// user has not read, or that would go out with something missing.
+func sendLaterSubjectNote(c *composeState) string {
+	if c == nil {
+		return ""
+	}
+	noSubject := strings.TrimSpace(c.Subject) == ""
+	if reason := emptyFieldsReason(noSubject, strings.TrimSpace(c.Body) == ""); reason != "" {
+		return reason
+	}
+	if c.SubjectGenerated {
+		return sendConfirmSubjectLine(c)
+	}
+	return ""
 }
 
 // sendLaterRefusal is why this message may not be queued to send later, or
@@ -80,10 +103,7 @@ func (m *tuiModel) sendLaterAccountRefused() (string, bool) {
 	if m.accountRefusesChanges(name) {
 		return name, true
 	}
-	if m.client != nil && mailclient.Refuses(m.client) {
-		return name, true
-	}
-	if m.isAccountReadOnly() {
+	if client := m.composeClient(); client != nil && mailclient.Refuses(client) {
 		return name, true
 	}
 	return "", false
@@ -190,7 +210,14 @@ func (m *tuiModel) executeSendLater(due time.Time) (tea.Model, tea.Cmd) {
 		m.showError = true
 		return m, nil
 	}
+	acc, err := cfg_g.Lookup(m.getAccounts(), m.sendLaterAccountName())
+	if err != nil {
+		m.err, m.showError = err, true
+		return m, nil
+	}
 	entry := outbox.Entry{
+		Sender: outbox.SenderFor(*acc),
+
 		Account:   m.sendLaterAccountName(),
 		To:        recipientAddresses(m.compose.To),
 		Subject:   m.compose.Subject,
@@ -209,8 +236,8 @@ func (m *tuiModel) executeSendLater(due time.Time) (tea.Model, tea.Cmd) {
 func (m *tuiModel) retireAfterScheduling(due time.Time) (tea.Model, tea.Cmd) {
 	session := m.composeSession()
 	draftPath := m.compose.DraftPath
-	_ = cleanupLocalDraft(draftPath)
-	req := syncRequest{kind: syncRetire, client: m.client, encrypted: m.compose.Encrypt}
+	_ = cleanupLocalDraft(draftPath, m.compose.draftRevision)
+	req := syncRequest{kind: syncRetire, client: m.composeClient(), encrypted: m.compose.Encrypt}
 	standalone := m.standaloneCompose
 	m.showList()
 	m.compose = nil

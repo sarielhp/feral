@@ -27,10 +27,16 @@ const relayCheckInterval = 2 * time.Minute
 type relayState struct {
 	checking  bool
 	lastCheck time.Time
-	// alerts is one line per relay that is stale or could not be checked;
-	// empty when every relay is drained.
-	alerts  []string
-	clients map[string]mailclient.MailClient
+	// alerts is one line per relay that has stayed stale or uncheckable
+	// for at least inboxage.AlertGrace; empty when every relay is drained
+	// or has not been wrong long enough to announce.
+	alerts []string
+	// badSince is the time of the first not-OK check in a relay's current
+	// unbroken run, measured to the status message that reported it. An
+	// OK status deletes the entry, as does a relay that no longer appears
+	// in the statuses.
+	badSince map[string]time.Time
+	clients  map[string]mailclient.MailClient
 }
 
 // relayStatusMsg carries one round of relay checks back to Update.
@@ -106,12 +112,41 @@ func checkOneRelay(provider ClientProvider, clients map[string]mailclient.MailCl
 func (m *tuiModel) handleRelayStatus(msg relayStatusMsg) (tea.Model, tea.Cmd) {
 	m.relay.checking = false
 	m.relay.alerts = m.relay.alerts[:0]
+	if m.relay.badSince == nil {
+		m.relay.badSince = map[string]time.Time{}
+	}
+	seen := map[string]bool{}
 	for _, st := range msg.statuses {
-		if !st.OK() {
+		seen[st.Account] = true
+		if st.OK() {
+			delete(m.relay.badSince, st.Account)
+			continue
+		}
+		since, bad := m.relay.badSince[st.Account]
+		if !bad {
+			m.relay.badSince[st.Account] = msg.at
+			since = msg.at
+		}
+		if msg.at.Sub(since) >= inboxage.AlertGrace {
 			m.relay.alerts = append(m.relay.alerts, st.Summary(msg.at))
 		}
 	}
+	for account := range m.relay.badSince {
+		if !seen[account] {
+			delete(m.relay.badSince, account)
+		}
+	}
 	return m, nil
+}
+
+// errorBannerRows is the row the error banner takes under a screen drawn in
+// its own frame: the layer wraps it with withErrorBanner, so the screen itself
+// leaves room for that row.
+func (m *tuiModel) errorBannerRows() int {
+	if m.showError {
+		return 1
+	}
+	return 0
 }
 
 // bannerLines is how many rows the banners under the screen take, which every
@@ -137,14 +172,19 @@ func (m *tuiModel) undoSpamVisible() bool {
 
 // transientLine is the short-lived line drawn over the bottom line or the
 // last content row while one shows: the undo-spam banner when it is up,
-// else a notice. While the ; menu or the ;a move prompt is open neither
-// is drawn -- the prompt keeps the bottom line and wins.
+// else a notice, else a fresh saveStatus. The list and message views drew
+// only notices before, so every handler that set saveStatus was invisible
+// there. A screen that already draws saveStatus itself (the attachment
+// drawer) is left to draw it once.
 func (m *tuiModel) transientLine() (string, bool) {
 	if m.undoSpamVisible() {
 		return renderUndoSpamBanner(m), true
 	}
 	if m.noticeVisible() {
 		return renderNotice(m), true
+	}
+	if m.saveStatusFresh() && !(m.mode == modeIndex && m.attachmentDrawer && len(m.attachments) > 0) {
+		return renderNoticeText(m, m.saveStatus, noticeInfo), true
 	}
 	return "", false
 }

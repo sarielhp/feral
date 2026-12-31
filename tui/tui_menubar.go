@@ -73,7 +73,7 @@ func (m *tuiModel) topMenus() []topMenu {
 			title: "Message",
 			entries: []menuEntry{
 				{label: "Open in browser", hint: "w", run: (*tuiModel).openCurrentEmailInBrowser},
-				{label: "Save to folder", hint: "s", run: (*tuiModel).promptSaveMessageToFolder},
+				{label: "Copy to folder/label", hint: "s", run: (*tuiModel).promptSaveMessageToFolder},
 				{label: "Save to disk", hint: "F2", run: (*tuiModel).startSaveMessage},
 				{label: "Spam & copy", hint: "F5", run: (*tuiModel).openSpamMenu},
 				{label: "Move to Spam", hint: "S", run: (*tuiModel).spamCurrentEmail},

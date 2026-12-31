@@ -1,11 +1,16 @@
 package spam
 
 import (
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/sarielhp/feral/bogofiltertest"
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/report"
 	"github.com/sarielhp/feral/train"
 )
@@ -58,15 +63,24 @@ func TestUnmarkTraining(t *testing.T) {
 	}
 }
 
-// A mark trains until bogofilter agrees, and reports how many registrations
-// that took, which is what UnmarkTraining is given back.
-func TestTrainSpamUntilMarkedCountsRegistrations(t *testing.T) {
+// A mark registers the message once and reports how many registrations it
+// made (one), which is what UnmarkTraining is given back; it no longer loops
+// until the classifier agrees.
+func TestMarkSpamRegistersOnceForUndo(t *testing.T) {
 	filter := bogofiltertest.InstallLearning(t)
-	_, n, err := trainSpamUntilMarked(report.Discard(), []byte("Subject: x\r\n\r\ny\r\n"), "m1", &cfg_g.Config{})
+	acct := cachedir.At(filepath.Join(t.TempDir(), "acct"))
+	id := email.ID("m1")
+	if err := msg.Store(acct, id, []byte("Subject: x\r\n\r\ny\r\n"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &cfg_g.Config{AccountCache: acct}
+	cfg.ConfigDir = t.TempDir()
+	client := &mailclient.MockMailClient{Cfg: cfg}
+	trained, err := MarkByIDTrained(report.Discard(), client, cfg, string(id))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 || filter.Count(t, "-s") != 1 {
-		t.Errorf("registered %d (bogofilter saw %d), want 1", n, filter.Count(t, "-s"))
+	if trained.Registered != 1 || filter.Count(t, "-s") != 1 {
+		t.Errorf("registered %d (bogofilter saw %d), want 1", trained.Registered, filter.Count(t, "-s"))
 	}
 }

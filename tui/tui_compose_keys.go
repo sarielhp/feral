@@ -11,6 +11,7 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/contactsui"
+	"github.com/sarielhp/feral/draft"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/filebrowser"
 	"github.com/sarielhp/feral/pgp"
@@ -19,54 +20,50 @@ import (
 )
 
 func (m *tuiModel) handleComposeDiscardPrompt(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	s := k.String()
-	switch s {
-	case "y", "Y":
+	switch confirmAnswer(k) {
+	case confirmKeyYes:
 		// Only an explicit y: this removes the local file and the server copy
 		// in one motion.
 		session := m.composeSession()
-		if err := cleanupLocalDraft(m.compose.DraftPath); err != nil {
+		if err := cleanupLocalDraft(m.compose.DraftPath, m.compose.draftRevision); err != nil {
 			m.saveStatus = "Draft discarded, but the local copy could not be removed: " + err.Error()
 		} else {
 			m.saveStatus = "Draft discarded"
 		}
-		req := syncRequest{kind: syncRetire, client: m.client, encrypted: m.compose.Encrypt}
+		req := syncRequest{kind: syncRetire, client: m.composeClient(), encrypted: m.compose.Encrypt}
 		m.compose = nil
 		m.showList()
 		if m.standaloneCompose {
 			return m, m.requestQuitAfterSync(session, req)
 		}
 		return m, m.requestSync(session, req)
-	case "n", "N", "esc", "q", "enter":
+	case confirmKeyNo:
 		m.compose.DiscardConfirm = false
-		return m, nil
+	}
+	return m, nil
+}
+
+// answerComposeConfirm resolves a compose yes/no dialog: y clears the
+// question and runs act, n/N/Esc/Enter clears it, and any other key leaves
+// it open.
+func (m *tuiModel) answerComposeConfirm(k tea.KeyMsg, open *bool, act func() (tea.Model, tea.Cmd)) (tea.Model, tea.Cmd) {
+	switch confirmAnswer(k) {
+	case confirmKeyYes:
+		*open = false
+		return act()
+	case confirmKeyNo:
+		*open = false
 	}
 	return m, nil
 }
 
 func (m *tuiModel) handleComposeWarnEmptyPrompt(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	s := k.String()
-	switch s {
-	case "y", "Y":
-		m.compose.WarnEmptySend = false
-		return m.executeSendComposeEmail()
-	case "n", "N", "esc", "q", "enter":
-		m.compose.WarnEmptySend = false
-		return m, nil
-	}
-	return m, nil
+	return m.answerComposeConfirm(k, &m.compose.WarnEmptySend, m.executeSendComposeEmail)
 }
 
 // handleComposeSendConfirmPrompt answers the question a clicked Send asks.
 func (m *tuiModel) handleComposeSendConfirmPrompt(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch k.String() {
-	case "y", "Y":
-		m.compose.SendConfirm = false
-		return m.sendComposeEmailCmd()
-	case "n", "N", "esc", "q":
-		m.compose.SendConfirm = false
-	}
-	return m, nil
+	return m.answerComposeConfirm(k, &m.compose.SendConfirm, m.sendComposeEmailCmd)
 }
 
 func (m *tuiModel) handleComposeKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -88,14 +85,6 @@ func (m *tuiModel) handleComposeKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.compose.sending {
 		if k.String() == "esc" {
 			m.compose.sendEscNoted = true
-		}
-		return m, nil
-	}
-
-	// A subject being written for send is waited for, or dropped with Esc.
-	if m.compose.suggestingSubject && m.compose.subjectForSend {
-		if k.String() == "esc" {
-			m.cancelSubjectSuggestion()
 		}
 		return m, nil
 	}
@@ -165,23 +154,7 @@ func (m *tuiModel) handleComposeKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "f4", "F4":
-		if m.compose.suggestingSubject {
-			return m, nil
-		}
-		if refusal := m.subjectSuggestionRefusal(); refusal != "" {
-			m.saveStatus = refusal
-			m.saveStatusTime = time.Now()
-			return m, nil
-		}
-		if !m.canSuggestSubject() {
-			m.saveStatus = "Cannot generate subject: message has no body or attachments"
-			m.saveStatusTime = time.Now()
-			return m, nil
-		}
-		// The old subject stays until a replacement arrives, so a failed or
-		// cancelled generation loses nothing.
-		m.compose.replaceSubject = true
-		return m.startSubjectSuggestion(false)
+		return m.suggestSubjectOnRequest()
 
 	case "f5", "F5":
 		m.openContactPicker()
@@ -292,7 +265,11 @@ func (m *tuiModel) toggleComposeEncrypt() (tea.Model, tea.Cmd) {
 	}
 
 	m.compose.Encrypt = true
+	dropped := m.dropAutomaticSubject()
 	m.setComposePgpStatus()
+	if dropped {
+		m.saveStatus += "; the automatic subject was removed, since a subject is not encrypted"
+	}
 	return m, m.saveAndSyncDraftCmd()
 }
 
@@ -347,6 +324,7 @@ func (m *tuiModel) commitComposeField() {
 	case fieldSubject:
 		m.compose.Subject = val
 		m.compose.SubjectGenerated = false
+		m.compose.subjectGuessed = false
 	}
 	m.compose.FieldEditing = fieldNone
 	m.compose.FieldInput = ""
@@ -502,6 +480,12 @@ func (m *tuiModel) switchComposeToRow(row accountRow) (tea.Model, tea.Cmd) {
 	}
 
 	changedAccount := row.account != m.compose.AccountIndex
+	client, err := m.sendingClient(targetAcc)
+	if err != nil {
+		m.err = err
+		m.showError = true
+		return m, nil
+	}
 	if changedAccount {
 		// The signature belongs to the account it is sent from: an unedited copy
 		// of the old account's goes, and the new account's takes its place.
@@ -514,13 +498,7 @@ func (m *tuiModel) switchComposeToRow(row accountRow) (tea.Model, tea.Cmd) {
 	m.compose.From = from
 
 	if changedAccount {
-		// resolveClientForSwitch builds from the root config, as the index view's
-		// account switch does. Deriving it from the current client's copy once
-		// nested the new account's cache inside the old one's, when the root and
-		// the account directory shared a field; CacheRoot is now never rewritten.
-		if newClient, err := m.resolveClientForSwitch(targetAcc); err == nil && newClient != nil {
-			m.client = newClient
-		}
+		m.compose.client = client
 	}
 
 	return m, m.saveAndSyncDraftCmd()
@@ -534,10 +512,13 @@ func (m *tuiModel) sendComposeEmailCmd() (tea.Model, tea.Cmd) {
 	emptySubj := strings.TrimSpace(m.compose.Subject) == ""
 	emptyBody := strings.TrimSpace(m.compose.Body) == ""
 
-	// An empty subject is written by the model when one is configured; the
-	// send resumes, through the confirmation, once it has been seen.
-	if emptySubj && m.canSuggestSubject() {
-		return m.startSubjectSuggestion(true)
+	// An empty subject is guessed at once and the send waits for the
+	// confirmation that shows it; a model, if one may be asked, works in
+	// the background and replaces the guess if it answers in time.
+	if emptySubj {
+		if cmd, filled := m.sendSubjectFill(); filled {
+			return m, cmd
+		}
 	}
 	if reason := emptyFieldsReason(emptySubj, emptyBody); reason != "" {
 		m.compose.WarnEmptySend = true
@@ -590,17 +571,17 @@ func (m *tuiModel) executeSendComposeEmail() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	draftPath := m.compose.DraftPath
+	draftPath, revision := m.compose.DraftPath, m.compose.draftRevision
 	targetID := m.compose.OriginalID
 	// Where the replied flag goes: the original's account, or for a
 	// session that does not know it -- a resumed draft -- the account
 	// that sends, never whichever is active when the send completes.
 	repliedCache := m.compose.OriginalCache
 	if repliedCache.IsZero() {
-		repliedCache = accountCacheOf(m.client)
+		repliedCache = accountCacheOf(m.composeClient())
 	}
 	session := m.composeSession()
-	client := m.client
+	client := m.composeClient()
 	cfg := m.cfg
 
 	m.compose.sending = true
@@ -610,13 +591,13 @@ func (m *tuiModel) executeSendComposeEmail() (tea.Model, tea.Cmd) {
 	slog.Info("executeSendComposeEmail: dispatching SendEmail")
 
 	// The goroutine uses only what it captured: an F3 switch during the send
-	// swaps m.client on the UI goroutine.
+	// changes the session's client on the UI goroutine.
 	return m, tea.Batch(sendTickCmd(session), func() tea.Msg {
 		if err := client.SendEmail(rawBytes); err != nil {
 			return emailSentMsg{err: err, targetID: targetID, repliedCache: repliedCache, session: session}
 		}
 		contacts.RecordSentRecipients(cfg, rawBytes)
-		_ = cleanupLocalDraft(draftPath)
+		_ = cleanupLocalDraft(draftPath, revision)
 		return emailSentMsg{targetID: targetID, repliedCache: repliedCache, session: session}
 	})
 }
@@ -640,7 +621,22 @@ func (m *tuiModel) saveDraftAndLeave(quit bool) (tea.Model, tea.Cmd) {
 
 	session := m.composeSession()
 	path, raw, err := m.saveDraftCopy()
-	req := syncRequest{kind: syncUpload, raw: raw, client: m.client, encrypted: m.compose.Encrypt}
+	req := syncRequest{kind: syncUpload, raw: raw, client: m.composeClient(), encrypted: m.compose.Encrypt}
+
+	if err != nil && !errors.Is(err, errDraftEmpty) {
+		if raw == nil || !m.canSync(req.client) || errors.Is(err, draft.ErrChanged) {
+			m.err = fmt.Errorf("draft not saved, so this message stays open (discard it to leave): %w", err)
+			m.showError = true
+			return m, nil
+		}
+		// Hold the only editable copy until this exact upload succeeds.
+		m.saveStatus = fmt.Sprintf("Draft NOT saved locally: %v", err)
+		m.saveStatusTime = time.Now()
+		st := m.syncFor(session)
+		st.awaitingCopy, st.quit = true, quit
+		m.exitPending, m.showLoad = true, "Uploading draft..."
+		return m, m.requestSync(session, req)
+	}
 
 	m.showList()
 	m.compose = nil
@@ -650,15 +646,6 @@ func (m *tuiModel) saveDraftAndLeave(quit bool) (tea.Model, tea.Cmd) {
 	case errors.Is(err, errDraftEmpty):
 		m.saveStatus = "Empty message; no draft saved."
 		req.client = nil // nothing to upload either
-	case errors.Is(err, errDraftDryRun):
-		m.saveStatus = "Dry-run: draft not saved."
-		req.client = nil
-	default:
-		m.saveStatus = fmt.Sprintf("Draft NOT saved locally: %v", err)
-		if !quit {
-			m.err = fmt.Errorf("error saving draft: %w", err)
-			m.showError = true
-		}
 	}
 	if raw == nil {
 		req.client = nil // nothing was built, so nothing to upload

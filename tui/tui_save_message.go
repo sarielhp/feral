@@ -26,6 +26,10 @@ const noticeTTL = 2 * time.Second
 // a refusal the user may be reading, a little longer than a confirmation.
 const simulatedNoticeTTL = 3 * time.Second
 
+// saveStatusTTL is how long a status set directly on saveStatus stays when a
+// screen draws it as its transient status line.
+const saveStatusTTL = 4 * time.Second
+
 // undoSpamTTL is how long the undo-spam banner stays.
 const undoSpamTTL = 3 * time.Second
 
@@ -50,9 +54,10 @@ func (k noticeKind) ttl() time.Duration {
 // messageReadyToSaveMsg carries a message F2 fetched, to be saved where the
 // user chooses.
 type messageReadyToSaveMsg struct {
-	name string
-	raw  []byte
-	err  error
+	owner email.ID
+	name  string
+	raw   []byte
+	err   error
 }
 
 // noticeExpiredMsg redraws the screen once a notice has timed out.
@@ -84,6 +89,9 @@ func (m *tuiModel) saveCurrentMessage() (tea.Model, tea.Cmd) {
 // write straight into the attachment save directory, which from inside the
 // TUI looked like a file going somewhere arbitrary.
 func (m *tuiModel) handleMessageReadyToSave(msg messageReadyToSaveMsg) (tea.Model, tea.Cmd) {
+	if msg.owner != "" && (!m.savingMessageToDisk || msg.owner != m.ownerKey(m.savingMessageID)) {
+		return m, nil
+	}
 	if msg.err != nil {
 		m.savingMessageToDisk = false
 		m.savingMessageID = ""
@@ -239,6 +247,13 @@ func (m *tuiModel) noticeVisible() bool {
 	return m.notice != "" && time.Since(m.noticeTime) < m.noticeKind.ttl()
 }
 
+// saveStatusFresh reports whether saveStatus holds a status still within its
+// TTL: screens that draw it themselves, and the list/message transient line
+// that falls back to it, show it only while fresh.
+func (m *tuiModel) saveStatusFresh() bool {
+	return m.saveStatus != "" && time.Since(m.saveStatusTime) < saveStatusTTL
+}
+
 // noticeColours are a kind's background and foreground. render.Theme has
 // named colour slots, but nothing a user can change them through --
 // `feral utils color` only tests the terminal -- so the kinds keep
@@ -258,10 +273,16 @@ func noticeColours(k noticeKind) (bg, fg string) {
 // to the width before styling so it is never wider than the screen and
 // never wraps onto a second row.
 func renderNotice(m *tuiModel) string {
-	bg, fg := noticeColours(m.noticeKind)
-	text := " " + m.notice + " "
-	if m.noticeKind == noticeDone {
-		text = " ✔ " + m.notice + " "
+	return renderNoticeText(m, m.notice, m.noticeKind)
+}
+
+// renderNoticeText draws text as a notice of kind k, cut to the screen width.
+func renderNoticeText(m *tuiModel, text string, k noticeKind) string {
+	bg, fg := noticeColours(k)
+	if k == noticeDone {
+		text = " ✔ " + text + " "
+	} else {
+		text = " " + text + " "
 	}
 	if m.width > 0 {
 		text = terminal.Truncate(text, m.width)

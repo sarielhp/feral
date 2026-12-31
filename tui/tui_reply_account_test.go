@@ -21,7 +21,7 @@ func TestReplyUnifiedFetchesThroughOwnAccount(t *testing.T) {
 	work.RawMessages = map[email.ID][]byte{"w1": []byte(replyFixtureRaw)}
 	work.Cfg.AccountCache = cachedir.At(t.TempDir())
 
-	cmd := m.replyCmd("w1", replyToSender)
+	cmd := deliverOriginal(t, m, m.replyCmd("w1", replyToSender))
 	if cmd == nil {
 		t.Fatal("expected a command")
 	}

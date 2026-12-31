@@ -157,3 +157,30 @@ func FuzzParseMediaType(f *testing.F) {
 		}
 	})
 }
+
+// FuzzGuessSubject holds a guessed subject to what a header needs whatever
+// the draft holds -- a reply's draft quotes a stranger's text: valid UTF-8,
+// no control character (so no line break), and bounded.
+func FuzzGuessSubject(f *testing.F) {
+	f.Add("Hi Dana,\n\nThe homework is up.\n-- \nS\n", "hw2.pdf")
+	f.Add("https://www.google.com/url?q=https://example.zoom.us/j/1\n", "")
+	f.Add("Thanks... I hope you are well!! ...\n> quoted\n", "a\x00b.pdf")
+	f.Fuzz(func(t *testing.T, body, file string) {
+		var files []string
+		if file != "" {
+			files = []string{file, file}
+		}
+		got := GuessSubject(body, files)
+		if !utf8.ValidString(got) && utf8.ValidString(body) && utf8.ValidString(file) {
+			t.Fatalf("invalid UTF-8 subject %q", got)
+		}
+		for _, r := range got {
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+				t.Fatalf("control character %U in subject %q", r, got)
+			}
+		}
+		if n := utf8.RuneCountInString(got); n > guessFileSubjectMax+20 {
+			t.Fatalf("subject of %d runes: %q", n, got)
+		}
+	})
+}

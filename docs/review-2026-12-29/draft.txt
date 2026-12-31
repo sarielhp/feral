@@ -1,0 +1,30 @@
+package draft
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestReviewDec29ReusedDraft(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	now := time.Now()
+	a, err := s.Create(now, []byte("A"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Create(now, []byte("B"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(a, []byte("revision of A")); err != nil {
+		return
+	}
+	data, err := os.ReadFile(b)
+	if err != nil || string(data) != "B" {
+		t.Fatalf("second draft now %q, err %v", data, err)
+	}
+}

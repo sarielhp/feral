@@ -144,7 +144,7 @@ func TestKeymap_ReboundKeysAct(t *testing.T) {
 	m := twoMessageList(t)
 	// A is the attachment finder's key now, so the rebound archive takes
 	// Y's neighbour: a key nothing owns.
-	m.keyMap = rebound(t, `{"format": 1, "list": {"archive": "9", "unspam": "Y"}}`)
+	m.keyMap = rebound(t, `{"format": 1, "list": {"archive": "9", "unspam": "Y", "undo": "Z"}}`)
 	press(m, "E")
 	if len(m.emails) != 2 {
 		t.Fatalf("E still archived on the list: %d rows left", len(m.emails))
@@ -155,7 +155,7 @@ func TestKeymap_ReboundKeysAct(t *testing.T) {
 	}
 	press(m, "S")
 	press(m, "y")
-	if !strings.Contains(m.View(), "Undo spam marking by pressing 'Y'") {
+	if !strings.Contains(m.View(), "Z to undo") {
 		t.Error("the spam banner does not name the rebound undo key")
 	}
 	if a := m.keys().Action(groupMessage, "E"); a != "archive" {

@@ -103,8 +103,9 @@ func TestCacheReset(t *testing.T) {
 		t.Errorf("expected file %s in other account cache to still exist, but it was deleted", otherFile)
 	}
 
-	if _, statErr := os.Stat(historyFile); !os.IsNotExist(statErr) {
-		t.Errorf("expected contact history %s to be deleted, but it still exists", historyFile)
+	// The history belongs to every account: clearing one must not empty it.
+	if _, statErr := os.Stat(historyFile); statErr != nil {
+		t.Errorf("clearing one account's cache removed the shared contact history: %v", statErr)
 	}
 
 	info, err := os.Stat(accDir)
@@ -336,7 +337,9 @@ func TestResolveAccountCacheDir_NoClientConstruction(t *testing.T) {
 	}
 }
 
-func TestCacheReset_ContactHistoryRemovalFailure(t *testing.T) {
+// Wiping one account's messages keeps the contact history, which is drawn from
+// every account and tells the screener whom the user knows.
+func TestCachePruneWipeKeepsTheContactHistory(t *testing.T) {
 	tempDir := t.TempDir()
 	session := &Session{
 		Config: &cfg_g.Config{
@@ -348,13 +351,13 @@ func TestCacheReset_ContactHistoryRemovalFailure(t *testing.T) {
 		},
 	}
 	historyPath := filepath.Join(tempDir, "suggested_contacts.json")
-	if err := os.Mkdir(historyPath, 0700); err != nil {
-		t.Fatalf("mkdir historyPath: %v", err)
+	if err := os.WriteFile(historyPath, []byte(`{"entries":[]}`), 0600); err != nil {
+		t.Fatal(err)
 	}
-	blockingFile := filepath.Join(historyPath, "blocker")
-	_ = os.WriteFile(blockingFile, []byte("x"), 0600)
-
-	if err := runCacheReset(session); err != nil {
-		t.Fatalf("runCacheReset failed unexpectedly: %v", err)
+	if err := runCachePrune(session, nil, true); err != nil {
+		t.Fatalf("runCachePrune: %v", err)
+	}
+	if _, err := os.Stat(historyPath); err != nil {
+		t.Errorf("the shared contact history is gone: %v", err)
 	}
 }

@@ -116,7 +116,7 @@ func TestLoggerUsesParsedAppendMode(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("CLIHELP_NO_AUTO_COMPLETION", "1")
-			path := filepath.Join(home, ".config", app.AppName, "logs", "previous.log")
+			path := filepath.Join(home, ".config", app.AppName, "logs", app.AppName+".log")
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -130,9 +130,12 @@ func TestLoggerUsesParsedAppendMode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = os.Stat(path)
-			if (err == nil) != tt.preserved {
-				t.Fatalf("previous log preserved=%v want=%v", err == nil, tt.preserved)
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.HasPrefix(content, []byte("keep")) != tt.preserved {
+				t.Fatalf("previous log content %q, want preserved=%v", content, tt.preserved)
 			}
 		})
 	}

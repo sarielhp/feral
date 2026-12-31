@@ -13,7 +13,6 @@ func TestCapabilitiesPassThroughDecorators(t *testing.T) {
 	want := Capabilities{
 		SingleFolder:        true,
 		RemoveByDelete:      true,
-		WellKnownFolders:    WellKnownFolders{Spam: "Junk Email"},
 		AuthoredFolderNames: []string{"Sent Mail"},
 	}
 	mock := &MockMailClient{CapabilitiesVal: want}

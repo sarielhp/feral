@@ -342,7 +342,8 @@ func TestViewEditorRenameAndDeleteSave(t *testing.T) {
 		t.Fatalf("editing %q, want wide", got)
 	}
 	editorPress(m, "d")
-	if screen := stripANSI(m.View()); !strings.Contains(screen, "Delete view wide? y/n") {
+	if screen := stripANSI(m.View()); !strings.Contains(screen, "Delete view wide?") ||
+		!strings.Contains(screen, "y: yes · n/Esc: no") {
 		t.Errorf("no delete confirmation:\n%s", screen)
 	}
 	editorPress(m, "y")
@@ -408,7 +409,8 @@ func TestViewEditorDiscardPrompt(t *testing.T) {
 	if e.confirm != viewEditorConfirmDiscard {
 		t.Fatal("Alt+v with unsaved edits did not ask to discard them")
 	}
-	if screen := stripANSI(m.View()); !strings.Contains(screen, "Discard changes to triage? y/n") {
+	if screen := stripANSI(m.View()); !strings.Contains(screen, "Discard changes to triage?") ||
+		!strings.Contains(screen, "y: yes · n/Esc: no") {
 		t.Errorf("no discard question:\n%s", screen)
 	}
 	editorPress(m, "n")

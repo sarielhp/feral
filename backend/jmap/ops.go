@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"mime"
+	"net/mail"
+	"strings"
+
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/backend/political"
 	"github.com/sarielhp/feral/cache/msg"
@@ -12,9 +16,6 @@ import (
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/report"
-	"mime"
-	"net/mail"
-	"strings"
 
 	"git.sr.ht/~rockorager/go-jmap"
 	jmapmail "git.sr.ht/~rockorager/go-jmap/mail"
@@ -27,12 +28,7 @@ func (c *client) DeleteAllSpam() error {
 		return err
 	}
 
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Spam"
-	}
-
-	spamID, err := c.getMailboxID(spamFolder)
+	spamID, err := c.spamFolderToEmpty()
 	if err != nil {
 		return err
 	}
@@ -61,7 +57,7 @@ func (c *client) destroySpamBatch(ids []jmap.ID) (int, error) {
 	req.Invoke(&email.Set{Account: c.accID, Destroy: ids})
 	resp, err := c.client.Do(req)
 	if err == nil {
-		err = setOutcomeError(resp)
+		err = checkedEmailSet(resp, nil, ids)
 	}
 	if err != nil {
 		return 0, err
@@ -75,6 +71,9 @@ func (c *client) destroySpamBatch(ids []jmap.ID) (int, error) {
 			}
 		}
 	}
+	if destroyed != len(ids) {
+		return destroyed, fmt.Errorf("JMAP confirmed destruction of %d of %d messages", destroyed, len(ids))
+	}
 	return destroyed, nil
 }
 
@@ -84,9 +83,9 @@ func (c *client) MoveAllSpam(dest label.Folder) error {
 		return err
 	}
 
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Spam"
+	spamFolder, err := c.spamFolder()
+	if err != nil {
+		return err
 	}
 
 	// Never escalate a move into a permanent purge (see gmail equivalent).
@@ -99,6 +98,13 @@ func (c *client) MoveAllSpam(dest label.Folder) error {
 		return err
 	}
 
+	destID, err := c.getOrCreateMailbox(destLabel)
+	if err != nil {
+		return err
+	}
+	if destID == spamID {
+		return fmt.Errorf("destination %q resolves to the spam mailbox", destLabel)
+	}
 	moved, err := c.eachMailboxBatch(spamID, func(batch []jmap.ID) (int, error) {
 		ids := make([]myme.ID, 0, len(batch))
 		for _, id := range batch {
@@ -164,9 +170,9 @@ func (c *client) fetchSpamEmails() ([]myme.ID, error) {
 		return nil, err
 	}
 
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Spam"
+	spamFolder, err := c.spamFolder()
+	if err != nil {
+		return nil, err
 	}
 
 	ids, err := c.FetchAndDownloadEmails(label.FromServer(spamFolder), "spam")
@@ -391,7 +397,7 @@ func (c *client) deleteUnsubscribed(idsToDelete []string, act bool) {
 	})
 	resp, err := c.client.Do(reqDestroy)
 	if err == nil {
-		err = setOutcomeError(resp)
+		err = checkedEmailSet(resp, nil, destroyIDs)
 	}
 	if err != nil {
 		c.rep.Errorf("    Failed to delete unsubscribed messages: %v\n", err)
@@ -422,14 +428,21 @@ func parseMailtoURL(to, subject string, body []byte) (string, string, []byte, er
 }
 
 func (c *client) getDraftsMailboxID() (jmap.ID, error) {
-	draftsID, err := c.getMailboxID("Drafts")
-	if err == nil {
-		return draftsID, nil
+	drafts, err := c.SystemFolder(label.RoleDrafts)
+	if errors.Is(err, label.ErrNoSystemFolder) {
+		// One may have been made since the mailboxes were listed.
+		if loadErr := c.loadMailboxes(); loadErr != nil {
+			return "", loadErr
+		}
+		drafts, err = c.SystemFolder(label.RoleDrafts)
 	}
-	if !errors.Is(err, errMailboxNotFound) {
+	if err == nil {
+		return c.findMailboxID(drafts.String())
+	}
+	if !errors.Is(err, label.ErrNoSystemFolder) {
 		return "", err
 	}
-	draftsID, err = c.getMailboxID(c.inboxName())
+	draftsID, err := c.getMailboxID(c.inboxName())
 	if err != nil {
 		return "", fmt.Errorf("cannot find drafts or inbox mailbox: %w", err)
 	}
@@ -491,29 +504,7 @@ func (c *client) submitJMAPEmail(createdEmailID jmap.ID, toEmail, fromAddr strin
 		return err
 	}
 
-	reqSub := &jmap.Request{}
-	reqSub.Invoke(&emailsubmission.Set{
-		Account: c.accID,
-		Create: map[jmap.ID]*emailsubmission.EmailSubmission{
-			"sub1": {
-				IdentityID: identID,
-				EmailID:    createdEmailID,
-				Envelope: &emailsubmission.Envelope{
-					MailFrom: &emailsubmission.Address{Email: fromAddr},
-					RcptTo:   []*emailsubmission.Address{{Email: toEmail}},
-				},
-			},
-		},
-	})
-
-	respSub, err := c.client.Do(reqSub)
-	if err != nil {
-		return err
-	}
-
-	// The submission is the step that sends: mirror submitEmail's check,
-	// so a method-level error (or no answer) is not reported as sent.
-	return submissionOutcome(respSub)
+	return c.submitEmail(createdEmailID, identID, []*emailsubmission.Address{{Email: toEmail}}, fromAddr)
 }
 
 func (c *client) SendMail(to string, subject string, body []byte) error {

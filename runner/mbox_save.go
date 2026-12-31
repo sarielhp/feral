@@ -37,11 +37,8 @@ func RunMboxSave(config *cfg_g.Config, path, labelPrefix string, rep report.Repo
 		total += n
 		return false, nil
 	})
-	if err != nil {
-		return err
-	}
-
 	switch {
+	case total == 0 && err != nil:
 	case total == 0:
 		rep.Warnf("No messages matched %q; %s is unchanged.", labelPrefix, path)
 	case config.DryRun:
@@ -49,7 +46,7 @@ func RunMboxSave(config *cfg_g.Config, path, labelPrefix string, rep report.Repo
 	default:
 		rep.Successf("Appended %d message(s) to %s", total, path)
 	}
-	return nil
+	return err
 }
 
 // appendClientFolderToMbox resolves one folder on client, downloads it, and

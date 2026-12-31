@@ -30,14 +30,14 @@ type spliceExampleItem struct {
 	mode        string
 }
 
-// SpliceExamplesCmd returns the clihelp.Command for "feral splice examples".
+// SpliceExamplesCmd returns the clihelp.Command for "feral label sort examples".
 func SpliceExamplesCmd() clihelp.Command {
 	return clihelp.Command{
 		Name:            "examples",
-		Title:           "splice examples",
+		Title:           "label sort examples",
 		Description:     "Show archive mapping patterns and examples.",
 		LongDescription: "Display structured examples with detailed explanations showing concrete source to destination label mappings.",
-		UsageLine:       "feral splice examples",
+		UsageLine:       "feral label sort examples",
 		Args:            clihelp.NoArgs,
 		Run: func(ctx *clihelp.Context) error {
 			printSpliceExamples(ctxStdout(ctx))
@@ -73,7 +73,7 @@ func getSpliceExampleList() []spliceExampleItem {
 	return []spliceExampleItem{
 		{
 			title:       "Basic Date Splice (Dry Run)",
-			command:     "feral splice %GMail:receipts",
+			command:     "feral label sort %GMail:receipts",
 			explanation: "Preview organizing messages from folder 'receipts' into monthly archive folders based on email dates without modifying messages.",
 			srcLabel:    "GMail:receipts",
 			destLabel:   "GMail:keep/2026/09/receipts",
@@ -81,7 +81,7 @@ func getSpliceExampleList() []spliceExampleItem {
 		},
 		{
 			title:       "Live Message Move (--move)",
-			command:     "feral splice %GMail:receipts --move",
+			command:     "feral label sort %GMail:receipts --move",
 			explanation: "Actually moves messages into destination archive folders; verifies each message on the destination server before removing from source.",
 			srcLabel:    "GMail:receipts",
 			destLabel:   "GMail:keep/2026/09/receipts",
@@ -89,28 +89,28 @@ func getSpliceExampleList() []spliceExampleItem {
 		},
 		{
 			title:       "Custom Destination Folder Name (-f, --folder)",
-			command:     "feral splice %GMail:inbox -f Archive --move",
+			command:     "feral label sort %GMail:inbox -f Archive --move",
 			explanation: "Moves messages into a custom named folder under keep/YYYY/MM/ instead of using the source folder name.",
 			srcLabel:    "GMail:inbox",
 			destLabel:   "GMail:keep/2026/09/Archive",
 		},
 		{
 			title:       "Folder with Year-Month Suffix (-F, --folder-suffix)",
-			command:     "feral splice %GMail:services -F services --move",
+			command:     "feral label sort %GMail:services -F services --move",
 			explanation: "Appends the message date suffix to the folder name under keep/YYYY/MM/<name>-YYYY-MM.",
 			srcLabel:    "GMail:services",
 			destLabel:   "GMail:keep/2026/09/services-2026-09",
 		},
 		{
 			title:       "Year-Only Directory Hierarchy (-Y, --folder-year)",
-			command:     "feral splice %GMail:services -Y services --move",
+			command:     "feral label sort %GMail:services -Y services --move",
 			explanation: "Places messages directly under keep/YYYY/ with year-month suffix attached (omitting the MM subdirectory).",
 			srcLabel:    "GMail:services",
 			destLabel:   "GMail:keep/2026/services-2026-09",
 		},
 		{
 			title:       "Cross-Account Splicing (GMail to FastMail)",
-			command:     "feral splice %GMail:received -Y %FastMail:services --move",
+			command:     "feral label sort %GMail:received -Y %FastMail:services --move",
 			explanation: "Migrates messages from account 'GMail' to 'FastMail' under keep/YYYY/services-YYYY-MM and trashes from source once verified.",
 			srcLabel:    "GMail:received",
 			destLabel:   "FastMail:keep/2026/services-2026-09",
@@ -118,7 +118,7 @@ func getSpliceExampleList() []spliceExampleItem {
 		},
 		{
 			title:       "Copying Messages Without Deletion (--copy)",
-			command:     "feral splice %GMail:receipts --copy -n 50",
+			command:     "feral label sort %GMail:receipts --copy -n 50",
 			explanation: "Copies up to 50 messages to destination archive folders without deleting them from the source folder.",
 			srcLabel:    "GMail:receipts",
 			destLabel:   "GMail:keep/2026/09/receipts",
@@ -126,7 +126,7 @@ func getSpliceExampleList() []spliceExampleItem {
 		},
 		{
 			title:       "Subject Pattern Filtering (-p, --pattern)",
-			command:     `feral splice %GMail:inbox -p "*order*" -f Orders --move`,
+			command:     `feral label sort %GMail:inbox -p "*order*" -f Orders --move`,
 			explanation: "Processes only messages whose subject matches the wildcard pattern '*order*' (* and ? wildcards supported).",
 			srcLabel:    "GMail:inbox",
 			destLabel:   "GMail:keep/2026/09/Orders",

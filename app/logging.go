@@ -76,7 +76,7 @@ func InitLogger(configDir string, logAppend bool) {
 	if !logAppend {
 		if files, err := os.ReadDir(logDir); err == nil {
 			for _, f := range files {
-				if !f.IsDir() {
+				if !f.IsDir() && (f.Name() == AppName+".log" || f.Name() == "tui.log") {
 					_ = os.Remove(filepath.Join(logDir, f.Name()))
 				}
 			}
@@ -122,7 +122,7 @@ func InitTuiLogger(configDir string) {
 	tuiLogMu.Lock()
 	defer tuiLogMu.Unlock()
 	tuiLogUsers++
-	if tuiLogUsers > 1 {
+	if tuiLogUsers > 1 || FlagDryRun {
 		return
 	}
 	openTuiLogger(configDir)

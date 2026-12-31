@@ -115,9 +115,13 @@ title: 'feral — Navigation'
   - [import-mutt](contacts-import-mutt.md) — Import contacts from a Mutt alias file.
   - [sync](contacts-sync.md) — Sync contacts from Google People API.
   - [check](contacts-check.md) — Find and repair malformed contacts.
-  - [alias](contacts-alias.md) — Set or remove a contact alias.
+  - [alias](contacts-alias.md) — Set, remove, export, import or sync aliases.
     - [set](contacts-alias-set.md) — Give a contact an alias.
     - [rm](contacts-alias-rm.md) — Remove a contact alias.
+    - [export](contacts-alias-export.md) — Print this machine's alias stamps.
+    - [import](contacts-alias-import.md) — Apply alias stamps from stdin.
+    - [sync](contacts-alias-sync.md) — Sync contact aliases with other machines.
+    - [log](contacts-alias-log.md) — List alias changes newest first.
   - [rename](contacts-rename.md) — Rename a contact by address or alias.
   - [path](contacts-path.md) — Print the file path to local contacts store.
 - [account](account.md) — Configure accounts and sign in.
@@ -160,6 +164,11 @@ title: 'feral — Navigation'
   - [check](config-check.md) — Validate config, DNS, and Bogofilter.
   - [pull](config-pull.md) — Add settings missing here from another host.
   - [sync](config-sync.md) — Sync settings through a shared directory.
+  - [machine](config-machine.md) — Register the machines to sync aliases with.
+    - [add](config-machine-add.md) — Register a machine in config.json.
+    - [set](config-machine-set.md) — Change a registered machine's settings.
+    - [rm](config-machine-rm.md) — Remove a registered machine.
+    - [list](config-machine-list.md) — List registered machines.
   - [llm](config-llm.md) — Test the configured LLM endpoint.
     - [test](config-llm-test.md) — Send a sample email to the configured LLM.
 - [utils](utils.md) — Maintain cache and shell integration.

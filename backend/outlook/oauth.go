@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -68,7 +69,7 @@ func tokenFileName(accName string) string {
 // pre-H4 sanitizer instead of the current one. A token saved under this name
 // before H4, for an account whose name held a character outside
 // [A-Za-z0-9_-], is not found by tokenFileName once SanitizeLabelForCache
-// stops matching it -- this is what GetTokenPath's migration step looks for.
+// stops matching it. Migration checks ownership before moving credentials.
 func legacyHashedTokenFileName(accName string) string {
 	return hashedTokenFileName(accName, cfg_g.LegacySanitizeLabelForCache)
 }
@@ -117,20 +118,12 @@ func GetTokenPath(config *cfg_g.Config, accName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	newPath := filepath.Join(configDir, tokenFileName(accName))
-	// H4 changed what "safe" resolves to in tokenFileName for any account
-	// name holding a character outside [A-Za-z0-9_-], so a token saved
-	// before that fix is not this filename -- it is this one computed with
-	// the old sanitizer. Move it forward once, here, rather than teaching
-	// every reader a fallback lookup.
-	oldPath := filepath.Join(configDir, legacyHashedTokenFileName(accName))
-	cfg_g.MigrateFileSanitization(oldPath, newPath)
-	return newPath, nil
+	return filepath.Join(configDir, tokenFileName(accName)), nil
 }
 
 // TokenFileNames are the names, in the configuration directory, the account
 // accName's token may be under: the current one first, then the two older
-// schemes GetTokenPath and the token source still migrate from. Computing them
+// schemes. Computing them
 // changes nothing on disk.
 func TokenFileNames(accName string) []string {
 	return []string{tokenFileName(accName), legacyHashedTokenFileName(accName), legacyTokenFileName(accName)}
@@ -152,7 +145,7 @@ func loadToken(path string) (*Token, error) {
 	}
 	defer f.Close()
 	var tok Token
-	if err := json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&tok); err != nil {
+	if err := decodeJSONBody(io.LimitReader(f, 1<<20), &tok); err != nil {
 		return nil, err
 	}
 	return &tok, nil
@@ -228,7 +221,7 @@ func pollDeviceCodeOnce(ctx context.Context, deviceCode string, interval *time.D
 	}()
 
 	var tr tokenResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tr); err != nil {
+	if err := decodeJSONBody(io.LimitReader(resp.Body, 1<<20), &tr); err != nil {
 		return nil, true, nil
 	}
 	switch tr.Error {
@@ -306,7 +299,7 @@ func getNewTokenViaDeviceCode(ctx context.Context, rep report.Reporter) (*Token,
 	}
 
 	var dcr deviceCodeResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&dcr); err != nil {
+	if err := decodeJSONBody(io.LimitReader(resp.Body, 1<<20), &dcr); err != nil {
 		return nil, fmt.Errorf("failed to decode device code response: %w", err)
 	}
 
@@ -374,7 +367,7 @@ func refreshToken(ctx context.Context, tok *Token) (*Token, error) {
 	}
 
 	var tr tokenResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tr); err != nil {
+	if err := decodeJSONBody(io.LimitReader(resp.Body, 1<<20), &tr); err != nil {
 		return nil, err
 	}
 	if tr.Error != "" {
@@ -409,19 +402,64 @@ type tokenSource struct {
 
 	// dryRun keeps a refreshed token in memory only: --dry-run promises no
 	// writes, and the refresh token that was used stays valid for the next
-	// run. A new sign-in is still saved, or every run would ask for one.
+	// run. An interactive sign-in is refused under --dry-run.
 	dryRun bool
 }
 
 func newTokenSource(config *cfg_g.Config, accName string) *tokenSource {
 	path, err := GetTokenPath(config, accName)
-	legacyPath, _ := GetLegacyTokenPath(config, accName)
+	if err == nil && config != nil {
+		err = cfg_g.CheckAccountPaths(config.Accounts)
+	}
+	var legacyPath string
+	if err == nil {
+		legacyPath, err = legacyCandidate(config, accName, path)
+	}
 	return &tokenSource{
 		tokenPath:  path,
 		legacyPath: legacyPath,
 		initErr:    err,
 		dryRun:     config != nil && config.DryRun,
 	}
+}
+
+// legacyCandidate resolves both former schemes only with an unambiguous
+// owner. During login the canonical token can be absent deliberately.
+func legacyCandidate(cfg *cfg_g.Config, name, path string) (string, error) {
+	names := TokenFileNames(name)
+	if cfg != nil {
+		for _, acc := range cfg.Accounts {
+			if acc.Name == name || !strings.EqualFold(acc.Type, "outlook") {
+				continue
+			}
+			for _, other := range TokenFileNames(acc.Name) {
+				if slices.Contains(names, other) {
+					return "", fmt.Errorf("ambiguous Outlook credential for %q and %q", name, acc.Name)
+				}
+			}
+		}
+	}
+	if _, err := os.Lstat(path + ".prev"); !os.IsNotExist(err) {
+		return "", nil
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return "", nil
+	}
+	var candidate string
+	for _, filename := range names[1:] {
+		p := filepath.Join(filepath.Dir(path), filename)
+		if p == path {
+			continue
+		}
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			continue
+		}
+		if candidate != "" && candidate != p {
+			return "", fmt.Errorf("multiple legacy Outlook credentials for %q", name)
+		}
+		candidate = p
+	}
+	return candidate, nil
 }
 
 func (ts *tokenSource) Token() (*Token, error) {
@@ -458,12 +496,19 @@ func tokenFresh(tok *Token) bool {
 func (ts *tokenSource) loadInitialToken(ctx context.Context) (*Token, error) {
 	tok, err := loadToken(ts.tokenPath)
 	if err != nil && (os.IsNotExist(err) || errors.Is(err, os.ErrNotExist)) {
-		tok, err = migrateLegacyToken(ts.tokenPath, ts.legacyPath)
+		if ts.dryRun {
+			tok, err = loadToken(ts.legacyPath)
+		} else {
+			tok, err = migrateLegacyToken(ts.tokenPath, ts.legacyPath)
+		}
 		if err != nil && !os.IsNotExist(err) && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}
 	if err != nil {
+		if ts.dryRun {
+			return nil, fmt.Errorf("cannot sign in to Outlook in a dry run: %w", err)
+		}
 		tok, err = getNewTokenViaDeviceCode(ctx, report.Or(ts.rep))
 		if err != nil {
 			return nil, err
@@ -497,8 +542,10 @@ func (ts *tokenSource) refreshOrReloadToken(ctx context.Context) (*Token, error)
 		return diskTok, nil
 	}
 	tok, err := refreshToken(ctx, ts.token)
-	signedIn := false
 	if err != nil {
+		if ts.dryRun {
+			return nil, err
+		}
 		var rejected *authRejectedError
 		if !errors.As(err, &rejected) {
 			return nil, err
@@ -512,9 +559,8 @@ func (ts *tokenSource) refreshOrReloadToken(ctx context.Context) (*Token, error)
 		if tok, err = getNewTokenViaDeviceCode(ctx, report.Or(ts.rep)); err != nil {
 			return nil, err
 		}
-		signedIn = true
 	}
-	if ts.dryRun && !signedIn {
+	if ts.dryRun {
 		return tok, nil
 	}
 	if err := saveToken(ts.tokenPath, tok); err != nil {
@@ -535,8 +581,13 @@ func (ts *tokenSource) TokenContext(ctx context.Context) (*Token, error) {
 		return ts.token, nil
 	}
 
-	release, _ := dirlock.GuardFile(ts.tokenPath)
-	defer release()
+	if !ts.dryRun {
+		release, lockErr := dirlock.GuardFile(ts.tokenPath)
+		defer release()
+		if lockErr != nil {
+			return nil, fmt.Errorf("locking Outlook token before update: %w", lockErr)
+		}
+	}
 
 	if ts.token == nil {
 		tok, err := ts.loadInitialToken(ctx)

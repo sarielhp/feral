@@ -31,6 +31,12 @@ func ExportScript(rep report.Reporter, config *cfg_g.Config, outputPath string) 
 	}
 
 	sieveScript := generateSieveScript(rules)
+	// --dry-run promises no writes at all, a file the user named included.
+	if config.DryRun {
+		rep.Infof("[DRY-RUN] Would write a Sieve script for account %s with %d rule(s) to %s\n",
+			resolved.Account.Name, len(rules), outputPath)
+		return nil
+	}
 
 	err = os.WriteFile(outputPath, []byte(sieveScript), 0600)
 	if err != nil {
@@ -77,10 +83,14 @@ func generateSieveScript(rules []cfg_acc.Rule) string {
 		} else {
 			sender := sanitizeForSieve(rule.Sender)
 			sb.WriteString(fmt.Sprintf("# Rule %d: %s -> %s\n", i+1, sanitizeForSieveComment(rule.Sender), sanitizeForSieveComment(rule.Label)))
-			if strings.HasPrefix(sender, "@") || strings.HasPrefix(sender, "*@") {
+			switch {
+			case strings.HasPrefix(sender, "@") || strings.HasPrefix(sender, "*@"):
 				pattern := "*" + strings.TrimPrefix(sender, "*")
 				sb.WriteString(fmt.Sprintf("if address :matches \"from\" \"%s\"\n", pattern))
-			} else {
+			case !strings.Contains(sender, "@"):
+				domain := strings.TrimPrefix(sender, "*")
+				sb.WriteString(fmt.Sprintf("if anyof (address :domain :is \"from\" \"%s\", address :domain :matches \"from\" \"*.%s\")\n", domain, escapeSieveGlob(domain)))
+			default:
 				sb.WriteString(fmt.Sprintf("if address :is \"from\" \"%s\"\n", sender))
 			}
 		}

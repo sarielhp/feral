@@ -20,7 +20,7 @@ func (m *tuiModel) renderLoadingOverlay() string {
 	if m.loadIsMutation() {
 		return renderMutationDialog(m.width, m.height, m.showLoad, m.loadEscNoted)
 	}
-	return lipgloss.NewStyle().Width(m.width).Height(max(5, m.height/2)).
+	return lipgloss.NewStyle().Width(m.width).Height(max(1, m.height)).
 		Align(lipgloss.Center, lipgloss.Center).Bold(true).Render(m.showLoad)
 }
 
@@ -50,8 +50,8 @@ func (m *tuiModel) renderDetailView(topBar string) string {
 	var selectedLine string
 	if m.eIdx >= 0 && m.eIdx < len(m.emails) {
 		sel := m.emails[m.eIdx]
-		m.selectedRow = m.listView().Row(sel, leftWidth, m.eIdx+1, render.RowStyle{
-			Highlight: true, Ghosted: m.isPending(sel.ID), Tagged: m.isTagged(sel.ID),
+		m.selectedRow = m.listView().Row(sel, leftWidth, emailRowNumber(sel, m.eIdx), render.RowStyle{
+			Highlight: true, Ghosted: m.isPending(m.rowKey(sel)), Tagged: m.isTagged(m.rowKey(sel)),
 		})
 		selectedLine = m.selectedRow.Render(m.theme.Theme())
 	}
@@ -131,10 +131,9 @@ func (m *tuiModel) View() string {
 	return m.lastFrame
 }
 
-// clipToHeight drops lines from the top of s until it fits h, which is what
-// bubbletea's renderer does with a view taller than the terminal. Doing it
-// first keeps the clickable zones where the text really is: recorded on the
-// uncut view, every one of them was a row below its text.
+// clipToHeight drops lines from the bottom of a view taller than h, keeping
+// the top bar on line 0, where the clickable zones were recorded. Dropping
+// from the top hid the top bar behind a multi-line banner.
 func clipToHeight(s string, h int) string {
 	if h <= 0 {
 		return s
@@ -143,7 +142,7 @@ func clipToHeight(s string, h int) string {
 	if len(lines) <= h {
 		return s
 	}
-	return strings.Join(lines[len(lines)-h:], "\n")
+	return strings.Join(lines[:h], "\n")
 }
 
 func (m *tuiModel) view() string {
@@ -171,4 +170,14 @@ func (m *tuiModel) renderBaseScreen() string {
 		return m.renderDetailView(topBar)
 	}
 	return m.renderIndexView(topBar)
+}
+
+// renderBaseForOverlay renders the screen beneath a dimmed overlay exactly
+// as it is drawn without the overlay: its bottom line stays visible and its
+// list keeps the row count it has when no overlay covers it.
+func (m *tuiModel) renderBaseForOverlay() string {
+	prev := m.overlayBase
+	m.overlayBase = true
+	defer func() { m.overlayBase = prev }()
+	return m.renderBaseScreen()
 }

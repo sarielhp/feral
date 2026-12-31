@@ -1,0 +1,33 @@
+package email
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestReviewDec29NestedDraft(t *testing.T) {
+	raw := strings.Join([]string{
+		"Subject: Nested draft",
+		"MIME-Version: 1.0",
+		"Content-Type: multipart/mixed; boundary=outer", "", "--outer",
+		"Content-Type: multipart/alternative; boundary=inner", "", "--inner",
+		"Content-Type: text/plain; charset=utf-8", "", "the actual body",
+		"--inner", "Content-Type: text/html", "", "<p>the actual body</p>", "--inner--",
+		"--outer", "Content-Type: text/plain; name=notes.txt", "Content-Disposition: attachment; filename=notes.txt", "", "attachment content", "--outer--", "",
+	}, "\r\n")
+	cm, err := ParseRFC822ToCompose([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(cm.Body) != "the actual body" {
+		t.Fatalf("resumed body=%q, attachments=%d", cm.Body, len(cm.Attachments))
+	}
+}
+
+func TestReviewDec29PartialDraft(t *testing.T) {
+	raw := strings.Join([]string{"Subject: draft", "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=outer", "", "--outer", "Content-Type: text/plain", "", "actual body", "--outer", "Content-Disposition: attachment; filename=notes.txt", "Content-Type: application/octet-stream", "Content-Transfer-Encoding: base64", "", "%invalid%", "--outer--", ""}, "\r\n")
+	cm, err := ParseRFC822ToCompose([]byte(raw))
+	if err == nil && len(cm.Attachments) == 0 {
+		t.Fatalf("draft lost its attachment without warning, body=%q", cm.Body)
+	}
+}

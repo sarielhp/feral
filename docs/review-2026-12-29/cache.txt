@@ -1,0 +1,42 @@
+package cache
+
+import (
+	"os"
+	"testing"
+
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/email"
+)
+
+func TestReviewDec29ReadConfirmation(t *testing.T) {
+	account := cachedir.At(t.TempDir())
+	ids := []email.ID{"m"}
+	if err := MarkIDsRead(account, ids, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkIDsUnread(account, ids); err != nil {
+		t.Fatal(err)
+	}
+	// Only the first operation succeeds on the server, after the second failed.
+	if err := ConfirmReads(account, ids); err != nil {
+		t.Fatal(err)
+	}
+	if mark, ok := LoadPendingReads(account)["m"]; !ok || mark.Read {
+		t.Fatalf("unread request is no longer pending: %+v", mark)
+	}
+}
+
+func TestReviewDec29NullCache(t *testing.T) {
+	account := cachedir.At(t.TempDir())
+	if err := os.WriteFile(readStateFile.path(account.Path()), []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("mark read panicked: %v", p)
+		}
+	}()
+	if err := MarkIDsRead(account, []email.ID{"m"}, nil); err == nil {
+		t.Fatal("should refuse corrupted read state")
+	}
+}

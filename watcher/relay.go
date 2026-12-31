@@ -16,18 +16,23 @@ const relayReminder = 30 * time.Minute
 
 // relayTracker remembers, per relay account, whether the last check found it
 // wrong and when that was last announced, so an alert fires when a relay
-// goes wrong and then only as a reminder. It lives in memory: a restarted
-// watcher announces a stale relay once more, which is what a person who just
-// started it wants.
+// goes wrong and then only as a reminder. badSince is the time of the first
+// not-OK check in the current unbroken run: a relay is announced only after
+// it has stayed wrong for inboxage.AlertGrace, and any OK check resets that
+// clock. It lives in memory: a restarted watcher announces a stale relay
+// once more (after the grace), which is what a person who just started it
+// wants.
 type relayTracker struct {
-	alerted map[string]time.Time
+	alerted  map[string]time.Time
+	badSince map[string]time.Time
 }
 
 // checkRelay polls a relay account: it is not announced for new mail -- its
 // mail passes through on its way elsewhere -- but checked for mail that has
-// sat in its inbox too long. A stale or uncheckable relay is reported, never
-// returned as a poll error: it says nothing about the network, and backing
-// off would only delay seeing it clear.
+// sat in its inbox too long. A stale or uncheckable relay is reported once
+// it has stayed wrong for inboxage.AlertGrace, never returned as a poll
+// error: it says nothing about the network, and backing off would only
+// delay seeing it clear.
 func checkRelay(ctx context.Context, deps Deps, rep report.Reporter, account cfg_acc.AccountConfig, now time.Time) {
 	var st inboxage.Status
 	client, err := deps.client(account)
@@ -43,19 +48,34 @@ func checkRelay(ctx context.Context, deps Deps, rep report.Reporter, account cfg
 		deps.forget(account.Name)
 	}
 	if deps.relays == nil {
-		deps.relays = &relayTracker{alerted: map[string]time.Time{}}
+		deps.relays = &relayTracker{alerted: map[string]time.Time{}, badSince: map[string]time.Time{}}
 	}
 	deps.relays.record(deps, rep, st, now)
 }
 
 // record reports a relay's status when it changed or a reminder is due.
+// A not-OK status says nothing until the relay has been wrong continuously
+// for inboxage.AlertGrace; an OK status resets that clock, and reports
+// "drained" only if the relay had been announced.
 func (r *relayTracker) record(deps Deps, rep report.Reporter, st inboxage.Status, now time.Time) {
+	if r.badSince == nil {
+		r.badSince = map[string]time.Time{}
+	}
 	last, wasBad := r.alerted[st.Account]
 	if st.OK() {
+		delete(r.badSince, st.Account)
 		if wasBad {
 			delete(r.alerted, st.Account)
 			rep.Infof("watch: %s", st.Summary(now))
 		}
+		return
+	}
+	since, bad := r.badSince[st.Account]
+	if !bad {
+		r.badSince[st.Account] = now
+		since = now
+	}
+	if now.Sub(since) < inboxage.AlertGrace {
 		return
 	}
 	if wasBad && now.Sub(last) < relayReminder {

@@ -27,6 +27,8 @@ func aliasSession(t *testing.T, book *contacts.Book) (*Session, *bytes.Buffer, *
 		app.FlagDryRun, app.FlagReadOnly, app.FlagJSON = false, false, false
 		cfg_g.ForbidConfigWrites(false)
 		flagContactAliasName, flagContactAliasRenameOld = "", false
+		flagContactAliasForce = false
+		flagAliasLogN = defaultAliasLogLimit
 		flagLookupLimit, flagLookupAll = contacts.DefaultLookupLimit, false
 	})
 	return session, &out, &errBuf
@@ -36,6 +38,8 @@ func execAlias(t *testing.T, session *Session, args ...string) error {
 	t.Helper()
 	app.FlagDryRun, app.FlagReadOnly, app.FlagJSON = false, false, false
 	flagContactAliasName, flagContactAliasRenameOld = "", false
+	flagContactAliasForce = false
+	flagAliasLogN = defaultAliasLogLimit
 	cliApp := InitCLI(session)
 	cliApp.Stdout, cliApp.Stderr = session.Out, session.Err
 	return cliApp.Execute(args)

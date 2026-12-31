@@ -261,6 +261,30 @@ func TestRuleFromMessageArchiveFilesIntoArchiveFolder(t *testing.T) {
 	}
 }
 
+// The folder picker may open before the account's archive folder is known: the
+// answer lands behind it and leaves both the tree and the pick alone.
+func TestRuleFolderPickerOpensBeforeTheArchiveAnswer(t *testing.T) {
+	f := ruleFormModel(t)
+	m := f.m
+	answer := pressRule(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("K")})
+	form := m.ruleForm
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
+	if !form.deferLoad || !m.ruleFolderPicking {
+		t.Fatalf("loading %v, picking %v; want the picker open before the answer", form.deferLoad, m.ruleFolderPicking)
+	}
+	settleRule(t, m, answer)
+	if form.archiveFolder != "Archive" || m.keyScreen() != scrRuleFolderPick || form.folder != "" {
+		t.Fatalf("after the answer: archive %q, screen %s, folder %q", form.archiveFolder, m.keyScreen(), form.folder)
+	}
+	for i := 0; i < 5 && m.entries[m.cursor].Node.FullName != "Projects"; i++ {
+		pressRule(t, m, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	pressRule(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if form.folder != "Projects" || m.keyScreen() != scrRuleForm {
+		t.Errorf("picked %q on screen %s, want Projects on the form", form.folder, m.keyScreen())
+	}
+}
+
 // With no sender to match on, the subject is pre-filled -- the whole
 // subject, editable down to a prefix -- and switching the match kind from
 // the sender keeps the typed subject.
@@ -443,6 +467,32 @@ func TestRuleFromMessageEscCancels(t *testing.T) {
 	}
 	if problems := f.m.stateProblems(); len(problems) != 0 {
 		t.Fatalf("state problems after Esc: %v", problems)
+	}
+}
+
+// On a 40x15 screen a long archive-folder note must not push the form's
+// fields out of the cropped dialog.
+func TestRuleForm_NoteKeepsFieldsVisibleAt40x15(t *testing.T) {
+	f := ruleFormModel(t)
+	m := f.m
+	m.width, m.height = 40, 15
+	openRuleForm(t, f)
+	form := m.ruleForm
+	form.action = ruleActionFolder
+	form.err = `archive folder: archive target folder not found on server (neither 'Archive' nor 'Received' exists)`
+	view := ansi.Strip(m.View())
+	for _, label := range []string{"Match on:", "Action:", "Folder:"} {
+		if !strings.Contains(view, label) {
+			t.Errorf("40x15 rule form lost field label %q:\n%s", label, view)
+		}
+	}
+	if !strings.Contains(view, "…") {
+		t.Errorf("40x15 rule form did not mark the capped note with an ellipsis:\n%s", view)
+	}
+	for _, line := range strings.Split(view, "\n") {
+		if w := ansi.StringWidth(line); w > m.width {
+			t.Errorf("line is %d cells at width %d: %q", w, m.width, line)
+		}
 	}
 }
 

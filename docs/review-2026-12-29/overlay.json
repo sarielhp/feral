@@ -1,0 +1,28 @@
+{
+  "Replace": {
+    "app/review_20261229_test.go": "docs/review-2026-12-29/app.txt",
+    "backend/gmail/review_20261229_test.go": "docs/review-2026-12-29/backend--gmail.txt",
+    "backend/jmap/review_20261229_test.go": "docs/review-2026-12-29/backend--jmap.txt",
+    "backend/mbox/review_20261229_test.go": "docs/review-2026-12-29/backend--mbox.txt",
+    "backend/outlook/review_20261229_test.go": "docs/review-2026-12-29/backend--outlook.txt",
+    "cache/review_20261229_test.go": "docs/review-2026-12-29/cache.txt",
+    "calendar/google/review_20261229_test.go": "docs/review-2026-12-29/calendar--google.txt",
+    "calendar/review_20261229_test.go": "docs/review-2026-12-29/calendar.txt",
+    "cfg_g/review_20261229_test.go": "docs/review-2026-12-29/cfg_g.txt",
+    "cli/review_20261229_test.go": "docs/review-2026-12-29/cli.txt",
+    "contacts/review_20261229_test.go": "docs/review-2026-12-29/contacts.txt",
+    "contactsui/review_20261229_test.go": "docs/review-2026-12-29/contactsui.txt",
+    "draft/review_20261229_test.go": "docs/review-2026-12-29/draft.txt",
+    "email/review_20261229_test.go": "docs/review-2026-12-29/email.txt",
+    "label/review_20261229_test.go": "docs/review-2026-12-29/label.txt",
+    "last/review_20261229_test.go": "docs/review-2026-12-29/last.txt",
+    "organize/review_20261229_test.go": "docs/review-2026-12-29/organize.txt",
+    "outlookids/review_20261229_test.go": "docs/review-2026-12-29/outlookids.txt",
+    "runner/review_20261229_test.go": "docs/review-2026-12-29/runner.txt",
+    "scan/review_20261229_test.go": "docs/review-2026-12-29/scan.txt",
+    "snooze/review_20261229_test.go": "docs/review-2026-12-29/snooze.txt",
+    "transfer/review_20261229_test.go": "docs/review-2026-12-29/transfer.txt",
+    "tui/review_20261229_test.go": "docs/review-2026-12-29/tui.txt",
+    "watcher/review_20261229_test.go": "docs/review-2026-12-29/watcher.txt"
+  }
+}

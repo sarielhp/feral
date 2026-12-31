@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"mime"
@@ -215,12 +216,14 @@ func evaluateSender(rep report.Reporter, msgID email.ID, localEmail *mail.Messag
 // scanUncachedMessage runs bogofilter and the content checks on one message
 // and returns what fired, with bogofilter's spamicity.
 func scanUncachedMessage(emailBytes []byte, localEmail *mail.Message, subject string, config *cfg_g.Config) (*Response, msg.Checks, float32, error) {
+	// An untrained filter has no say; the other checks still have theirs, and
+	// Emails says how to train it.
 	cr, bogoErr := classifyWithBogofilter(emailBytes)
-	if bogoErr != nil {
+	if bogoErr != nil && !errors.Is(bogoErr, errUntrained) {
 		return nil, 0, 0, bogoErr
 	}
 	action := "no action"
-	if cr.IsSpam {
+	if bogoSpamVerdict(cr, config) {
 		action = "reject"
 	}
 	resp := &Response{
@@ -245,18 +248,23 @@ func scanUncachedMessage(emailBytes []byte, localEmail *mail.Message, subject st
 	}
 	h := checkContentHeuristics(subject, bodyStr, config)
 	applyHeuristicSymbols(resp, h)
-	return resp, contentChecks(h, cr, config), float32(cr.Score), nil
+	return resp, contentChecks(h, cr, config), float32(cr.Score), bogoErr
+}
+
+// bogoSpamVerdict is bogofilter's own verdict, unless a score_threshold is
+// configured, in which case the threshold replaces it.
+func bogoSpamVerdict(cr ClassifierResult, config *cfg_g.Config) bool {
+	if config != nil && config.ScoreThreshold > 0 {
+		return cr.Score >= config.ScoreThreshold
+	}
+	return cr.IsSpam
 }
 
 // contentChecks turns bogofilter's result and the heuristics into check bits.
 // A score_threshold, when set, replaces bogofilter's own spam cutoff.
 func contentChecks(h heuristicResult, cr ClassifierResult, config *cfg_g.Config) msg.Checks {
 	var c msg.Checks
-	bogoSpam := cr.IsSpam
-	if config.ScoreThreshold > 0 {
-		bogoSpam = cr.Score >= config.ScoreThreshold
-	}
-	if bogoSpam {
+	if bogoSpamVerdict(cr, config) {
 		c |= msg.CheckBogofilter
 	}
 	if h.IsBlockedLang || h.IsNlpBlocked {
@@ -311,6 +319,7 @@ type scanRun struct {
 	config    *cfg_g.Config
 	stamp     uint32
 	collector *scanCollector
+	untrained sync.Once // says once that the filter is not trained
 }
 
 // scanOne judges one message, unless the user decided it or its evidence is
@@ -395,7 +404,9 @@ func (r *scanRun) judge(msgID email.ID, emailBytes []byte, prior *msg.Info, dec 
 		}
 	}
 	resp, checks, bogo, err := scanUncachedMessage(emailBytes, localEmail, subject, r.config)
-	if err != nil {
+	if errors.Is(err, errUntrained) {
+		r.untrained.Do(func() { r.rep.Warnf("%v\n", err) })
+	} else if err != nil {
 		return nil, ev, err
 	}
 	ev.Checks, ev.BogoScore = checks, bogo

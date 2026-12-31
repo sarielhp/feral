@@ -190,14 +190,8 @@ type llmMessage struct {
 	body                string
 }
 
-// readMessageForLLM fetches a message through the accessor and decodes what
-// a prompt needs from it.
-func (m *tuiModel) readMessageForLLM(id email.ID) (llmMessage, error) {
-	return readMessageForLLMFrom(m.client, id)
-}
-
-// readMessageForLLMFrom is readMessageForLLM over an explicit client, for
-// a request running on a command goroutine over the client it captured.
+// readMessageForLLMFrom reads a message for a prompt over client, which a
+// command captures before it runs: the account on screen may change meanwhile.
 func readMessageForLLMFrom(client mailclient.MailClient, id email.ID) (llmMessage, error) {
 	if client == nil {
 		return llmMessage{}, fmt.Errorf("could not retrieve email content: no mail client")
@@ -222,11 +216,11 @@ func readMessageForLLMFrom(client mailclient.MailClient, id email.ID) (llmMessag
 }
 
 func (m *tuiModel) summarizeEmailCmd(id email.ID) tea.Cmd {
+	client, cfg := m.client, m.Config()
+	if cfg == nil {
+		cfg = m.cfg
+	}
 	return func() tea.Msg {
-		cfg := m.Config()
-		if cfg == nil {
-			cfg = m.cfg
-		}
 		if cfg == nil {
 			return summaryLoadedMsg{id: id, err: fmt.Errorf("configuration not loaded")}
 		}
@@ -235,7 +229,7 @@ func (m *tuiModel) summarizeEmailCmd(id email.ID) tea.Cmd {
 
 		// Through the accessor: summarizing runs in the background, so a
 		// download here costs nothing the user is waiting on.
-		lm, err := m.readMessageForLLM(id)
+		lm, err := readMessageForLLMFrom(client, id)
 		if err != nil {
 			return summaryLoadedMsg{id: id, err: err}
 		}

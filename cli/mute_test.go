@@ -107,3 +107,21 @@ func TestMsgMuteReadOnlyAndDryRun(t *testing.T) {
 		t.Errorf("--dry-run wrote %v", got)
 	}
 }
+
+// The key is the sender's Message-ID, so it is cleaned before it is printed.
+func TestMsgMutePrintsNoControlFromTheKey(t *testing.T) {
+	session, out := muteSession(t)
+	raw := "From: a@example.com\r\nSubject: x\r\nMessage-ID: <evil\x1b]0;owned\x07@example.com>\r\n\r\nbody\r\n"
+	if err := msg.Store(session.Config.AccountCacheFor(session.Config.Accounts[0]), "evil1", []byte(raw), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := muteByIDs(session, []string{"evil1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := listMuted(session); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(out.String(), "\x1b\x07") {
+		t.Errorf("a control character reached the terminal: %q", out.String())
+	}
+}

@@ -160,24 +160,47 @@ func EmbedCompactOSC8Hyperlinks(text string, maxWidth int) string {
 	if maxWidth < 4 || !SupportsOSC8Hyperlinks() {
 		return text
 	}
-	return linkOrOSC8Regex.ReplaceAllStringFunc(text, func(link string) string {
-		target, punct := cleanTrailingPunct(link)
-		if strings.HasPrefix(link, "\x1b]8;;") {
-			parts := osc8LinkPartsRegex.FindStringSubmatch(link)
-			if len(parts) != 3 || parts[1] != parts[2] {
-				return link
-			}
-			target, punct = parts[1], ""
-		}
-		if target == "" {
+	matches := linkOrOSC8Regex.FindAllStringIndex(text, -1)
+	if matches == nil {
+		return text
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		sb.WriteString(text[last:start])
+		bracketed := start > 0 && end < len(text) && text[start-1] == '<' && text[end] == '>'
+		sb.WriteString(compactOSC8Link(text[start:end], maxWidth, bracketed))
+		last = end
+	}
+	sb.WriteString(text[last:])
+	return sb.String()
+}
+
+// compactOSC8Link shortens one URL or compact OSC8 link to at most maxWidth
+// cells; an angle-bracketed URL reserves two cells for its "<" and ">",
+// which sit outside the match.
+func compactOSC8Link(link string, maxWidth int, bracketed bool) string {
+	budget := maxWidth
+	if bracketed && budget > 4 {
+		budget -= 2
+	}
+	target, punct := cleanTrailingPunct(link)
+	if strings.HasPrefix(link, "\x1b]8;;") {
+		parts := osc8LinkPartsRegex.FindStringSubmatch(link)
+		if len(parts) != 3 || parts[1] != parts[2] {
 			return link
 		}
-		display := target
-		if VisibleStringWidth(display) > maxWidth {
-			display = truncateWord(display, maxWidth-3) + "..."
-		}
-		return FormatOSC8Link(target, display) + punct
-	})
+		target, punct = parts[1], ""
+	}
+	if target == "" {
+		return link
+	}
+	display := target
+	if VisibleStringWidth(display) > budget {
+		display = truncateWord(display, budget-3) + "..."
+	}
+	return FormatOSC8Link(target, display) + punct
 }
 
 var (

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -303,6 +304,12 @@ func TestSpamUnknownFolderBlocksUndo(t *testing.T) {
 // records the local indexes and rules against the wrong account.
 func TestBlockSenderUsesMessageAccount(t *testing.T) {
 	m, personal, work := unifiedFixture()
+	work.Labels = []string{"Inbox", "Trash"}
+	work.Cfg.ConfigDir = t.TempDir()
+	file := &cfg_g.FileConfig{Accounts: &[]cfg_acc.AccountConfig{{Name: "Work", Type: "jmap"}}}
+	if err := cfg_g.SaveConfigFile(filepath.Join(work.Cfg.ConfigDir, "config.json"), file); err != nil {
+		t.Fatal(err)
+	}
 	m.expandedThreads = make(map[threadKey]bool)
 	m.detachedIDs = make(map[email.ID]bool)
 	for i := range m.rawEmails {

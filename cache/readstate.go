@@ -52,6 +52,9 @@ func loadStateStrict(downloadDir string, sf stateFile) (map[email.ID]bool, error
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("decode %s cache: %w", sf.load, err)
 	}
+	if state == nil {
+		return nil, fmt.Errorf("null %s cache", sf.load)
+	}
 	return state, nil
 }
 
@@ -167,7 +170,7 @@ func UpdateRepliedState(account cachedir.Account, apply func(map[email.ID]bool))
 // MarkIDsRead records ids as read, a mark the user made here. It locks
 // downloadDir, reloads persistent state so concurrent committed writes are not
 // lost, merges snapshot and ids, and saves atomically. Each of ids is also
-// recorded as pending until ConfirmReads, so a server sync cannot undo it.
+// recorded as pending until the server confirms it, so a server sync cannot undo it.
 func MarkIDsRead(account cachedir.Account, ids []email.ID, snapshot map[email.ID]bool) error {
 	return updateReadAndPending(account, func(state map[email.ID]bool, pending map[email.ID]PendingRead) {
 		for id, marked := range snapshot {

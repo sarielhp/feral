@@ -1,11 +1,12 @@
 package gmail_test
 
 import (
-	"github.com/sarielhp/feral/backend/gmail"
-	"github.com/sarielhp/feral/cfg_g"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/sarielhp/feral/backend/gmail"
+	"github.com/sarielhp/feral/cfg_g"
 )
 
 func TestDecodeGmailRaw(t *testing.T) {
@@ -72,12 +73,7 @@ func TestDecodeGmailRaw(t *testing.T) {
 	}
 }
 
-// TestGetTokenPath_MigratesOldSanitizedTokenForward is H4's regression: an
-// account name holding a character outside [A-Za-z0-9_-] sanitizes
-// differently now than it did before H4, so a token saved under the old
-// name would otherwise look missing and force an unnecessary
-// re-authentication. GetTokenPath must find and move it forward itself.
-func TestGetTokenPath_MigratesOldSanitizedTokenForward(t *testing.T) {
+func TestGetTokenPathPreservesLegacyFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	accName := "corp.com"
 	cfg := &gmail.Config{SelectedAccount: cfg_g.AccountName(accName), Paths: cfg_g.Paths{ConfigDir: tmpDir}}
@@ -92,14 +88,14 @@ func TestGetTokenPath_MigratesOldSanitizedTokenForward(t *testing.T) {
 		t.Fatalf("test fixture invalid: %q sanitizes the same both ways", accName)
 	}
 
-	data, err := os.ReadFile(newPath)
+	data, err := os.ReadFile(oldPath)
 	if err != nil {
-		t.Fatalf("expected the old token migrated to %q: %v", newPath, err)
+		t.Fatalf("unexpected token change at %q: %v", newPath, err)
 	}
 	if string(data) != `{"access_token":"old-token"}` {
-		t.Errorf("migrated token content mismatch: got %q", data)
+		t.Errorf("legacy token changed: got %q", data)
 	}
-	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
-		t.Errorf("expected old token file removed, stat err = %v", err)
+	if _, err := os.Stat(newPath); !os.IsNotExist(err) {
+		t.Errorf("unexpected token change at %v", err)
 	}
 }

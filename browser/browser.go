@@ -21,7 +21,7 @@ func OpenWith(browserCmd, target string) error {
 	if browserCmd == "" {
 		return fmt.Errorf("no browser command given")
 	}
-	return exec.Command(browserCmd, target).Start()
+	return launch(exec.Command(browserCmd, target))
 }
 
 // Open launches target using the platform's default browser.
@@ -33,9 +33,9 @@ func Open(target string) error {
 	case "linux":
 		return openLinux(target)
 	case "darwin":
-		return exec.Command("open", target).Start()
+		return launch(exec.Command("open", target))
 	case "windows":
-		return windowsCmd(target).Start()
+		return launch(windowsCmd(target))
 	default:
 		return fmt.Errorf("unsupported platform: %s", runtime.GOOS)
 	}
@@ -46,7 +46,7 @@ func openLinux(target string) error {
 
 	var errs []string
 	for _, launcher := range launchers {
-		err := exec.Command(launcher, target).Start()
+		err := launch(exec.Command(launcher, target))
 		if err == nil {
 			return nil
 		}
@@ -57,4 +57,13 @@ func openLinux(target string) error {
 
 func windowsCmd(target string) *exec.Cmd {
 	return exec.Command("rundll32", "url.dll,FileProtocolHandler", target)
+}
+
+// launch waits off the caller's path so an exited opener is reaped.
+func launch(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

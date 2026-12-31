@@ -5,7 +5,7 @@ parent: 'feral config'
 
 # feral config sync
 
-Keep this machine's configuration in step with sync_dir, a directory that another program -- git, sync_all -- carries between machines. A change made on one side since the last sync is copied to the other, a deletion included; a setting both sides changed differently is a conflict, listed every sync and kept as each side has it until --take settles it or it is edited again on one side. Only the shared settings, signatures and the aliases given to contacts travel: never a password, a key or a token, nor this machine's paths, editor, browser, read_only or default_account, nor an mbox account. An account that arrives needs a sign-in here; one removed elsewhere leaves this machine's config, and its token and cache stay to be deleted by hand. feral never runs git: commit, push and pull the directory around a sync.
+Keep this machine's configuration in step with sync_dir, a directory that another program -- git, sync_all -- carries between machines. A change made on one side since the last sync is copied to the other, a deletion included; a setting both sides changed differently is a conflict, listed every sync and kept as each side has it until --take settles it or it is edited again on one side. Only the shared settings and signatures travel: never a password, a key or a token, nor this machine's paths, editor, browser, read_only or default_account, nor an mbox account. An account that arrives needs a sign-in here; one removed elsewhere leaves this machine's config, and its token and cache stay to be deleted by hand. feral never runs git: commit, push and pull the directory around a sync.
 
 ## Usage
 

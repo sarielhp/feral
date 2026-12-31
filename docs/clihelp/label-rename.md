@@ -32,6 +32,7 @@ feral label rename <old_name> <new_name>
 | `--json` | Emit result as JSON on stdout |
 | `--logappend` | Append to existing logs instead of truncating |
 | `--version` | Print the version number and exit |
+| `--merge` | Merge into an existing Gmail user label. |
 
 ## Examples
 

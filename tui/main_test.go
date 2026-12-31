@@ -40,6 +40,7 @@ func recordOpenedBrowserFile(path string, _ string) error {
 func TestMain(m *testing.M) {
 	openSystemFile = recordOpenedFile
 	noticeExpiry = func(time.Duration) tea.Cmd { return func() tea.Msg { return noticeExpiredMsg{} } }
+	unspamMinDuration = 0
 	openBrowserFile = recordOpenedBrowserFile
 	home, err := os.MkdirTemp(testTempRoot(), "feral_tui_home_")
 	if err != nil {

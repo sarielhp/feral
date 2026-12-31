@@ -99,8 +99,7 @@ func linkListCmd(session *Session) clihelp.Command {
 		Description: "List link names and what each one runs.",
 		LongDescription: "Each link with what it runs and its state: ok; no symlink; symlink elsewhere (a file " +
 			"of that name that is not this feral); not on PATH (the symlink is there, but typing the name does " +
-			"not reach it); account missing (its account was removed -- running it fails until an account of " +
-			"that name exists again).",
+			"not reach it); account missing or disabled (recreate the link after checking its account).",
 		UsageLine: "feral link list",
 		Args:      clihelp.NoArgs,
 		Run: func(_ *clihelp.Context) error {
@@ -323,6 +322,9 @@ func runLinkList(session *Session) error {
 
 // linkState is a link's state for `link list`.
 func linkState(name string, l cfg_g.Link, accounts []cfg_acc.AccountConfig, exe string) string {
+	if l.Disabled {
+		return "disabled"
+	}
 	if l.Account != "" && !slices.ContainsFunc(accounts, func(acc cfg_acc.AccountConfig) bool {
 		return strings.EqualFold(acc.Name, l.Account)
 	}) {

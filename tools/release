@@ -13,7 +13,8 @@ HELP = <<~TEXT
 
   Publish a release: commit, bump the version, push, tag, install.
 
-    1. Commit the pending work as <message>, after the fast gate (tools/commit).
+    1. Commit the pending work as <message> after fast static checks (or a
+       matching verified gate); the full test gate runs once in step 2.
        With a clean tree there is nothing to commit; leave <message> out and
        the current HEAD is released.
     2. Bump the patch version in VERSION, sync app/constants.go, regenerate

@@ -58,6 +58,18 @@ func AccountNames(accounts []cfg_acc.AccountConfig) []string {
 	return names
 }
 
+// NamedAccount resolves stored references without falling back to a
+// display name, alias, backend type, or the default account.
+func NamedAccount(accounts []cfg_acc.AccountConfig, name string) (*cfg_acc.AccountConfig, error) {
+	acc, err := single(accounts, name, func(a cfg_acc.AccountConfig) bool {
+		return name != "" && strings.EqualFold(a.Name, name)
+	})
+	if err == nil && acc == nil {
+		err = &UnknownAccountError{Ident: name, Available: AccountNames(accounts)}
+	}
+	return acc, err
+}
+
 // Lookup finds the one account an identifier names.
 //
 // Identifiers are tried in order of how specifically they identify an account:

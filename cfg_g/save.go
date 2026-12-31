@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -230,11 +231,12 @@ func renderMainConfig(configPath string, fc *FileConfig) (sharedFile, error) {
 	if err = json.Unmarshal(cloneData, &clone); err != nil {
 		return sharedFile{}, fmt.Errorf("failed to restore clone config: %w", err)
 	}
-	if clone.Accounts != nil {
-		for i := range *clone.Accounts {
-			acc := &(*clone.Accounts)[i]
-			*acc = cfg_acc.AccountConfig{Name: acc.Name, Type: acc.Type}
-		}
+	if clone.Accounts == nil {
+		clone.Accounts = &[]cfg_acc.AccountConfig{}
+	}
+	for i := range *clone.Accounts {
+		acc := &(*clone.Accounts)[i]
+		*acc = cfg_acc.AccountConfig{Name: acc.Name, Type: acc.Type}
 	}
 	clone.Whitelist = nil
 	clone.Blacklist = nil
@@ -266,6 +268,14 @@ func SaveConfigFile(configPath string, fc *FileConfig) error {
 		return fmt.Errorf("locking %s: %w", configPath, err)
 	}
 
+	if renameErr := checkNoPendingRename(configDir); renameErr != nil {
+		return renameErr
+	}
+	if fc.Accounts != nil {
+		if ownerErr := CheckAccountPaths(*fc.Accounts); ownerErr != nil {
+			return ownerErr
+		}
+	}
 	files, err := renderSharedFiles(configPath, fc)
 	if err != nil {
 		return err
@@ -480,4 +490,64 @@ func saveAccountToDisk(configDir string, acc *cfg_acc.AccountConfig) error {
 		return err
 	}
 	return s.writePlan(configDir, plan)
+}
+
+// RetireAccount separates retained settings from a future account with
+// the same name. The caller removed the account from config.json under
+// its lock. Remove the password before moving any user files.
+func RetireAccount(configDir, name string) (string, error) {
+	if configWritesForbidden.Load() {
+		return "", ErrConfigWriteForbidden
+	}
+	src, err := accountSettingsDir(configDir, name, false)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("cannot safely retire %s", src)
+	}
+	if scrubErr := clearAccountPassword(filepath.Join(src, "account.json")); scrubErr != nil {
+		return "", scrubErr
+	}
+	root := filepath.Join(configDir, "removed-accounts")
+	if mkdirErr := os.MkdirAll(root, 0700); mkdirErr != nil {
+		return "", mkdirErr
+	}
+	dest, err := os.MkdirTemp(root, SanitizeLabelForCache(name)+"-")
+	if err != nil {
+		return "", err
+	}
+	return dest, os.Rename(src, filepath.Join(dest, "settings"))
+}
+
+func clearAccountPassword(path string) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if formatErr := checkSharedFormat(path, data); formatErr != nil {
+		return formatErr
+	}
+	var account map[string]json.RawMessage
+	if decodeErr := json.Unmarshal(data, &account); decodeErr != nil {
+		return decodeErr
+	}
+	for key := range account {
+		if strings.EqualFold(key, "password") {
+			delete(account, key)
+		}
+	}
+	data, err = json.Marshal(account)
+	if err != nil {
+		return err
+	}
+	_, err = writeShared(path, data)
+	return err
 }

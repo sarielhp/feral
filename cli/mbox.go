@@ -116,10 +116,12 @@ func downloadSingleLabel(client mailclient.Reader, folder label.Folder, mboxPath
 
 	downloadDir := client.Config().AccountCache
 	var newEmails [][]byte
+	unread := 0
 
 	for _, msgID := range messageIDs {
 		rawBytes, readErr := msg.Read(downloadDir, msgID)
 		if readErr != nil {
+			unread++
 			continue
 		}
 		if !overwrite && existingCount > 0 {
@@ -136,15 +138,28 @@ func downloadSingleLabel(client mailclient.Reader, folder label.Folder, mboxPath
 		newEmails = append(newEmails, rawBytes)
 	}
 
+	var incomplete error
+	if unread > 0 {
+		incomplete = fmt.Errorf("%d of the %d messages of %s could not be read and are not in the archive", unread, len(messageIDs), display)
+	}
+	if incomplete != nil && overwrite {
+		// The file being replaced may hold what could not be read.
+		return 0, 0, fmt.Errorf("%s left as it was: %w", mboxPath, incomplete)
+	}
+
 	newCount := len(newEmails)
 	if dryRun {
 		printDryRunStatus(session.out(), display, mboxPath, newCount, existingCount, overwrite)
-		return newCount, existingCount, nil
+		return newCount, existingCount, incomplete
+	}
+
+	if newCount == 0 && incomplete == nil {
+		fmt.Fprintf(session.errOut(), "%s %s -> %s: up to date (%d message(s) already archived)\n", app.PrefixInfo, display, mboxPath, existingCount)
+		return 0, existingCount, nil
 	}
 
 	if newCount == 0 {
-		fmt.Fprintf(session.errOut(), "%s %s -> %s: up to date (%d message(s) already archived)\n", app.PrefixInfo, display, mboxPath, existingCount)
-		return 0, existingCount, nil
+		return 0, existingCount, incomplete
 	}
 
 	appended, err := writeMessagesToMbox(mboxPath, newEmails, overwrite)
@@ -153,7 +168,7 @@ func downloadSingleLabel(client mailclient.Reader, folder label.Folder, mboxPath
 	}
 
 	printDownloadStatus(session.out(), display, mboxPath, appended, existingCount, overwrite)
-	return appended, existingCount, nil
+	return appended, existingCount, incomplete
 }
 
 func printDryRunStatus(w io.Writer, display, mboxPath string, newCount, existingCount int, overwrite bool) {
@@ -193,6 +208,7 @@ func downloadRecursive(client mailclient.Reader, prefix, destDir string, dryRun,
 
 	totalNew := 0
 	totalFolders := 0
+	var failed []string
 	prefixLower := strings.ToLower(prefix)
 
 	for _, lbl := range allLabels {
@@ -209,13 +225,14 @@ func downloadRecursive(client mailclient.Reader, prefix, destDir string, dryRun,
 
 		targetMbox, err := resolveSafeMboxPath(destDir, relPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "  %s Skipping label %q: %v\n", app.PrefixError, lbl, err)
+			fmt.Fprintf(session.errOut(), "  %s Skipping label %q: %v\n", app.PrefixError, lbl, err)
+			failed = append(failed, lbl)
 			continue
 		}
 		newCount, _, err := downloadSingleLabel(client, label.FromServer(lbl), targetMbox, dryRun, overwrite, session)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "  %s Error downloading %s: %v\n", app.PrefixError, lbl, err)
-			continue
+			fmt.Fprintf(session.errOut(), "  %s Error downloading %s: %v\n", app.PrefixError, lbl, err)
+			failed = append(failed, lbl)
 		}
 		if newCount > 0 {
 			totalNew += newCount
@@ -228,6 +245,9 @@ func downloadRecursive(client mailclient.Reader, prefix, destDir string, dryRun,
 		fmt.Fprintf(session.out(), "Finished dry run: %d new message(s) across %d folder(s) would be downloaded.\n", totalNew, totalFolders)
 	} else {
 		fmt.Fprintf(session.errOut(), "%s Finished: downloaded %d new message(s) across %d folder(s).\n", app.PrefixSuccess, totalNew, totalFolders)
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%d of %d folder(s) not fully downloaded: %s", len(failed), len(allLabels), strings.Join(failed, ", "))
 	}
 	return nil
 }
@@ -281,67 +301,30 @@ func writeMessagesToMbox(mboxPath string, newRawEmails [][]byte, overwrite bool)
 		return 0, nil
 	}
 
-	dir := filepath.Dir(mboxPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return 0, fmt.Errorf("failed to create directory %q: %w", dir, err)
-	}
-
-	tmpPath := mboxPath + ".tmp"
-	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	release, err := lockArchive(mboxPath)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create temp mbox: %w", err)
+		return 0, err
 	}
-
-	if !overwrite {
-		srcFile, err := os.Open(mboxPath)
-		if err != nil && !os.IsNotExist(err) {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-			return 0, fmt.Errorf("failed to open existing mbox file: %w", err)
-		}
-		if err == nil {
-			_, copyErr := io.Copy(tmpFile, srcFile)
-			_ = srcFile.Close()
-			if copyErr != nil {
-				_ = tmpFile.Close()
-				_ = os.Remove(tmpPath)
-				return 0, fmt.Errorf("failed to copy existing mbox data: %w", copyErr)
+	defer release()
+	err = replaceArchive(mboxPath, func(f *os.File) error {
+		if !overwrite {
+			if copyErr := copyExistingArchive(f, mboxPath); copyErr != nil {
+				return copyErr
 			}
 		}
-	}
-
-	bw := bufio.NewWriterSize(tmpFile, 64*1024)
-	appended := 0
-	for _, raw := range newRawEmails {
-		fromAddr, dateVal := extractEnvelopeFromDate(raw)
-		if err := writeToMbox(bw, raw, fromAddr, dateVal); err != nil {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-			return 0, err
+		bw := bufio.NewWriterSize(f, 64*1024)
+		for _, raw := range newRawEmails {
+			from, date := extractEnvelopeFromDate(raw)
+			if writeErr := writeToMbox(bw, raw, from, date); writeErr != nil {
+				return writeErr
+			}
 		}
-		appended++
-	}
-
-	if err := bw.Flush(); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
+		return bw.Flush()
+	}, nil)
+	if err != nil {
 		return 0, err
 	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return 0, err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return 0, err
-	}
-
-	if err := os.Rename(tmpPath, mboxPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("failed to atomically update %q: %w", mboxPath, err)
-	}
-	return appended, nil
+	return len(newRawEmails), nil
 }
 
 func extractEnvelopeFromDate(rawBytes []byte) (string, time.Time) {

@@ -11,7 +11,6 @@ import (
 	"github.com/sarielhp/feral/terminal"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 // X leaves the mailing list the current message came from. The plan comes
@@ -46,6 +45,7 @@ type unsubDoneMsg struct {
 // promptUnsubscribe reads the current message's headers in the background
 // and opens the confirmation on what they say.
 func (m *tuiModel) promptUnsubscribe() (tea.Model, tea.Cmd) {
+	m.notice = ""
 	id := m.currentEmailID()
 	if id == "" {
 		return m, nil
@@ -122,13 +122,13 @@ func (m *tuiModel) handleUnsubPrepared(msg unsubPreparedMsg) (tea.Model, tea.Cmd
 	return m, nil
 }
 
-// kUnsubscribe answers the dialog: y carries the plan out, anything that
-// reads as no closes it, and every other key is swallowed.
+// kUnsubscribe answers the shared reminder/confirm dialog: y/Y carries the
+// plan out, n/N/Esc/Enter cancels, and any other key leaves it open.
 func (m *tuiModel) kUnsubscribe(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch k.String() {
-	case "y", "Y":
+	switch confirmAnswer(k) {
+	case confirmKeyYes:
 		return m.confirmUnsubscribe()
-	case "esc", "n", "N", "q", "Q", "c", "C":
+	case confirmKeyNo:
 		m.unsubDialog = nil
 		m.saveStatus = "Unsubscribe cancelled."
 		m.saveStatusTime = time.Now()
@@ -184,54 +184,64 @@ const unsubPreviewLines = 16
 
 func renderUnsubscribeDialog(m *tuiModel) string {
 	d := m.unsubDialog
-	width := min(80, max(24, m.width-4))
-	lines := wrapUnsubPreview(d.unsub.Preview(), max(10, width-6))
-
-	var content strings.Builder
-	content.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffaa00")).Render("UNSUBSCRIBE") + "\n\n")
-	content.WriteString(strings.Join(lines, "\n") + "\n\n")
+	if d == nil {
+		return ""
+	}
+	inner := confirmDialogInner(m.width)
+	body := make([]confirmBodyLine, 0, unsubPreviewLines+2)
+	for _, line := range wrapUnsubPreview(d.unsub.Preview(), max(10, inner)) {
+		body = append(body, confirmBodyLine{text: line})
+	}
 	if d.account != "" {
-		content.WriteString("  Account: " + d.account + "\n")
+		body = append(body, confirmBodyLine{text: "  Account: " + d.account})
 	}
 	if d.simulate {
-		content.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5555")).Render("  [RO] Read-only: y only reports; nothing is sent.") + "\n")
+		body = append(body, confirmBodyLine{text: "  [RO] Read-only: y only reports; nothing is sent."})
 	}
-	content.WriteString("\n" +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#ffaa00")).Bold(true).Render("  [y] Unsubscribe") + "   " +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render(markHints("[n/Esc] Cancel", hint{"[n/Esc] Cancel", "esc"})))
-
-	box := lipgloss.NewStyle().
-		Background(lipgloss.Color("#16162a")).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#ffaa00")).
-		Padding(1, 2).
-		Width(width).
-		Render(content.String())
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), box)
+	box := confirmDialog{
+		title:    "Unsubscribe?",
+		body:     body,
+		verb:     "Unsubscribe",
+		severity: confirmWarning,
+	}.render(m.width, m.height)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), box)
 }
 
-// wrapUnsubPreview breaks the preview into lines of at most width cells,
-// each continuation indented. A link is broken rather than cut: what is
-// confirmed is shown whole.
+// wrapUnsubPreview breaks the preview into lines of at most width cells.
+// A link is broken rather than cut: what is confirmed is shown whole. A
+// line that fits keeps its spacing; a long one wraps by words, preferring
+// a break after a colon so "POST to <url>" stays on one line.
 func wrapUnsubPreview(preview string, width int) []string {
-	// A box too narrow for the indent wraps without it: with it, a
-	// continuation would be all indent and never advance.
-	indent := "    "
-	if width <= 2*len(indent) {
-		indent = ""
-	}
+	width = max(1, width)
 	var out []string
 	for _, line := range strings.Split(strings.TrimRight(preview, "\n"), "\n") {
-		for terminal.Cells(line) > width {
-			var head string
-			head, line = terminal.Cut(line, width)
-			out = append(out, head)
-			line = indent + line
-		}
-		out = append(out, line)
+		out = append(out, wrapUnsubLine(line, width)...)
 	}
 	if len(out) > unsubPreviewLines {
 		out = append(out[:unsubPreviewLines], "  …")
 	}
 	return out
+}
+
+func wrapUnsubLine(line string, width int) []string {
+	if terminal.Cells(line) <= width {
+		return []string{line}
+	}
+	if head, rest, ok := splitUnsubColon(line, width); ok {
+		return append([]string{head}, wrapUnsubLine(rest, width)...)
+	}
+	return wrapRuleText(strings.TrimLeft(line, " "), width)
+}
+
+// splitUnsubColon finds a ": " whose prefix is a substantial part of the
+// line and fits, leaving the rest (the "POST to <url>" phrase) to the next.
+func splitUnsubColon(line string, width int) (string, string, bool) {
+	for i := strings.LastIndex(line, ": "); i >= 0; i = strings.LastIndex(line[:i], ": ") {
+		head := line[:i+1]
+		rest := strings.TrimLeft(line[i+2:], " ")
+		if rest != "" && terminal.Cells(head) <= width && terminal.Cells(head) >= width/2 {
+			return head, rest, true
+		}
+	}
+	return "", "", false
 }

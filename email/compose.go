@@ -325,13 +325,15 @@ func ParseRFC822ToCompose(rawBytes []byte) (*ComposeMessage, error) {
 		}
 	}
 
-	bodyText, _ := extractPlainBodyTextFromMsg(msg.Header, msg.Body)
+	var parts draftParts
+	if err := parts.read(msg.Header, msg.Body, 0, false); err != nil {
+		return nil, fmt.Errorf("reading draft: %w", err)
+	}
+	bodyText := parts.text
+
 	bodyText = strings.ReplaceAll(bodyText, "\r\n", "\n")
 	bodyText = strings.ReplaceAll(bodyText, "\r", "\n")
-	atts, err := ExtractAttachments(rawBytes)
-	if err != nil {
-		return nil, err
-	}
+	atts := parts.files
 
 	return &ComposeMessage{
 		From:        from,
@@ -349,34 +351,9 @@ func ParseRFC822ToCompose(rawBytes []byte) (*ComposeMessage, error) {
 }
 
 func extractPlainBodyTextFromMsg(header mail.Header, body io.Reader) (string, error) {
-	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
-	if err != nil || mediaType == "" {
-		mediaType = "text/plain"
-	}
-
-	if strings.HasPrefix(mediaType, "text/plain") {
-		data, readErr := io.ReadAll(body)
-		if readErr != nil {
-			return "", readErr
-		}
-		decoded, decodeErr := DecodePartBody(bytes.NewReader(data), header.Get("Content-Transfer-Encoding"))
-		if decodeErr != nil {
-			return string(data), nil
-		}
-		return string(TextToUTF8(decoded, header.Get("Content-Type"))), nil
-	}
-
-	if strings.HasPrefix(mediaType, "multipart/") {
-		if text, ok := extractMultipartPlainBody(body, params["boundary"]); ok {
-			return text, nil
-		}
-	}
-
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
+	var parts draftParts
+	err := parts.read(header, body, 0, false)
+	return parts.text, err
 }
 
 func isNonASCII(s string) bool {
@@ -404,27 +381,4 @@ func encodeBase64Wrapped(data []byte, lineLen int) string {
 		sb.WriteString("\r\n")
 	}
 	return sb.String()
-}
-
-func extractMultipartPlainBody(body io.Reader, boundary string) (string, bool) {
-	if boundary == "" {
-		return "", false
-	}
-	mr := multipart.NewReader(body, boundary)
-	for {
-		part, err := mr.NextPart()
-		if err != nil {
-			break
-		}
-		partHeader := mail.Header(part.Header)
-		partMT, _, _ := mime.ParseMediaType(partHeader.Get("Content-Type"))
-		if !strings.HasPrefix(partMT, "text/plain") {
-			continue
-		}
-		data, err := DecodePartBody(part, partHeader.Get("Content-Transfer-Encoding"))
-		if err == nil {
-			return string(TextToUTF8(data, partHeader.Get("Content-Type"))), true
-		}
-	}
-	return "", false
 }

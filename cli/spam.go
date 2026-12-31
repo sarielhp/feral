@@ -2,12 +2,12 @@ package cli
 
 import (
 	"fmt"
-	"github.com/sarielhp/feral/cache/cachedir"
 	"strings"
 
 	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
+	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
 
@@ -63,7 +63,12 @@ func newSpamDelCmd(session *Session) clihelp.Command {
 			if err != nil {
 				return err
 			}
-			if err := session.Confirm("permanently delete every message in the Spam folder", flagSpamDelYes); err != nil {
+			spam, err := client.SystemFolder(label.RoleSpam)
+			if err != nil {
+				return err
+			}
+			what := fmt.Sprintf("permanently delete every message in the folder %q of account %s", spam, client.Config().SelectedAccount)
+			if err := session.Confirm(what, flagSpamDelYes); err != nil {
 				return declined(session, err)
 			}
 			return client.DeleteAllSpam()
@@ -88,10 +93,7 @@ func newSpamByeCmd(session *Session) clihelp.Command {
 			if err != nil {
 				return err
 			}
-			destLabel := session.Config.SpamLearn
-			if destLabel == "" {
-				destLabel = "LearnSpam"
-			}
+			destLabel := spamLearnFolder(client)
 			if session.Config.ReadOnly || mailclient.Refuses(client) {
 				fmt.Fprintf(session.out(), "[DRY-RUN] Would mark spam and move to %s\n", destLabel)
 				return nil
@@ -102,8 +104,8 @@ func newSpamByeCmd(session *Session) clihelp.Command {
 			if err := client.LearnSpam(); err != nil {
 				return err
 			}
-			purgeSpamFolderSenders(session.Config, client.Config().AccountCache)
-			return client.MoveAllSpam(label.FromServer(destLabel))
+			purgeSpamFolderSenders(session.Config, client)
+			return fileTrainedSpam(client, label.FromServer(destLabel))
 		},
 		Examples: []clihelp.Example{
 			{Line: "feral spam sweep", Description: "Train on Spam and move it to LearnSpam"},
@@ -111,13 +113,29 @@ func newSpamByeCmd(session *Session) clihelp.Command {
 	}
 }
 
-func purgeSpamFolderSenders(config *cfg_g.Config, downloadDir cachedir.Account) {
-	for _, folder := range []string{"[Gmail]/Spam", "Spam", "spam", "Junk", "Junk Email"} {
-		ids, err := folderindex.IDs(downloadDir, folder)
-		if err == nil && len(ids) > 0 {
-			contacts.PurgeMessageSenders(config, downloadDir, ids)
-		}
+// purgeSpamFolderSenders drops who wrote the account's spam from the contacts
+// history.
+func purgeSpamFolderSenders(config *cfg_g.Config, client mailclient.MailClient) {
+	account := client.Config().AccountCache
+	spam, err := client.SystemFolder(label.RoleSpam)
+	if err != nil {
+		return
 	}
+	if ids, err := folderindex.IDs(account, spam.String()); err == nil && len(ids) > 0 {
+		contacts.PurgeMessageSenders(config, account, ids)
+	}
+}
+
+// spamLearnFolder is where the account's spam goes once the filter has learned
+// it: its own spam_learn, which the session's configuration need not agree
+// with. One that names the spam folder itself, as a Gmail account's does until
+// it is set, says nothing about where to move spam to.
+func spamLearnFolder(client mailclient.MailClient) string {
+	dest := client.Config().SpamLearn
+	if dest == "" || mailclient.IsSpamFolder(client, dest) {
+		return "LearnSpam"
+	}
+	return dest
 }
 
 func newSpamLearnCmd(session *Session) clihelp.Command {
@@ -182,7 +200,35 @@ func runLearnSpam(session *Session, destRef string) error {
 	if err := t.Client.LearnSpam(); err != nil {
 		return err
 	}
-	return t.Client.MoveAllSpam(t.Folder)
+	return fileTrainedSpam(t.Client, t.Folder)
+}
+
+// fileTrainedSpam uses exactly the completed training snapshot. Mail that
+// arrived between training and filing stays available for the next run.
+func fileTrainedSpam(c mailclient.MailClient, dest label.Folder) error {
+	if mailclient.Refuses(c) {
+		return nil
+	}
+	backend := c
+	if checked, ok := c.(*mailclient.CheckingMailClient); ok {
+		backend = checked.Delegate
+	}
+	trainer, ok := backend.(interface{ TrainedSpamIDs() []email.ID })
+	if !ok {
+		return c.MoveAllSpam(dest)
+	}
+	ids := trainer.TrainedSpamIDs()
+	if len(ids) == 0 {
+		return nil
+	}
+	src, err := c.SystemFolder(label.RoleSpam)
+	if err != nil {
+		return err
+	}
+	if mailclient.IsSpamFolder(c, dest.String()) {
+		return fmt.Errorf("refusing to file trained messages back into %q", dest)
+	}
+	return c.MoveEmail(ids, src, dest)
 }
 
 func learnSpamDest(session *Session, destRef string) (FolderTarget, error) {
@@ -193,11 +239,7 @@ func learnSpamDest(session *Session, destRef string) (FolderTarget, error) {
 	if err != nil {
 		return FolderTarget{}, err
 	}
-	dest := session.Config.SpamLearn
-	if dest == "" {
-		dest = "LearnSpam"
-	}
-	return FolderTarget{Config: session.Config, Client: client, Folder: label.FromServer(dest)}, nil
+	return FolderTarget{Config: session.Config, Client: client, Folder: label.FromServer(spamLearnFolder(client))}, nil
 }
 
 // politicalSpamSpec names one `spam pol` subcommand: the wording it shows and

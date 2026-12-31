@@ -122,7 +122,7 @@ func (m *tuiModel) renderAttFinder() string {
 	switch {
 	case f.typing:
 		lines = append(lines, keyStyle.Render(terminal.Truncate("  /"+email.SanitizeLine(f.filter)+"█", width)))
-	case m.saveStatus != "":
+	case m.saveStatusFresh():
 		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("#88c0d0")).Bold(true).
 			Render(terminal.Truncate("  "+email.SanitizeLine(m.saveStatus), width)))
 	default:
@@ -130,7 +130,7 @@ func (m *tuiModel) renderAttFinder() string {
 	}
 	lines = append(lines, div, footer)
 	content := strings.Join(lines, "\n")
-	return lipgloss.NewStyle().Background(bg).Width(width).Height(m.height).Render(content)
+	return lipgloss.NewStyle().Background(bg).Width(width).Height(max(1, m.height-m.errorBannerRows())).Render(content)
 }
 
 // attFinderTitleLine is the finder's header text, fitted to the width the

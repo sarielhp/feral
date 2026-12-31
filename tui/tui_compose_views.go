@@ -10,6 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func (m *tuiModel) renderComposeScreen() string {
@@ -19,7 +20,7 @@ func (m *tuiModel) renderComposeScreen() string {
 
 	// A send waits on the server; say so, or the screen looks frozen.
 	if m.compose.sending {
-		return renderSendingDialog(m.width, m.height, m.compose)
+		return renderSendingDialog(m.width, max(1, m.height-m.errorBannerRows()), m.compose)
 	}
 
 	if m.compose.DiscardConfirm {
@@ -40,6 +41,7 @@ func (m *tuiModel) renderComposeScreen() string {
 	// and lands in every Shift-drag selection. The rules between the headers,
 	// the body and the footer stay, since they do separate something.
 	boxW := max(40, m.width)
+	innerW := max(10, boxW-2)
 
 	var lines []string
 
@@ -55,6 +57,7 @@ func (m *tuiModel) renderComposeScreen() string {
 	if m.mouseOff {
 		topTitle += " " + mouseOffHint + " "
 	}
+	topTitle = terminal.Truncate(topTitle, innerW)
 	topStyle := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("#ffd700")).
@@ -63,11 +66,11 @@ func (m *tuiModel) renderComposeScreen() string {
 	lines = append(lines, topStyle.Render(topTitle), "")
 
 	// 2. Header Fields
-	lines = append(lines, renderComposeHeaderFields(m)...)
+	lines = append(lines, renderComposeHeaderFields(m, innerW)...)
 	lines = append(lines, "")
 
 	// 3. Attachments List
-	lines = append(lines, renderComposeAttachments(m)...)
+	lines = append(lines, renderComposeAttachments(m, innerW)...)
 	lines = append(lines, "")
 
 	if m.inSendLaterPrompt {
@@ -91,12 +94,12 @@ func (m *tuiModel) renderComposeScreen() string {
 	lines = append(lines, divider, bodyHeader)
 
 	// 5. Footer Menu / Keybindings
-	footer := renderComposeFooter(boxW)
+	footer := renderComposeFooter(innerW)
 	footerLines := strings.Count(footer, "\n") + 1
 
 	// Below the body: a divider and the footer rows.
-	usedLines := len(lines) + 1 + footerLines
-	availHeight := max(4, m.height-usedLines)
+	height := max(1, m.height-m.errorBannerRows())
+	lines, availHeight := fitComposeBodyHeight(lines, height, footerLines)
 	if m.compose.Vp.Height != availHeight || m.compose.Vp.Width != boxW-2 {
 		m.compose.Vp.Height = availHeight
 		m.compose.Vp.Width = boxW - 2
@@ -109,13 +112,42 @@ func (m *tuiModel) renderComposeScreen() string {
 		Background(bg).
 		Padding(0, 1).
 		Width(boxW).
-		Height(m.height).
+		Height(height).
 		Render(content)
 }
 
+// fitComposeBodyHeight gives the body what the top rows, the divider and the
+// footer leave, dropping blank separators when the screen is too short to
+// keep the body at least one row.
+func fitComposeBodyHeight(lines []string, height, footerLines int) ([]string, int) {
+	avail := height - len(lines) - 1 - footerLines
+	for avail < 1 {
+		idx := lastBlankLine(lines)
+		if idx < 0 {
+			break
+		}
+		lines = append(lines[:idx], lines[idx+1:]...)
+		avail++
+	}
+	return lines, max(1, avail)
+}
+
+// lastBlankLine is the index of the last empty line in lines, or -1.
+func lastBlankLine(lines []string) int {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i] == "" {
+			return i
+		}
+	}
+	return -1
+}
+
 // sendLaterPromptText is the prompt Ctrl+Y asks with. One text, styled
-// whole below, so the words a person reads are the words a search finds.
-const sendLaterPromptText = "Send when? (e.g. +2h, tomorrow 8am, 2026-12-20 08:00): "
+// whole below, so the words a person reads are the words a search finds;
+// its absolute example comes from the clock so it is always in the future.
+func sendLaterPromptText(now time.Time) string {
+	return "Send when? (e.g. +2h, tomorrow 8am, " + exampleTimeTomorrow(now, 8) + "): "
+}
 
 // renderSendLaterPromptLines draws the one-line prompt and, under it, the
 // error of the last unreadable time. The typed text is what must stay
@@ -124,13 +156,16 @@ const sendLaterPromptText = "Send when? (e.g. +2h, tomorrow 8am, 2026-12-20 08:0
 func renderSendLaterPromptLines(m *tuiModel, boxW int) []string {
 	inner := max(10, boxW-2)
 	query := m.sendLaterQuery + "█"
-	label := " " + sendLaterPromptText
+	label := " " + sendLaterPromptText(sendLaterNow())
 	if room := inner - terminal.Cells(query); room < len(label) {
 		label = terminal.Truncate(label, max(1, room))
 	}
 	line := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffd700")).
 		Background(lipgloss.Color("#331133")).Render(label + query)
 	lines := []string{line}
+	if note := sendLaterSubjectNote(m.compose); note != "" {
+		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("#dddddd")).Render(terminal.Truncate(" "+note, inner)))
+	}
 	if m.sendLaterErr != "" {
 		errLine := terminal.Truncate(" "+m.sendLaterErr, inner)
 		lines = append(lines, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ff5555")).Render(errLine))
@@ -138,7 +173,11 @@ func renderSendLaterPromptLines(m *tuiModel, boxW int) []string {
 	return lines
 }
 
-func renderComposeHeaderFields(m *tuiModel) []string {
+func renderComposeHeaderFields(m *tuiModel, width ...int) []string {
+	inner := 0
+	if len(width) > 0 {
+		inner = width[0]
+	}
 	var lines []string
 	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffdd44"))
 	// Fit the plain label to its column, then style it: %-9s on the
@@ -168,7 +207,7 @@ func renderComposeHeaderFields(m *tuiModel) []string {
 	}
 	for _, row := range addrRows {
 		if m.compose.FieldEditing == row.field {
-			lines = append(lines, fmt.Sprintf(" %s %s %s", label(row.label), renderField(m.compose.FieldInput, m.compose.FieldCursor, editStyle), dimStyle.Render("[Enter: Save, Tab: Complete, F5: Contacts, Esc: Cancel]")))
+			lines = append(lines, fmt.Sprintf(" %s %s %s", label(row.label), renderFieldWithin(m.compose.FieldInput, m.compose.FieldCursor, editStyle, inner-13), dimStyle.Render("[Enter: Save, Tab: Complete, F5: Contacts, Esc: Cancel]")))
 			continue
 		}
 		val := row.value
@@ -182,35 +221,51 @@ func renderComposeHeaderFields(m *tuiModel) []string {
 
 	// Subject
 	if m.compose.FieldEditing == fieldSubject {
-		lines = append(lines, fmt.Sprintf(" %s %s %s", label("Subject:"), renderField(m.compose.FieldInput, m.compose.FieldCursor, editStyle), dimStyle.Render("[Enter: Save, Esc: Cancel]")))
+		lines = append(lines, fmt.Sprintf(" %s %s %s", label("Subject:"), renderFieldWithin(m.compose.FieldInput, m.compose.FieldCursor, editStyle, inner-13), dimStyle.Render("[Enter: Save, Esc: Cancel]")))
 	} else {
 		subjVal := m.compose.Subject
 		if subjVal == "" {
 			if m.compose.suggestingSubject {
 				subjVal = dimStyle.Render("(generating subject with LLM...)")
 			} else {
-				subjVal = dimStyle.Render("(no subject — press 's' to edit, F4 for AI)")
+				subjVal = dimStyle.Render("(no subject — press 's' to edit, F4 to suggest one)")
 			}
 		} else {
 			subjVal = valStyle.Bold(true).Render(subjVal)
+			if m.compose.suggestingSubject {
+				subjVal += dimStyle.Render(" (asking the LLM...)")
+			}
 		}
 		lines = append(lines, fmt.Sprintf(" %s %s", label("Subject:"), subjVal))
 	}
 
 	// Each row is clickable as the key that edits it.
+	if inner > 0 {
+		for i := range lines {
+			lines[i] = ansi.Truncate(lines[i], inner, terminal.Ellipsis)
+		}
+	}
 	for i, k := range []string{"f3", "t", "c", "b", "s"} {
 		lines[i] = keyZone(k, zoneRow, lines[i])
 	}
 	return lines
 }
 
-func renderComposeAttachments(m *tuiModel) []string {
+func renderComposeAttachments(m *tuiModel, width ...int) []string {
+	inner := 0
+	if len(width) > 0 {
+		inner = width[0]
+	}
 	var lines []string
 	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffdd44"))
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888"))
 
 	if len(m.compose.Attachments) == 0 {
-		lines = append(lines, keyZone("a", zoneRow, fmt.Sprintf(" %s %s", labelStyle.Render(terminal.Fit("Attach:", 9)), dimStyle.Render("(none — press 'a' to attach a file)"))))
+		hint := "(none — press 'a' to attach a file)"
+		if inner > 0 {
+			hint = terminal.Truncate(hint, max(1, inner-11))
+		}
+		lines = append(lines, keyZone("a", zoneRow, fmt.Sprintf(" %s %s", labelStyle.Render(terminal.Fit("Attach:", 9)), dimStyle.Render(hint))))
 		return lines
 	}
 
@@ -223,6 +278,9 @@ func renderComposeAttachments(m *tuiModel) []string {
 			prefix = "  > "
 		}
 		attInfo := fmt.Sprintf("[%d] %s (%s)", i+1, att.Filename, formatFileSize(len(att.Data)))
+		if inner > 0 {
+			attInfo = terminal.Truncate(attInfo, max(1, inner-terminal.Cells(prefix)))
+		}
 		if isSel {
 			style := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).Background(lipgloss.Color("#333366"))
 			lines = append(lines, attZone(i, prefix+style.Render(attInfo)))
@@ -251,7 +309,7 @@ func renderComposeFooter(width ...int) string {
 		item("c", keyStyle, "[c]", "Cc"),
 		item("b", keyStyle, "[b]", "Bcc"),
 		item("s", keyStyle, "[s]", "Subj"),
-		item("f4", keyStyle, "[F4]", "AI Subj"),
+		item("f4", keyStyle, "[F4]", "Suggest"),
 		item("f5", keyStyle, "[F5]", "Contacts"),
 	}
 	items2 := []string{
@@ -278,86 +336,34 @@ func renderComposeFooter(width ...int) string {
 	return row1 + "\n" + row2
 }
 
-// dialogActionRow renders a dialog's confirm/cancel row: a yes button, spacing,
-// and a no button, each clickable as its key.
-func dialogActionRow(yLabel, nLabel string, yStyle, nStyle lipgloss.Style) string {
-	return keyZone("y", zoneDialog, yStyle.Render("  "+yLabel)) + "    " +
-		keyZone("n", zoneDialog, nStyle.Render("  "+nLabel))
-}
-
 func renderDiscardConfirmDialog(m *tuiModel) string {
-	dialogWidth := min(50, max(20, m.width-4))
-	if m.width > 0 && dialogWidth > m.width {
-		dialogWidth = m.width
-	}
-	dialogHeight := min(8, max(5, m.height-2))
-	if m.height > 0 && dialogHeight > m.height {
-		dialogHeight = m.height
-	}
-
-	var content strings.Builder
-	content.WriteString("\n")
-	content.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ff5555")).Render("         DISCARD DRAFT?         ") + "\n\n")
-	content.WriteString("  Are you sure you want to discard this draft?\n")
-	content.WriteString("  The local draft file will be deleted.\n\n")
-	content.WriteString(dialogActionRow("[y] Yes, Discard", "[n/Esc] Cancel",
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5555")).Bold(true),
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#55ff55"))))
-
-	dialogBox := lipgloss.NewStyle().
-		Background(lipgloss.Color("#16162a")).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#ff5555")).
-		Padding(1, 2).
-		Width(dialogWidth).
-		Height(dialogHeight).
-		Render(content.String())
-
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(m.height).
-		Align(lipgloss.Center, lipgloss.Center).
-		Render(dialogBox)
+	box := confirmDialog{
+		title: "Discard draft?",
+		body: []confirmBodyLine{
+			{text: "Are you sure you want to discard this draft?"},
+			{text: "The local draft file will be deleted."},
+		},
+		verb:     "Discard",
+		severity: confirmDestructive,
+	}.render(m.width, m.height)
+	return confirmPlace(box, m.width, max(1, m.height-m.errorBannerRows()))
 }
 
 func renderWarnEmptySendDialog(m *tuiModel) string {
-	dialogWidth := min(56, max(20, m.width-4))
-	if m.width > 0 && dialogWidth > m.width {
-		dialogWidth = m.width
-	}
-	dialogHeight := min(9, max(5, m.height-2))
-	if m.height > 0 && dialogHeight > m.height {
-		dialogHeight = m.height
-	}
-
 	reason := m.compose.WarnEmptyReason
 	if reason == "" {
 		reason = "Message has empty fields!"
 	}
-
-	var content strings.Builder
-	content.WriteString("\n")
-	content.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffd700")).Render("      ⚠ WARNING: EMPTY EMAIL FIELDS      ") + "\n\n")
-	content.WriteString(fmt.Sprintf("  %s\n", lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffaa00")).Render(reason)))
-	content.WriteString("  It is strongly advised to provide a subject and body.\n\n")
-	content.WriteString(dialogActionRow("[y] Send Anyway", "[n/Esc] Return to Edit",
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5555")),
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#55ff55")).Bold(true)))
-
-	dialogBox := lipgloss.NewStyle().
-		Background(lipgloss.Color("#16162a")).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#ffd700")).
-		Padding(1, 2).
-		Width(dialogWidth).
-		Height(dialogHeight).
-		Render(content.String())
-
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(m.height).
-		Align(lipgloss.Center, lipgloss.Center).
-		Render(dialogBox)
+	box := confirmDialog{
+		title: "Send anyway?",
+		body: []confirmBodyLine{
+			{text: reason},
+			{text: "It is strongly advised to provide a subject and body."},
+		},
+		verb:     "Send anyway",
+		severity: confirmWarning,
+	}.render(m.width, m.height)
+	return confirmPlace(box, m.width, max(1, m.height-m.errorBannerRows()))
 }
 
 // sendConfirmSubjectLine shows the subject the message goes out with, and
@@ -371,52 +377,54 @@ func sendConfirmSubjectLine(c *composeState) string {
 	// Cut in reading order, then reorder: reordered first, a long
 	// right-to-left subject kept its visual end -- its logical end -- and
 	// dropped the words it starts with.
+	if c.SubjectGenerated && c.subjectGuessed {
+		return "Subject (guessed): " + email.BidiDisplay(truncateTo(subject, 32))
+	}
 	if c.SubjectGenerated {
 		return "Subject (LLM): " + email.BidiDisplay(truncateTo(subject, 36))
 	}
 	return "Subject: " + email.BidiDisplay(truncateTo(subject, 42))
 }
 
+// sendConfirmMaxNamed is how many recipients the send confirmation names. All
+// of a long list pushed the subject below it out of the dialog.
+const sendConfirmMaxNamed = 4
+
+// sendConfirmRecipients is the To line of the confirmation: as typed when it
+// is short, else the first few addresses and a count of the rest.
+func sendConfirmRecipients(to string) string {
+	if strings.TrimSpace(to) == "" {
+		return "(no recipient)"
+	}
+	addrs, err := email.ParseAddresses(to)
+	if err != nil {
+		return terminal.Truncate(to, 3*confirmDialogMaxWidth)
+	}
+	if len(addrs) <= sendConfirmMaxNamed {
+		return to
+	}
+	named := make([]string, 0, sendConfirmMaxNamed)
+	for _, a := range addrs[:sendConfirmMaxNamed] {
+		named = append(named, a.Address)
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(named, ", "), len(addrs)-sendConfirmMaxNamed)
+}
+
 // renderSendConfirmDialog asks before a clicked Send goes out, naming where it
 // goes so the answer is an informed one.
 func renderSendConfirmDialog(m *tuiModel) string {
-	to := m.compose.To
-	if to == "" {
-		to = "(no recipient)"
-	}
-	var content strings.Builder
-	content.WriteString("\n")
-	content.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#55ff55")).Render("          SEND THIS EMAIL?          ") + "\n\n")
-	content.WriteString(fmt.Sprintf("  To: %s\n", truncateTo(to, 44)))
-	content.WriteString(fmt.Sprintf("  %s\n", sendConfirmSubjectLine(m.compose)))
-	content.WriteString(fmt.Sprintf("  %d attachment(s)\n\n", len(m.compose.Attachments)))
-	content.WriteString(dialogActionRow("[y] Send", "[n/Esc] Cancel",
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#55ff55")).Bold(true),
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5555"))))
-
-	dialogWidth := min(54, max(20, m.width-4))
-	if m.width > 0 && dialogWidth > m.width {
-		dialogWidth = m.width
-	}
-	dialogHeight := min(9, max(5, m.height-2))
-	if m.height > 0 && dialogHeight > m.height {
-		dialogHeight = m.height
-	}
-
-	dialogBox := lipgloss.NewStyle().
-		Background(lipgloss.Color("#16162a")).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#55ff55")).
-		Padding(1, 2).
-		Width(dialogWidth).
-		Height(dialogHeight).
-		Render(content.String())
-
-	return lipgloss.NewStyle().
-		Width(m.width).
-		Height(m.height).
-		Align(lipgloss.Center, lipgloss.Center).
-		Render(dialogBox)
+	to := sendConfirmRecipients(m.compose.To)
+	box := confirmDialog{
+		title: "Send this email?",
+		body: []confirmBodyLine{
+			{text: "To: " + to},
+			{text: sendConfirmSubjectLine(m.compose)},
+			{text: fmt.Sprintf("%d attachment(s)", len(m.compose.Attachments))},
+		},
+		verb:     "Send",
+		severity: confirmNeutral,
+	}.render(m.width, m.height)
+	return confirmPlace(box, m.width, max(1, m.height-m.errorBannerRows()))
 }
 
 // handleSendTick re-arms the tick while the session's send is in flight; a

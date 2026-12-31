@@ -210,8 +210,8 @@ func syncDirCacheLocked(dc *dirCache, downloadDir string) error {
 }
 
 // recoverDamagedMessageInfo re-reads binP under the cross-process directory
-// lock and, if it is still damaged there, truncates it to what that fresh
-// read salvages.
+// lock and, if it is still damaged there, rewrites it from every record that
+// can still be read.
 func recoverDamagedMessageInfo(downloadDir, binP string) (map[string]message_info.Compact, error) {
 	defer guard(downloadDir)()
 
@@ -220,7 +220,10 @@ func recoverDamagedMessageInfo(downloadDir, binP string) (map[string]message_inf
 		return m, err
 	}
 
-	slog.Error("message_info damaged; truncating to last valid record",
+	if m, err = message_info.Salvage(binP); err != nil {
+		return nil, err
+	}
+	slog.Error("message_info damaged; rewriting it from the records that can be read",
 		slog.String("path", binP), slog.Int("recordsSalvaged", len(m)))
 	if rwErr := message_info.RewriteFile(binP, m); rwErr != nil {
 		// The salvaged map is not a clean index while the garbage is still
@@ -234,8 +237,8 @@ func recoverDamagedMessageInfo(downloadDir, binP string) (map[string]message_inf
 }
 
 // recoverDamagedDirCacheLocked re-reads binP under the cross-process directory
-// lock and, if it is still damaged there, truncates it to what that fresh
-// read salvages. Caller must hold guard(downloadDir) and dc.mu.
+// lock and, if it is still damaged there, rewrites it from every record that
+// can still be read. Caller must hold guard(downloadDir) and dc.mu.
 func recoverDamagedDirCacheLocked(dc *dirCache, downloadDir, binP string) error {
 	fi, statErr := os.Stat(binP)
 	if statErr != nil {

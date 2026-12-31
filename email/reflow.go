@@ -3,6 +3,7 @@ package email
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // reReferenceLine matches an entry of the link list under References, in
@@ -108,23 +109,92 @@ func ReflowParagraphs(text string) string {
 	if len(lines) <= 1 {
 		return text
 	}
-
-	var result []string
-	current := lines[0]
-
-	for i := 1; i < len(lines); i++ {
-		line := lines[i]
-		if canJoinParagraphLines(current, line) {
+	var out strings.Builder
+	var para paragraph
+	para.start(lines[0])
+	for _, line := range lines[1:] {
+		if canJoinParagraphLines(para.probe(), line) {
 			qPrefix := ExtractQuotePrefix(line)
-			body := strings.TrimPrefix(strings.TrimLeft(line, " \t"), strings.TrimRight(qPrefix, " "))
-			current = strings.TrimRight(current, " \t") + " " + strings.TrimLeft(body, " \t")
-		} else {
-			result = append(result, current)
-			current = line
+			para.join(strings.TrimPrefix(strings.TrimLeft(line, " \t"), strings.TrimRight(qPrefix, " ")))
+			continue
+		}
+		para.writeTo(&out)
+		out.WriteByte('\n')
+		para.start(line)
+	}
+	para.writeTo(&out)
+	return out.String()
+}
+
+// paragraph is a paragraph being rejoined, kept as its lines so that joining
+// one more costs only that line. It used to be one string, rebuilt and
+// re-examined whole for every line, so a body of N short lines took time in
+// N squared: 160 KB of them took 35 s.
+type paragraph struct {
+	first string   // the first line, right-trimmed once a line joins it
+	rest  []string // each joined line's text, trimmed as the join trims it
+	mid   string   // a middle line standing in for all of them in probe
+}
+
+func (p *paragraph) start(line string) {
+	*p = paragraph{first: line}
+}
+
+// join appends body as the next line, trimmed as the old single string was:
+// its left edge, and the right edge of the line before it.
+func (p *paragraph) join(body string) {
+	if len(p.rest) == 0 {
+		p.first = strings.TrimRight(p.first, " \t")
+	} else {
+		last := len(p.rest) - 1
+		p.rest[last] = strings.TrimRight(p.rest[last], " \t")
+		p.noteMiddle(p.rest[last])
+	}
+	p.rest = append(p.rest, strings.TrimLeft(body, " \t"))
+}
+
+// noteMiddle keeps one middle line for probe: the first that is not made
+// only of the paragraph's opening character and spaces, if there is one,
+// else any -- which is all IsASCIIDivider can tell of the middle.
+func (p *paragraph) noteMiddle(line string) {
+	if p.mid == "" || (p.uniform(p.mid) && !p.uniform(line)) {
+		p.mid = line
+	}
+}
+
+// uniform reports whether line is only the paragraph's opening character
+// and spaces.
+func (p *paragraph) uniform(line string) bool {
+	c, _ := utf8.DecodeRuneInString(strings.TrimSpace(p.first))
+	for _, r := range line {
+		if r != c && r != ' ' {
+			return false
 		}
 	}
-	result = append(result, current)
-	return strings.Join(result, "\n")
+	return true
+}
+
+// probe is the paragraph as canJoinParagraphLines needs to see it: every
+// check it makes reads the start, the end, or whether all of it is one
+// divider character, and the first line, one middle line and the last
+// answer each exactly as the whole would.
+func (p *paragraph) probe() string {
+	switch {
+	case len(p.rest) == 0:
+		return p.first
+	case p.mid == "":
+		return p.first + " " + p.rest[len(p.rest)-1]
+	default:
+		return p.first + " " + p.mid + " " + p.rest[len(p.rest)-1]
+	}
+}
+
+func (p *paragraph) writeTo(out *strings.Builder) {
+	out.WriteString(p.first)
+	for _, part := range p.rest {
+		out.WriteByte(' ')
+		out.WriteString(part)
+	}
 }
 
 var (

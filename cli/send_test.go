@@ -2,19 +2,36 @@ package cli
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cfg_g"
 )
+
+// The help text names how to write a time, not a fixed date that goes stale
+// as the calendar moves past it.
+func TestSendHelpTimeExamplesNeverGoStale(t *testing.T) {
+	cmd := SendCmd(&Session{})
+	text := cmd.LongDescription
+	for _, note := range cmd.Notes {
+		text += "\n" + note.Heading + ": " + note.Text
+	}
+	date := regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`)
+	if found := date.FindString(text); found != "" {
+		t.Errorf("send help pins a fixed date %q; use a relative form instead", found)
+	}
+	if !strings.Contains(text, "tomorrow 8am") {
+		t.Errorf("send help lost the relative time examples: %q", text)
+	}
+}
 
 // --encrypt fails closed when any recipient lacks a key; the help used to say
 // it encrypted "for every recipient with a key", as if the rest got plaintext.
@@ -222,19 +239,14 @@ func TestRunSendRefusesSigningARawMessage(t *testing.T) {
 	}
 }
 
-// An omitted -s is filled in by the configured LLM from the body and the
-// attachment names, and the line is printed; without an endpoint the send
-// goes out with no subject, as before.
-func TestRunSendWritesMissingSubjectWithLLM(t *testing.T) {
-	var userMsg string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Messages []struct{ Role, Content string } `json:"messages"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		userMsg = req.Messages[len(req.Messages)-1].Content
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"\"Agenda for Monday\""}}]}`))
+// An omitted -s is guessed from the body and the attachment names, and the
+// line is printed. A configured model is never asked: nothing holds a send
+// from the command line. auto_subject false leaves the subject empty.
+func TestRunSendGuessesMissingSubjectWithoutAskingTheModel(t *testing.T) {
+	asked := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked = true
+		http.Error(w, "should not be asked", http.StatusInternalServerError)
 	}))
 	defer server.Close()
 
@@ -243,7 +255,7 @@ func TestRunSendWritesMissingSubjectWithLLM(t *testing.T) {
 	if err := os.WriteFile(agenda, []byte("%PDF"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	flagSendBody = "Please find Monday's agenda attached."
+	flagSendBody = "Please find the agenda attached."
 	flagSendSubject = ""
 	flagSendAttach = []string{agenda}
 	defer func() { flagSendBody = ""; flagSendAttach = nil }()
@@ -261,60 +273,23 @@ func TestRunSendWritesMissingSubjectWithLLM(t *testing.T) {
 	if err := runSend(session, []string{"to@example.com"}); err != nil {
 		t.Fatalf("runSend: %v", err)
 	}
-	if calledWith.Subject != "Agenda for Monday" {
-		t.Errorf("Subject = %q; want the model's line, unquoted", calledWith.Subject)
+	if calledWith.Subject != "agenda.pdf" {
+		t.Errorf("Subject = %q; want the file's name", calledWith.Subject)
 	}
-	for _, want := range []string{"agenda.pdf", "Monday's agenda", "to@example.com"} {
-		if !strings.Contains(userMsg, want) {
-			t.Errorf("the model was not shown %q:\n%s", want, userMsg)
-		}
+	if !strings.Contains(out.String(), "Subject (guessed from the message): agenda.pdf") {
+		t.Errorf("the guessed subject was not printed:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "Agenda for Monday") {
-		t.Errorf("the generated subject was not printed:\n%s", out.String())
+	if asked {
+		t.Error("the model was asked")
 	}
 
-	// Off by config: the model is not asked and the subject stays empty.
 	off := false
 	session.Config.LLM.AutoSubject = &off
-	userMsg = ""
 	if err := runSend(session, []string{"to@example.com"}); err != nil {
 		t.Fatalf("runSend: %v", err)
 	}
-	if calledWith.Subject != "" || userMsg != "" {
-		t.Errorf("auto_subject off: Subject=%q asked=%v; want no call and no subject", calledWith.Subject, userMsg != "")
-	}
-}
-
-// A failing endpoint is a warning, not a refused send.
-func TestRunSendSubjectLLMFailureWarnsAndSendsWithoutOne(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "model not loaded", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-
-	flagSendBody = "Quick note."
-	flagSendSubject = ""
-	flagSendAttach = nil
-	defer func() { flagSendBody = "" }()
-
-	sent := false
-	var errOut bytes.Buffer
-	session := dryRunSession("work")
-	session.Err = &errOut
-	session.Config.LLM.Endpoint = server.URL
-	session.Deps.Send = stubSend{SendFn: func(_ *cfg_g.Config, opts SendOptions) error {
-		sent = opts.Subject == ""
-		return nil
-	}}
-
-	if err := runSend(session, []string{"to@example.com"}); err != nil {
-		t.Fatalf("runSend: %v", err)
-	}
-	if !sent {
-		t.Error("the message was not sent with an empty subject after the LLM failed")
-	}
-	if !strings.Contains(errOut.String(), "could not write one") || !strings.Contains(errOut.String(), "model not loaded") {
-		t.Errorf("no warning naming the failure:\n%s", errOut.String())
+	if calledWith.Subject != "" {
+		t.Errorf("auto_subject off: Subject=%q; want none", calledWith.Subject)
 	}
 }
 

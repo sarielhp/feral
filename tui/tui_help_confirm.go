@@ -46,13 +46,16 @@ func helpEntryNeedsConfirm(e helpEntry) bool {
 	return e.view == "" && helpConfirmActions[e.action]
 }
 
+// helpConfirmHint is the shared y/no hint a one-line confirmation shows.
+const helpConfirmHint = "  y: yes · n/Esc: no"
+
 // helpConfirmText is the confirm line for e: its key and description,
-// the subject it would act on fitted to what the line leaves, and
-// how to run or cancel it. The full form needs the subject's room;
-// where the line cannot hold it (60 columns leaves none for
+// the subject it would act on fitted to what the line leaves, and the
+// shared hint text. The full form needs the subject's room; where the
+// line cannot hold it (60 columns leaves little for
 // "H = Hide (snooze) until a time -- y to run on: "), the description
 // shortens to its first word and then gives way altogether, so the
-// subject and "Esc to cancel" stay on the line at every width.
+// subject and hint stay on the line at every width.
 func (m *tuiModel) helpConfirmText(e helpEntry) string {
 	key := ""
 	if len(e.keys) > 0 {
@@ -66,13 +69,13 @@ func (m *tuiModel) helpConfirmText(e helpEntry) string {
 	if fields := strings.Fields(e.desc); len(fields) > 0 {
 		shortDesc = fields[0]
 	}
-	const suffix = ", Esc to cancel"
+	const suffix = helpConfirmHint
 	tiers := []struct {
 		prefix  string
 		minRoom int
 	}{
 		{fmt.Sprintf("%s = %s -- y to run on: ", key, e.desc), 4},
-		{fmt.Sprintf("%s = %s -- y to run on: ", key, shortDesc), 8},
+		{fmt.Sprintf("%s = %s -- y to run on: ", key, shortDesc), 4},
 		{key + " -- y to run on: ", 0},
 	}
 	for _, tier := range tiers {
@@ -99,15 +102,16 @@ func helpConfirmSubject(m *tuiModel) string {
 	return email.SanitizeLine(email.StripEscapeSequences(em.Subject))
 }
 
-// kHelpConfirm gives a key to a pending confirm: `y` runs the entry
-// it chose, through the same dispatch its key takes; any other key --
-// Esc included -- cancels it and is spent, so nothing runs by
-// accident and help stays open on the row that was chosen.
+// kHelpConfirm gives a key to a pending confirm: y/Y runs the entry it
+// chose, through the same dispatch its key takes. Unlike the shared boxed
+// dialogs, any other key -- Enter and Esc included -- cancels it and is
+// spent: this is the one exception, so typing continues in help search
+// instead of being swallowed by a confirm that stays open.
 func (m *tuiModel) kHelpConfirm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	pending := m.helpConfirm
 	m.helpConfirm = nil
 	m.helpNotice = ""
-	if pending == nil || k.String() != "y" || k.Alt {
+	if pending == nil || confirmAnswer(k) != confirmKeyYes {
 		return m, nil
 	}
 	return m.runHelpEntry(pending.entry)

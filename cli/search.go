@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"github.com/sarielhp/feral/cache/cachedir"
 	"os"
-	"path/filepath"
+
 	"sort"
 
 	"github.com/sarielhp/feral/app"
@@ -167,7 +167,7 @@ func sortSearchEmails(emails []email.Email) {
 // it afterwards, the same way `last` does.
 func saveSearchMailbox(client mailclient.Reader, emails []email.Email, query string) {
 	cfg := client.Config()
-	if cfg == nil || cfg.AccountCache.IsZero() {
+	if cfg == nil || cfg.DryRun || cfg.AccountCache.IsZero() {
 		return
 	}
 	vm := &virtual.Mailbox{
@@ -231,7 +231,7 @@ func cacheAndOrderForExport(ctx context.Context, client mailclient.Reader, ids [
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		fmt.Fprintf(os.Stderr, "%s %v\n", app.PrefixWarn, err)
+		return nil, fmt.Errorf("incomplete search export: %w", err)
 	}
 
 	emails := sortedSearchEmails(summaries)
@@ -239,54 +239,44 @@ func cacheAndOrderForExport(ctx context.Context, client mailclient.Reader, ids [
 	for _, em := range emails {
 		ordered = append(ordered, em.ID)
 	}
+	missing := make(map[email.ID]bool, len(ids))
+	for _, id := range ids {
+		missing[id] = true
+	}
+	for _, id := range ordered {
+		delete(missing, id)
+	}
+	if len(missing) > 0 || len(ordered) != len(ids) {
+		return nil, fmt.Errorf("incomplete search export: missing matches %v", missing)
+	}
 	return ordered, nil
 }
 
 func writeSearchMbox(downloadDir cachedir.Account, destPath string, ids []email.ID) (int, error) {
-	if dir := filepath.Dir(destPath); dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return 0, fmt.Errorf("creating %q: %w", dir, err)
-		}
+	if len(ids) == 0 {
+		return 0, errors.New("empty search export")
 	}
-
-	tmpPath := destPath + ".tmp"
-	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	release, err := lockArchive(destPath)
 	if err != nil {
-		return 0, fmt.Errorf("creating temporary archive: %w", err)
-	}
-	abandon := func(cause error) (int, error) {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return 0, cause
-	}
-
-	bw := bufio.NewWriterSize(tmpFile, 64*1024)
-	written := 0
-	for _, id := range ids {
-		raw, rErr := msg.Read(downloadDir, id)
-		if rErr != nil {
-			continue
-		}
-		fromAddr, dateVal := extractEnvelopeFromDate(raw)
-		if err := writeToMbox(bw, raw, fromAddr, dateVal); err != nil {
-			return abandon(err)
-		}
-		written++
-	}
-
-	if err := bw.Flush(); err != nil {
-		return abandon(err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		return abandon(err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return 0, err
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("finalizing %q: %w", destPath, err)
+	defer release()
+	err = replaceArchive(destPath, func(f *os.File) error {
+		bw := bufio.NewWriterSize(f, 64*1024)
+		for _, id := range ids {
+			raw, readErr := msg.Read(downloadDir, id)
+			if readErr != nil {
+				return fmt.Errorf("read match %s: %w", id, readErr)
+			}
+			from, date := extractEnvelopeFromDate(raw)
+			if writeErr := writeToMbox(bw, raw, from, date); writeErr != nil {
+				return writeErr
+			}
+		}
+		return bw.Flush()
+	}, nil)
+	if err != nil {
+		return 0, err
 	}
-	return written, nil
+	return len(ids), nil
 }

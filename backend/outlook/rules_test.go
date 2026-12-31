@@ -57,7 +57,7 @@ func TestOutlookClient_ExportRules_Errors(t *testing.T) {
 				}),
 			},
 		}
-		err := client.ExportRules()
+		err := client.deleteExistingMailCliRules([]graphRule{{ID: "r1", DisplayName: "mail_cli_rule_1"}})
 		if err == nil {
 			t.Fatal("expected error on failed DELETE, got nil")
 		}

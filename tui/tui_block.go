@@ -12,7 +12,6 @@ import (
 	"github.com/sarielhp/feral/terminal"
 
 	"github.com/sarielhp/feral/cache/msg"
-	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/email"
@@ -37,6 +36,7 @@ type blockDoneMsg struct {
 	id          email.ID
 	senderEmail string
 	dest        BlockDestination
+	moved       bool // the message left its folder, whatever err says
 	err         error
 }
 
@@ -45,7 +45,7 @@ func (m *tuiModel) promptBlockSender() (tea.Model, tea.Cmd) {
 		return m.promptBlockScreenerSender()
 	}
 	targetID := m.currentEmailID()
-	if targetID == "" {
+	if targetID == "" || m.refuseGone(targetID) {
 		return m, nil
 	}
 	if m.messageRefusesChanges(targetID) {
@@ -137,7 +137,7 @@ func renderBlockDialog(m *tuiModel) string {
 		Height(dialogHeight).
 		Render(content.String())
 
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), dialogBox)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), dialogBox)
 }
 
 func (m *tuiModel) kBlockModal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -176,14 +176,14 @@ func (m *tuiModel) executeBlock(dest BlockDestination) (tea.Model, tea.Cmd) {
 	// The plan is taken before the row goes, as every other action's is:
 	// afterwards nothing says which account a unified-inbox message is in.
 	plan := m.planAction([]email.ID{targetID}, m.currentF)
-	m.expandWholeThreadForEmail(targetID)
+	m.expandThreadForRemoval(targetID)
 	m.removeEmailByID(targetID)
 	if dest == blockDestSpam {
 		m.addPending(targetID, pendingSpam)
-		m.saveStatus = fmt.Sprintf("Blocked %s (Spam)", senderEmail)
+		m.saveStatus = fmt.Sprintf("Blocking %s (Spam)...", senderEmail)
 	} else {
 		m.addPending(targetID, pendingDelete)
-		m.saveStatus = fmt.Sprintf("Blocked %s (Trash)", senderEmail)
+		m.saveStatus = fmt.Sprintf("Blocking %s (Trash)...", senderEmail)
 	}
 	m.saveStatusTime = time.Now()
 	m.showList()
@@ -216,38 +216,43 @@ func (m *tuiModel) cmdBlockSender(id email.ID, senderEmail string, dest BlockDes
 				err: fmt.Errorf("account %q is read-only; refusing to block sender", string(cfg.SelectedAccount))}
 		}
 
-		trashFolder := resolveBlockTrashFolder(client)
-		if err := applyBlockToConfig(cfg, senderEmail, dest, trashFolder.String()); err != nil {
-			slog.Warn("cmdBlockSender: failed to update config", slog.String("email", senderEmail), slog.Any("error", err))
-		}
-
-		if err := client.ExportRules(); err != nil {
-			slog.Warn("cmdBlockSender: ExportRules failed", slog.Any("error", err))
-		}
-
-		if dest == blockDestSpam {
-			if ok, err := msg.Exists(cfg.AccountCache, id); err == nil && ok {
-				if err := spam.MarkByID(report.Or(m.rep), client, cfg, string(id)); err != nil {
-					slog.Warn("cmdBlockSender: MarkByID failed", slog.String("id", string(id)), slog.Any("error", err))
-				}
-			}
-		} else {
-			if err := client.MoveEmail([]email.ID{id}, label.FromServer(srcFolder), trashFolder); err != nil {
-				slog.Warn("cmdBlockSender: MoveEmail to trash failed", slog.String("id", string(id)), slog.Any("error", err))
-			}
-		}
-
-		return blockDoneMsg{id: id, senderEmail: senderEmail, dest: dest}
+		moved, err := m.blockSender(client, id, senderEmail, dest, srcFolder)
+		return blockDoneMsg{id: id, senderEmail: senderEmail, dest: dest, moved: moved, err: err}
 	}
 }
 
-func resolveBlockTrashFolder(client mailclient.MailClient) label.Folder {
-	if client != nil {
-		if tf, err := organize.ResolveTrashTarget(client); err == nil && !tf.IsZero() {
-			return tf
+// blockSender records the block and files the message. The block is saved
+// first: without it nothing is moved, because the next message from the same
+// sender would arrive as before. moved says the message left its folder, which
+// it may have when setting the server's rule failed.
+func (m *tuiModel) blockSender(client mailclient.MailClient, id email.ID, senderEmail string, dest BlockDestination, srcFolder string) (moved bool, err error) {
+	cfg := client.Config()
+	var trash label.Folder
+	if dest == blockDestTrash {
+		if trash, err = organize.ResolveTrashTarget(client); err != nil {
+			return false, fmt.Errorf("%s is not blocked: %w", senderEmail, err)
 		}
 	}
-	return label.FromServer("Trash")
+	if err = applyBlockToConfig(cfg, senderEmail, dest, trash.String()); err != nil {
+		return false, fmt.Errorf("%s is not blocked: saving the block: %w", senderEmail, err)
+	}
+
+	var errs []error
+	if err = client.ExportRules(); err != nil {
+		errs = append(errs, fmt.Errorf("the server rule was not set: %w", err))
+	}
+	if dest == blockDestTrash {
+		if err = client.MoveEmail([]email.ID{id}, label.FromServer(srcFolder), trash); err != nil {
+			errs = append(errs, fmt.Errorf("the message was not moved to %s: %w", trash, err))
+		}
+	} else if err = spam.MarkByID(report.Or(m.rep), client, cfg, string(id)); err != nil {
+		errs = append(errs, fmt.Errorf("the message was not marked as spam: %w", err))
+	}
+	moved = err == nil // of the move, the last step
+	if len(errs) > 0 {
+		return moved, fmt.Errorf("%s is blocked, but: %w", senderEmail, errors.Join(errs...))
+	}
+	return moved, nil
 }
 
 func applyBlockToConfig(cfg *cfg_g.Config, senderEmail string, dest BlockDestination, trashTarget string) error {
@@ -258,9 +263,9 @@ func applyBlockToConfig(cfg *cfg_g.Config, senderEmail string, dest BlockDestina
 	emailLower := strings.ToLower(strings.TrimSpace(senderEmail))
 
 	if dest == blockDestSpam {
-		applyBlockSpam(resolved.Account, emailLower)
+		resolved.Account.BlockToSpam(emailLower)
 	} else {
-		applyBlockTrash(resolved.Account, emailLower, trashTarget)
+		resolved.Account.BlockToFolder(emailLower, trashTarget)
 	}
 
 	if cfg.IsSelected(*resolved.Account) {
@@ -268,72 +273,15 @@ func applyBlockToConfig(cfg *cfg_g.Config, senderEmail string, dest BlockDestina
 		cfg.Rules = resolved.Account.Rules
 	}
 
+	if err := cfg_g.SaveConfigFile(resolved.Path, resolved.File); err != nil {
+		return err
+	}
 	// The contacts history lives at the cache root, not in the account's
 	// directory -- where this used to look, so a blocked sender stayed in it.
 	if cfg.CacheRoot != "" {
-		_ = contacts.PurgeAddress(filepath.Join(cfg.CacheRoot, "suggested_contacts.json"), emailLower)
-	}
-
-	return cfg_g.SaveConfigFile(resolved.Path, resolved.File)
-}
-
-func applyBlockSpam(acc *cfg_acc.AccountConfig, emailLower string) {
-	found := false
-	for _, b := range acc.Blacklist {
-		if strings.EqualFold(b, emailLower) {
-			found = true
-			break
+		if err := contacts.PurgeAddress(filepath.Join(cfg.CacheRoot, "suggested_contacts.json"), emailLower); err != nil {
+			slog.Warn("blocked sender stays in the contacts history", slog.Any("error", err))
 		}
 	}
-	if !found {
-		acc.Blacklist = append(acc.Blacklist, emailLower)
-	}
-
-	spamTarget := acc.SpamLearn
-	if spamTarget == "" {
-		spamTarget = acc.SpamFolder
-	}
-	if spamTarget == "" {
-		spamTarget = "Spam"
-	}
-
-	for i, r := range acc.Rules {
-		if r.Sender != "" && strings.EqualFold(r.Sender, emailLower) {
-			acc.Rules[i].Label = spamTarget
-			acc.Rules[i].Exported = false
-			return
-		}
-	}
-	acc.Rules = append(acc.Rules, cfg_acc.Rule{
-		Sender:   emailLower,
-		Label:    spamTarget,
-		Exported: false,
-	})
-}
-
-func applyBlockTrash(acc *cfg_acc.AccountConfig, emailLower string, trashTarget string) {
-	var newBlist []string
-	for _, b := range acc.Blacklist {
-		if !strings.EqualFold(b, emailLower) {
-			newBlist = append(newBlist, b)
-		}
-	}
-	acc.Blacklist = newBlist
-
-	if trashTarget == "" {
-		trashTarget = "Trash"
-	}
-
-	for i, r := range acc.Rules {
-		if r.Sender != "" && strings.EqualFold(r.Sender, emailLower) {
-			acc.Rules[i].Label = trashTarget
-			acc.Rules[i].Exported = false
-			return
-		}
-	}
-	acc.Rules = append(acc.Rules, cfg_acc.Rule{
-		Sender:   emailLower,
-		Label:    trashTarget,
-		Exported: false,
-	})
+	return nil
 }

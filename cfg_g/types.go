@@ -99,7 +99,11 @@ type Config struct {
 	DefaultAccount string
 	// MyEmails are the user's own addresses besides each account's
 	// user_email; see OwnAddresses.
-	MyEmails    []string
+	MyEmails []string
+	// Machines is config.json's machine registry, machine-local.
+	Machines map[string]Machine
+	// ThisMachine names this machine in Machines when set.
+	ThisMachine string
 	AccountType string
 	FixConfig   bool
 	ReadOnly    bool
@@ -153,10 +157,14 @@ func (l LLMConfig) IsAutoSubjectEnabled() bool {
 	if strings.TrimSpace(l.Endpoint) == "" {
 		return false
 	}
-	if l.AutoSubject == nil {
-		return true
-	}
-	return *l.AutoSubject
+	return l.AutoSubjectWanted()
+}
+
+// AutoSubjectWanted reports whether an empty subject is filled in at all:
+// by the model when IsAutoSubjectEnabled, else guessed from the draft
+// without one (email.GuessSubject). Only auto_subject false turns both off.
+func (l LLMConfig) AutoSubjectWanted() bool {
+	return l.AutoSubject == nil || *l.AutoSubject
 }
 
 // FileConfig defines the fields structured inside ~/.config/feral/config.json
@@ -202,6 +210,10 @@ type FileConfig struct {
 	// SyncDir is the directory `config sync` exports to, kept as written so
 	// that each machine finds its copy under its own home.
 	SyncDir string `json:"sync_dir,omitempty"`
+	// Machines is the machine registry (see Machine); machine-local.
+	Machines map[string]Machine `json:"machines,omitempty"`
+	// ThisMachine names this machine in Machines; machine-local.
+	ThisMachine string `json:"this_machine,omitempty"`
 	// Links are the other names feral runs under (see Link). A pointer, so
 	// that a config.json without the key -- one the aliases migration has not
 	// reached -- differs from one with no links.

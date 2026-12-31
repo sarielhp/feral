@@ -7,7 +7,10 @@
 // the user's config and cache are never read or written, and with a browser
 // that only records the URLs it is asked to open.
 //
-// Nothing here runs by default; it is too slow for the quality gate. Run it
+// One test needs no terminal and always runs: TestCommandEffects, which runs
+// every command against a fake server to see what each one changes.
+//
+// Nothing else here runs by default; it is too slow for the quality gate. Run it
 // when a change touches what only a terminal shows -- mouse handling, links,
 // escape output:
 //

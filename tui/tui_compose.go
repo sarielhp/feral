@@ -17,6 +17,7 @@ import (
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/draft"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/pgp"
@@ -59,6 +60,11 @@ const (
 )
 
 type composeState struct {
+	// client is the sending account's, fixed when the session opens and
+	// changed only with AccountName. It is not m.client: that one belongs to
+	// the folder on screen, and switching it from compose left the list
+	// showing one account while its keys acted on another.
+	client     mailclient.MailClient
 	OriginalID email.ID
 	// OriginalCache is the cache of the account the replied-to message
 	// belongs to, where its replied flag is recorded once the reply is
@@ -84,6 +90,7 @@ type composeState struct {
 	InitialTemplate string
 	Attachments     []email.Attachment
 	DraftPath       string
+	draftRevision   draft.Revision
 	// MessageID is fixed for the session so every draft copy and the sent
 	// message carry the same one.
 	MessageID string
@@ -93,13 +100,20 @@ type composeState struct {
 	sendStart     time.Time
 	sendEscNoted  bool // Esc was pressed during the send: say it cannot be cancelled
 	quitAfterSend bool
-	// suggestingSubject is set while the model is writing the subject an
-	// empty send asked for; SubjectGenerated marks the result so the
-	// confirmation says where the line came from.
+	// suggestingSubject is set while the model is writing a subject in the
+	// background; nothing waits for it. SubjectGenerated marks a subject
+	// feral wrote, which the model's line may replace and the confirmation
+	// labels.
 	suggestingSubject bool
-	subjectForSend    bool
-	replaceSubject    bool // F4: the result overwrites a typed subject
 	SubjectGenerated  bool
+	// subjectRequest numbers the model requests, and subjectAsked is the
+	// draft the last one was made from: an answer to an older request, or
+	// about a draft since rewritten, is not this message's subject.
+	subjectRequest int
+	subjectAsked   string
+	// subjectGuessed marks a generated subject that was guessed from the
+	// draft (email.GuessSubject) rather than written by the model.
+	subjectGuessed bool
 	// draftingReply is set while Ctrl+R's model request is in flight:
 	// keys are swallowed meanwhile except Esc, which cancels it.
 	draftingReply bool
@@ -144,6 +158,34 @@ type emailSentMsg struct {
 	// repliedCache is where targetID's replied flag goes.
 	repliedCache cachedir.Account
 	session      string
+}
+
+// composeClient is the client the open session sends and saves drafts through.
+func (m *tuiModel) composeClient() mailclient.MailClient {
+	if m.compose != nil && m.compose.client != nil {
+		return m.compose.client
+	}
+	return m.client
+}
+
+// sendingClient resolves the client of the account a session is about to send
+// from. An account that cannot be opened is an error: falling back to the
+// active one sent the message from an account its From did not name.
+func (m *tuiModel) sendingClient(acc cfg_acc.AccountConfig) (mailclient.MailClient, error) {
+	if _, idx := m.resolveActiveAccount(); acc.Name == "" || m.isAccountAt(idx, acc.Name) {
+		return m.client, nil
+	}
+	client, err := m.clientForAccountName(m.client, acc.Name)
+	if err != nil {
+		return nil, fmt.Errorf("cannot send from %s: %w", acc.Name, err)
+	}
+	return client, nil
+}
+
+// isAccountAt reports whether the account at idx is the one named name.
+func (m *tuiModel) isAccountAt(idx int, name string) bool {
+	accounts := m.getAccounts()
+	return idx >= 0 && idx < len(accounts) && strings.EqualFold(accounts[idx].Name, name)
 }
 
 // messageIDForCompose is the Message-ID a session keeps for every copy.
@@ -242,15 +284,22 @@ func (m *tuiModel) replyCmd(targetID email.ID, mode replyMode) tea.Cmd {
 			return composeEditorFinishedMsg{err: fmt.Errorf("could not find the account of the message being replied to: %w", err)}
 		}
 	}
+	// A reply to the user's own mail -- a message read from a Sent folder --
+	// goes to the people it was sent to, not back to the user.
+	authored := m.isAuthoredMessage(targetID)
 	// Through the accessor: replying to a message that was never downloaded
 	// used to fail outright.
-	data, err := origClient.GetRawMessage(targetID)
-	if err != nil {
-		return func() tea.Msg {
-			return composeEditorFinishedMsg{err: fmt.Errorf("could not retrieve the message being replied to: %w", err)}
+	return m.fetchOriginal(targetID, func() (func() tea.Cmd, error) {
+		data, err := origClient.GetRawMessage(targetID)
+		if err != nil {
+			return nil, fmt.Errorf("could not retrieve the message being replied to: %w", err)
 		}
-	}
+		return func() tea.Cmd { return m.openReply(targetID, mode, data, authored, origClient, cfg) }, nil
+	})
+}
 
+// openReply opens the editor on a reply to the message data holds.
+func (m *tuiModel) openReply(targetID email.ID, mode replyMode, data []byte, authored bool, origClient mailclient.MailClient, cfg *cfg_g.Config) tea.Cmd {
 	origMsg, err := mail.ReadMessage(bytes.NewReader(data))
 	if err != nil {
 		return func() tea.Msg {
@@ -263,9 +312,10 @@ func (m *tuiModel) replyCmd(targetID email.ID, mode replyMode) tea.Cmd {
 	// when the sending account (or the original's) has one for it.
 	activeAcc, activeIdx, fromHeader := m.sendAsReplyFrom(origMsg.Header, activeIdx, origClient)
 
-	// A reply to the user's own mail -- a message read from a Sent folder --
-	// goes to the people it was sent to, not back to the user.
-	authored := m.isAuthoredMessage(targetID)
+	client, err := m.sendingClient(activeAcc)
+	if err != nil {
+		return func() tea.Msg { return composeEditorFinishedMsg{err: err} }
+	}
 
 	// A group reply leaves out every address the user owns -- my_emails and
 	// every account's -- not only this account's, so no copy comes back.
@@ -294,6 +344,7 @@ func (m *tuiModel) replyCmd(targetID email.ID, mode replyMode) tea.Cmd {
 	}
 
 	initialState := &composeState{
+		client:        client,
 		OriginalID:    targetID,
 		OriginalCache: accountCacheOf(origClient),
 		IsGroupReply:  mode == replyToAll,
@@ -391,6 +442,14 @@ func (m *tuiModel) resumeDraftCmd(path string) tea.Cmd {
 	// be decrypted before it can be read back. Process leaves a draft that was
 	// never protected alone, so this is a no-op for an ordinary one.
 	processed := pgp.Process(context.Background(), raw, pgp.Options{Decrypt: true, Verify: true})
+	// One that could not be decrypted -- a cancelled passphrase, a smartcard
+	// not plugged in -- must not open: Raw is then the ciphertext, which reads
+	// as an empty message, and the next save would put that over the draft.
+	if st := processed.Status; st != nil && st.Encrypted && !st.Decrypted {
+		return func() tea.Msg {
+			return composeEditorFinishedMsg{err: fmt.Errorf("cannot decrypt draft %s, which is left as it was: %s", path, st.Error)}
+		}
+	}
 	cm, err := email.ParseRFC822ToCompose(processed.Raw)
 	if err != nil {
 		return func() tea.Msg {
@@ -398,10 +457,13 @@ func (m *tuiModel) resumeDraftCmd(path string) tea.Cmd {
 		}
 	}
 	activeAcc, activeIdx := m.resolveActiveAccount()
-	if idx, ok := m.accountForSender(cm.From); ok && idx != activeIdx {
+	if idx, ok := m.accountForSender(cm.From); ok {
 		activeAcc, activeIdx = m.getAccounts()[idx], idx
-		if c, err := m.resolveClientForSwitch(activeAcc); err == nil && c != nil {
-			m.client = c
+	}
+	client, err := m.sendingClient(activeAcc)
+	if err != nil {
+		return func() tea.Msg {
+			return composeEditorFinishedMsg{err: fmt.Errorf("draft %s is left as it was: %w", path, err)}
 		}
 	}
 	cfg := m.Config()
@@ -409,24 +471,26 @@ func (m *tuiModel) resumeDraftCmd(path string) tea.Cmd {
 		cfg = m.cfg
 	}
 	state := &composeState{
-		AccountIndex: activeIdx,
-		AccountName:  activeAcc.Name,
-		From:         resumedDraftFrom(cm.From, activeAcc, cfg),
-		To:           cm.To,
-		Cc:           cm.Cc,
-		Bcc:          cm.Bcc,
-		Subject:      cm.Subject,
-		InReplyTo:    cm.InReplyTo,
-		References:   cm.References,
-		Body:         cm.Body,
-		Attachments:  cm.Attachments,
-		DraftPath:    path,
-		MessageID:    cm.MessageID,
+		client:        client,
+		AccountIndex:  activeIdx,
+		AccountName:   activeAcc.Name,
+		From:          resumedDraftFrom(cm.From, activeAcc, cfg),
+		To:            cm.To,
+		Cc:            cm.Cc,
+		Bcc:           cm.Bcc,
+		Subject:       cm.Subject,
+		InReplyTo:     cm.InReplyTo,
+		References:    cm.References,
+		Body:          cm.Body,
+		Attachments:   cm.Attachments,
+		DraftPath:     path,
+		draftRevision: draft.Version(raw),
+		MessageID:     cm.MessageID,
 		// The draft's own form is the record of what the session was doing: a
 		// draft that came back encrypted was written by an encrypted session.
 		// A signed-only session leaves no such mark -- its draft is in the
 		// clear -- so p has to be pressed again after a resume.
-		Encrypt: processed.Status != nil && processed.Status.Encrypted,
+		Encrypt: processed.Status != nil && (processed.Status.Encrypted || processed.Status.Decrypted),
 	}
 	if state.Attachments == nil {
 		state.Attachments = []email.Attachment{}
@@ -436,7 +500,7 @@ func (m *tuiModel) resumeDraftCmd(path string) tea.Cmd {
 	m.compose = state
 	m.endDetailFilter()
 	m.mode = modeCompose
-	return m.requestSync(m.composeSession(), syncRequest{kind: syncAdopt, client: m.client})
+	return m.requestSync(m.composeSession(), syncRequest{kind: syncAdopt, client: m.composeClient()})
 }
 
 // accountForSender finds the configured account whose address is in from,
@@ -465,6 +529,7 @@ func (m *tuiModel) openEditorCmd(tempPath string, state *composeState, isReEdit 
 		cfg = m.cfg
 	}
 
+	m.forgetOriginal() // one editor at a time
 	editor, args := cfg_g.EditorCommand(cfg, tempPath)
 	c := exec.Command(editor, args...)
 	return runProgram(c, func(err error) tea.Msg {
@@ -558,11 +623,9 @@ func (m *tuiModel) handleComposeEditorFinished(msg composeEditorFinishedMsg) (te
 	if msg.isReEdit && m.compose != nil {
 		m.compose.Body = string(bodyBytes)
 		m.compose.Vp.SetContent(m.compose.Body)
-		if strings.TrimSpace(m.compose.Subject) == "" && m.canSuggestSubject() {
-			m2, suggestCmd := m.startSubjectSuggestion(false)
-			return m2, tea.Batch(m.saveAndSyncDraftCmd(), suggestCmd)
-		}
-		return m, m.saveAndSyncDraftCmd()
+		// A subject feral wrote follows the body it was written from.
+		suggestCmd := m.autoSubject()
+		return m, tea.Batch(m.saveAndSyncDraftCmd(), suggestCmd)
 	}
 
 	state := msg.initialState
@@ -570,6 +633,9 @@ func (m *tuiModel) handleComposeEditorFinished(msg composeEditorFinishedMsg) (te
 		state = &composeState{}
 	}
 	state.Body = string(bodyBytes)
+	if state.client == nil {
+		state.client = m.client
+	}
 
 	vpW := max(20, m.width-6)
 	vpH := max(5, m.height-14)
@@ -580,12 +646,12 @@ func (m *tuiModel) handleComposeEditorFinished(msg composeEditorFinishedMsg) (te
 	m.endDetailFilter()
 	m.mode = modeCompose
 
-	if strings.TrimSpace(m.compose.Subject) == "" && m.canSuggestSubject() {
-		m2, suggestCmd := m.startSubjectSuggestion(false)
-		return m2, tea.Batch(m.saveAndSyncDraftCmd(), suggestCmd)
+	if state.IsForward && state.Encrypt {
+		m.saveStatus = "PGP: the original was encrypted, so the forward will be too (P to turn off)"
+		m.saveStatusTime = time.Now()
 	}
-
-	return m, m.saveAndSyncDraftCmd()
+	suggestCmd := m.autoSubject()
+	return m, tea.Batch(m.saveAndSyncDraftCmd(), suggestCmd)
 }
 
 func (m *tuiModel) resolveActiveAccount() (cfg_acc.AccountConfig, int) {

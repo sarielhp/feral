@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/sarielhp/feral/cache/dirlock"
 )
 
 // SignatureFile is the name of an account's signature inside its directory
@@ -55,6 +57,24 @@ func WriteSignature(configDir, name, sig string) error {
 	path := SignaturePath(configDir, name)
 	if path == "" {
 		return fmt.Errorf("account %q has no configuration directory to keep a signature in", name)
+	}
+	configPath := filepath.Join(configDir, SharedFiles[0])
+	release, err := dirlock.GuardFile(configPath)
+	defer release()
+	if err != nil {
+		return err
+	}
+	if err := checkNoPendingRename(configDir); err != nil {
+		return err
+	}
+	if _, err := os.Stat(configPath); !errors.Is(err, fs.ErrNotExist) {
+		fc, loadErr := LoadConfigFile(configPath)
+		if loadErr != nil {
+			return loadErr
+		}
+		if _, err := NamedAccount(*fc.Accounts, name); err != nil {
+			return err
+		}
 	}
 	if err := writeSignatureFile(path, sig); err != nil {
 		return fmt.Errorf("the signature of account %q: %w", name, err)

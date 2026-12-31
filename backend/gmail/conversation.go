@@ -234,10 +234,16 @@ func recentGmailQueries(addr string, own []string, after int64) []string {
 	return queries
 }
 
-// resolveFolderFromLabels is resolveMessageFolder's label rule over a
-// label set already in hand: the first non-system label's name, else
-// the first candidate, else INBOX.
+// resolveFolderFromLabels is the folder a message with these labels is shown
+// in: the trash or spam when it is there, since such a message keeps its other
+// labels -- a draft thrown away was listed in Drafts -- else the first label
+// that is not a system one, else the first candidate, else INBOX.
 func resolveFolderFromLabels(labelIDs []string, idToName map[string]string) string {
+	for _, out := range []string{"TRASH", "SPAM"} {
+		if slices.Contains(labelIDs, out) {
+			return out
+		}
+	}
 	var candidates []string
 	for _, lid := range labelIDs {
 		name := idToName[lid]

@@ -132,8 +132,9 @@ func (c *client) recentRefsWithFolders(ctx context.Context, ids []jmap.ID, limit
 	if len(list) > limit {
 		list = list[:limit]
 	}
-	idToName := make(map[jmap.ID]string, len(c.mailboxID))
-	for name, id := range c.mailboxID {
+	boxes := c.mailboxes()
+	idToName := make(map[jmap.ID]string, len(boxes.ids))
+	for name, id := range boxes.ids {
 		idToName[id] = name
 	}
 	return buildAccountFolderRefs(list, idToName), nil
@@ -171,8 +172,9 @@ func (c *client) refsWithFolders(ctx context.Context, ids []jmap.ID) ([]cfg_acc.
 	if err != nil {
 		return nil, err
 	}
-	idToName := make(map[jmap.ID]string, len(c.mailboxID))
-	for name, id := range c.mailboxID {
+	boxes := c.mailboxes()
+	idToName := make(map[jmap.ID]string, len(boxes.ids))
+	for name, id := range boxes.ids {
 		idToName[id] = name
 	}
 	return buildAccountFolderRefs(list, idToName), nil

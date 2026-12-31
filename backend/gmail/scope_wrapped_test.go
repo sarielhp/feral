@@ -12,10 +12,6 @@ import (
 	"google.golang.org/api/googleapi"
 )
 
-// // so a googleapi.Error wrapped with %w -- which is how gmailFilters and
-// exportRulesToGmailREST pass the failures they already contextualised --
-// is no longer recognised. HandleScopeError then neither deletes the
-// stale-scope token nor returns the insufficient-scopes error.
 func TestIsInsufficientScopeErrorWrapped(t *testing.T) {
 	scopeErr := &googleapi.Error{
 		Code:    http.StatusForbidden,
@@ -37,7 +33,7 @@ func TestIsInsufficientScopeErrorWrapped(t *testing.T) {
 	if err == nil {
 		t.Fatal("HandleScopeError returned nil for a scope failure")
 	}
-	if _, statErr := os.Stat(tokenPath); !os.IsNotExist(statErr) {
-		t.Errorf("stale-scope token still present (stat err = %v); HandleScopeError must delete it", statErr)
+	if _, statErr := os.Stat(tokenPath); statErr != nil {
+		t.Errorf("scope refusal removed existing token: %v", statErr)
 	}
 }

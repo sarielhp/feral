@@ -8,7 +8,10 @@
 // backends that page through a mailbox by ID.
 package paging
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // Converge runs next and process until the result set is empty or a pass makes
 // no progress.
@@ -22,7 +25,8 @@ import "fmt"
 // zero while the source is still listing entries is not making progress -- an
 // entry the server will not process would otherwise spin here forever -- so the
 // loop stops and says what is left.
-func Converge[ID any](next func() ([]ID, error), process func([]ID) (int, error)) (int, error) {
+func Converge[ID comparable](next func() ([]ID, error), process func([]ID) (int, error)) (int, error) {
+	var previous []ID
 	total := 0
 	for {
 		ids, err := next()
@@ -33,6 +37,10 @@ func Converge[ID any](next func() ([]ID, error), process func([]ID) (int, error)
 			return total, nil
 		}
 
+		if slices.Equal(ids, previous) {
+			return total, fmt.Errorf("stopped after the server returned the same %d messages again", len(ids))
+		}
+		previous = slices.Clone(ids)
 		done, err := process(ids)
 		total += done
 		if err != nil {

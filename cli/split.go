@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -72,6 +73,22 @@ func filterMessagesBySubjectPattern(downloadDir cachedir.Account, messageIDs []e
 	return matchedMsgs, nil
 }
 
+func matchingSplitBytes(src cachedir.Account, ids []email.ID, dst cachedir.Account, target []email.ID) map[email.ID]bool {
+	have := make(map[string]bool, len(target))
+	for _, id := range target {
+		if b, err := msg.Read(dst, id); err == nil {
+			have[transfer.ContentHash(b)] = true
+		}
+	}
+	result := make(map[email.ID]bool)
+	for _, id := range ids {
+		if b, err := msg.Read(src, id); err == nil {
+			result[id] = have[transfer.ContentHash(b)]
+		}
+	}
+	return result
+}
+
 func displaySplitDryRun(w io.Writer, downloadDir cachedir.Account, matchedMsgs []email.ID, existingTargetIDs map[email.ID]bool, pattern string, srcDisplay string, targetDisplay string) {
 	dec := new(mime.WordDecoder)
 	fmt.Fprintf(w, "%s [Dry-Run] Would move/remove %d message(s) from %s to %s (pattern: %q):\n", app.PrefixInfo, len(matchedMsgs), srcDisplay, targetDisplay, pattern)
@@ -85,12 +102,12 @@ func displaySplitDryRun(w io.Writer, downloadDir cachedir.Account, matchedMsgs [
 		if existingTargetIDs[msgID] {
 			status = " (already in target, will only remove from source)"
 		}
-		fmt.Fprintf(w, "  - %s: %s%s\n", msgID[:8], subject, status)
+		fmt.Fprintf(w, "  - %s: %s%s\n", msgID[:min(8, len(msgID))], subject, status)
 	}
 	fmt.Fprintf(w, "\nUse --do flag to perform the actual move.\n")
 }
 
-func executeSplitMove(session *Session, srcClient mailclient.MailClient, targetClient mailclient.MailClient, matchedMsgs []email.ID, sourceUnique label.Folder, targetUnique label.Folder, downloadDir cachedir.Account, srcDisplay string, targetDisplay string) error {
+func executeSplitMove(session *Session, srcClient mailclient.MailClient, targetClient mailclient.MailClient, matchedMsgs []email.ID, sourceUnique label.Folder, targetUnique label.Folder, srcDisplay string, targetDisplay string) error {
 	fmt.Fprintf(session.errOut(), "%s Moving/removing %d message(s) from %s to %s on server...\n", app.PrefixInfo, len(matchedMsgs), srcDisplay, targetDisplay)
 	if transfer.SameAccount(srcClient, targetClient) {
 		if mailclient.Refuses(srcClient) {
@@ -114,25 +131,26 @@ func executeSplitMove(session *Session, srcClient mailclient.MailClient, targetC
 	if err := transfer.RefuseReadOnlySource(srcClient); err != nil {
 		return err
 	}
-	trashTarget := label.FromServer("Trash")
-	if t, err := session.organize().ResolveTrashTarget(srcClient); err == nil && !t.IsZero() {
-		trashTarget = t
+	// As splice moves them: a message the destination already holds is not
+	// uploaded again, each upload is confirmed before its original goes, and
+	// the journal lets the next run finish what this one could not.
+	remove, err := trashRemover(srcClient)
+	if err != nil {
+		return err
 	}
-	moved := 0
-	for _, msgID := range matchedMsgs {
-		rawBytes, rErr := msg.Read(downloadDir, msgID)
-		if rErr != nil {
-			continue
-		}
-		if _, err := targetClient.UploadRawEmail(rawBytes, targetUnique); err != nil {
-			return fmt.Errorf("failed to upload message %s to target account: %w", msgID, err)
-		}
-		if err := srcClient.MoveEmail([]email.ID{msgID}, sourceUnique, trashTarget); err != nil {
-			return fmt.Errorf("uploaded %s to %s but failed to remove it from source %s: %w", msgID, targetDisplay, srcDisplay, err)
-		}
-		moved++
+	mover, err := transfer.NewMover(srcClient, targetClient, sourceUnique, transfer.Options{
+		Remove:   remove,
+		Reporter: session.status(),
+	})
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(session.errOut(), "%s Successfully moved/removed %d message(s) from %s to %s.\n", app.PrefixSuccess, moved, srcDisplay, targetDisplay)
+	moved, err := mover.MoveAll(matchedMsgs, targetUnique)
+	err = errors.Join(err, mover.Close())
+	if err != nil {
+		return fmt.Errorf("moved %d of %d message(s) from %s to %s: %w", len(moved), len(matchedMsgs), srcDisplay, targetDisplay, err)
+	}
+	fmt.Fprintf(session.errOut(), "%s Successfully moved/removed %d message(s) from %s to %s.\n", app.PrefixSuccess, len(moved), srcDisplay, targetDisplay)
 	return nil
 }
 
@@ -187,10 +205,13 @@ func runSplit(session *Session, sourceLabel, pattern, targetLabel string, doMove
 	fmt.Fprintf(session.errOut(), "%s Found %d messages matching pattern %q in %q:\n", app.PrefixInfo, len(matchedMsgs), pattern, sourceUnique)
 
 	if !doMove {
+		if !transfer.SameAccount(srcClient, targetClient) {
+			existingTargetIDs = matchingSplitBytes(downloadDir, matchedMsgs, targetClient.Config().AccountCache, targetMessageIDs)
+		}
 		displaySplitDryRun(session.out(), downloadDir, matchedMsgs, existingTargetIDs, pattern, srcDisplay, targetDisplay)
 		return nil
 	}
-	return executeSplitMove(session, srcClient, targetClient, matchedMsgs, sourceUnique, targetUnique, downloadDir, srcDisplay, targetDisplay)
+	return executeSplitMove(session, srcClient, targetClient, matchedMsgs, sourceUnique, targetUnique, srcDisplay, targetDisplay)
 }
 
 // SplitCmd returns the clihelp.Command for the split command.

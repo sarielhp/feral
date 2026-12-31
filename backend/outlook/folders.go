@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,17 +30,26 @@ func (c *client) fetchFoldersRecursive(parentID string, parentPath string) ([]cf
 }
 
 func (c *client) fetchFolderTree(parentID string, parentPath string) ([]cfg_acc.Item, map[string]string, map[string]string, error) {
+	return c.fetchFolderTreeContext(context.Background(), parentID, parentPath)
+}
+
+// fetchFolderTreeContext lists the folders below parentID: the items, their IDs
+// by lower-cased full path, and their full paths by ID. A folder is known by
+// its full path alone. It used to be known by its own name too, so with no
+// Trash at the top a Projects/Trash was the trash.
+func (c *client) fetchFolderTreeContext(ctx context.Context, parentID, parentPath string) ([]cfg_acc.Item, map[string]string, map[string]string, error) {
 	urlStr := "https://graph.microsoft.com/v1.0/me/mailFolders?$top=250"
 	if parentID != "" {
 		urlStr = fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/childFolders?$top=250", url.PathEscape(parentID))
 	}
-
 	items := []cfg_acc.Item{}
 	idMap := make(map[string]string)
 	idToName := make(map[string]string)
-
 	for urlStr != "" {
-		folders, nextLink, err := c.fetchFolderPage(urlStr)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+		folders, nextLink, err := fetchGraphPageContext[graphFolder](ctx, c.client, urlStr, "folders")
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -56,28 +66,17 @@ func (c *client) fetchFolderTree(parentID string, parentPath string) ([]cfg_acc.
 				IsLabel:        true,
 			})
 			idMap[strings.ToLower(fullName)] = f.ID
-			shortKey := strings.ToLower(f.DisplayName)
-			if _, exists := idMap[shortKey]; !exists {
-				idMap[shortKey] = f.ID
-			}
 			idToName[f.ID] = fullName
-
 			if f.ChildFolderCount == 0 {
 				continue
 			}
-			childItems, childMap, childIDToName, err := c.fetchFolderTree(f.ID, fullName)
+			childItems, childMap, childIDToName, err := c.fetchFolderTreeContext(ctx, f.ID, fullName)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("listing the folders in %q: %w", fullName, err)
 			}
 			items = append(items, childItems...)
-			for k, v := range childMap {
-				if strings.Contains(k, "/") || idMap[k] == "" {
-					idMap[k] = v
-				}
-			}
-			for id, name := range childIDToName {
-				idToName[id] = name
-			}
+			maps.Copy(idMap, childMap)
+			maps.Copy(idToName, childIDToName)
 		}
 		urlStr = nextLink
 	}
@@ -114,14 +113,26 @@ func fetchGraphPageContext[T any](ctx context.Context, httpClient *http.Client, 
 		Value    []T    `json:"value"`
 		NextLink string `json:"@odata.nextLink"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBody(resp.Body, &res); err != nil {
 		return nil, "", err
 	}
 	return res.Value, res.NextLink, nil
 }
 
-func (c *client) fetchFolderPage(urlStr string) ([]graphFolder, string, error) {
-	return fetchGraphPage[graphFolder](c.client, urlStr, "folders")
+// decodeJSONBody decodes one JSON value from r and rejects trailing data.
+func decodeJSONBody(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing JSON data")
+		}
+		return fmt.Errorf("trailing data after JSON value: %w", err)
+	}
+	return nil
 }
 
 func (c *client) getFolderID(folderName string) (string, error) {
@@ -143,11 +154,34 @@ func (c *client) getFolderID(folderName string) (string, error) {
 	c.cachedFolders = idMap
 	c.folderMu.Unlock()
 
-	id, exists := idMap[key]
-	if !exists {
-		return "", fmt.Errorf("folder %q not found", folderName)
+	if id, ok := idMap[key]; ok {
+		return id, nil
 	}
-	return id, nil
+	if key == wellKnownNames[label.RoleInbox] {
+		// Named in the mailbox's language; Graph takes this name as its ID.
+		return key, nil
+	}
+	if err := label.NestedOnly(folderName, idMap); err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("%w: %q", errFolderNotFound, folderName)
+}
+
+// errFolderNotFound is a folder the mailbox does not hold, as opposed to a
+// list that could not be read. Only this one may be created.
+var errFolderNotFound = errors.New("folder not found")
+
+// folderIDCreating is getFolderID for a folder mail is about to be filed in,
+// which is created if the mailbox has none of that name.
+func (c *client) folderIDCreating(folder label.Folder) (string, error) {
+	id, err := c.getFolderID(folder.String())
+	if !errors.Is(err, errFolderNotFound) {
+		return id, err
+	}
+	if err := c.EnsureLabelExists(folder); err != nil {
+		return "", err
+	}
+	return c.getFolderID(folder.String())
 }
 
 func (c *client) GetLabelItems() ([]cfg_acc.Item, error) {
@@ -262,7 +296,7 @@ func (c *client) createFolderLevel(parentID, part string) (string, error) {
 	}
 
 	var created graphFolder
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+	if err := decodeJSONBody(resp.Body, &created); err != nil {
 		return "", err
 	}
 	return created.ID, nil
@@ -271,6 +305,9 @@ func (c *client) createFolderLevel(parentID, part string) (string, error) {
 func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) error {
 	oldName := oldFolder.String()
 	newName := newFolder.String()
+	if oldName[:strings.LastIndex(oldName, "/")+1] != newName[:strings.LastIndex(newName, "/")+1] {
+		return fmt.Errorf("cannot rename Outlook folder %q across parent folders to %q", oldName, newName)
+	}
 	if err := label.ValidateNewName(newName); err != nil {
 		return err
 	}
@@ -345,14 +382,13 @@ func (c *client) DeleteLabel(folder label.Folder) error {
 	return nil
 }
 
+// FixLabels makes the archive folder, the one system folder a mailbox may lack.
+// Graph keeps the others whatever they are called, so making them by an English
+// name would put a second set beside a mailbox's own.
 func (c *client) FixLabels() error {
-	// Ensure standard folders exist
-	standardFolders := []string{"Inbox", "Archive", "Junk Email", "Sent Items", "Deleted Items"}
-	var errs []error
-	for _, folder := range standardFolders {
-		if err := c.EnsureLabelExists(label.FromServer(folder)); err != nil {
-			errs = append(errs, fmt.Errorf("ensure %s: %w", folder, err))
-		}
+	_, err := c.SystemFolder(label.RoleArchive)
+	if errors.Is(err, label.ErrNoSystemFolder) {
+		return c.EnsureLabelExists(label.FromServer("Archive"))
 	}
-	return errors.Join(errs...)
+	return err
 }

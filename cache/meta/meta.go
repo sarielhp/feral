@@ -35,7 +35,9 @@ const FileName = "cache_meta.json"
 
 // CurrentVersion is the cache layout this build writes and understands. A
 // change to the layout raises it and adds a step to upgrade.
-const CurrentVersion = 1
+// Version 2 keeps JMAP's case-sensitive folder indexes apart. Version 1
+// indexes stay on disk, but only the new namespace is read after upgrade.
+const CurrentVersion = 2
 
 // IDScheme is what a message ID in a cache is.
 type IDScheme string
@@ -92,7 +94,7 @@ type Options struct {
 	// Build is this build's version, recorded as WrittenBy.
 	Build string
 	// LegacyLayout runs the layout migrations that predate the manifest.
-	// Version 1 is recorded only when it succeeds, so a failure is retried
+	// A version is recorded only when it succeeds, so a failure is retried
 	// on the next start, as it always was.
 	LegacyLayout func() error
 }
@@ -173,7 +175,9 @@ func Open(acct cachedir.Account, backend string, opts Options) (Manifest, error)
 		return m, err
 	}
 	if ok {
-		return m, validate(acct, m, backend)
+		if err := validate(acct, m, backend); err != nil || m.Version == CurrentVersion || opts.DryRun {
+			return m, err
+		}
 	}
 	if opts.DryRun {
 		return infer(acct, backend, opts.Build)
@@ -200,7 +204,11 @@ func upgrade(acct cachedir.Account, backend string, opts Options) (Manifest, err
 		return m, err
 	}
 	if ok {
-		return m, validate(acct, m, backend)
+		if validationErr := validate(acct, m, backend); validationErr != nil || m.Version == CurrentVersion {
+			return m, validationErr
+		}
+		m.Version, m.WrittenBy = CurrentVersion, opts.Build
+		return m, Write(acct, m)
 	}
 	m, err = infer(acct, backend, opts.Build)
 	if err != nil {
@@ -337,10 +345,14 @@ func MarkImmutableIDs(acct cachedir.Account, build string) error {
 // The download directory and the configuration directory hold files of their
 // own -- drafts, the watcher's state, saved contacts; the white and black
 // lists, rules, the global training ledger -- so each has a manifest too:
-// a version, under the same forward guard, and no ID scheme.
+// a version, under the same forward guard, and no ID scheme. They version
+// separately because their layouts move for different reasons.
 const (
-	// DirVersion is the layout of the two directories this build understands.
-	DirVersion = 1
+	// DownloadDirVersion is the download directory's layout this build knows.
+	DownloadDirVersion = 1
+	// ConfigDirVersion is the configuration directory's layout this build
+	// knows; version 2 is contacts.json with its alias stamp table.
+	ConfigDirVersion = 2
 	// DownloadDirFile is the download directory's manifest.
 	DownloadDirFile = "download_dir_meta.json"
 	// ConfigDirFile is the configuration directory's manifest.
@@ -353,9 +365,49 @@ type DirManifest struct {
 	WrittenBy string `json:"written_by,omitempty"`
 }
 
+// dirVersion is the version this build understands for file's directory.
+func dirVersion(file string) int {
+	if file == ConfigDirFile {
+		return ConfigDirVersion
+	}
+	return DownloadDirVersion
+}
+
+// writeDirManifest records file's manifest at version with build's name.
+func writeDirManifest(dir, file string, version int, build string) error {
+	out, _ := json.MarshalIndent(DirManifest{Version: version, WrittenBy: build}, "", "  ")
+	return dirlock.AtomicWrite(filepath.Join(dir, file), append(out, '\n'), 0600)
+}
+
+// readDirManifest reads and checks file's manifest in dir: false when it
+// does not exist. A damaged or newer manifest is refused.
+func readDirManifest(dir, file string) (DirManifest, bool, error) {
+	p := filepath.Join(dir, file)
+	data, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return DirManifest{}, false, nil
+	}
+	if err != nil {
+		return DirManifest{}, false, err
+	}
+	var m DirManifest
+	if err := json.Unmarshal(data, &m); err != nil || m.Version <= 0 {
+		return DirManifest{}, false, fmt.Errorf("%s is damaged: move it aside and run again, and it is recreated", p)
+	}
+	if version := dirVersion(file); m.Version > version {
+		by := ""
+		if m.WrittenBy != "" {
+			by = " by feral " + m.WrittenBy
+		}
+		return DirManifest{}, false, fmt.Errorf("%s was written%s (version %d); this build understands version %d. Install a newer feral", dir, by, m.Version, version)
+	}
+	return m, true, nil
+}
+
 // OpenDir refuses dir when its manifest is damaged or newer than this build
-// understands, and records one when it has none and write is set. A missing
-// directory is left alone: nothing in it to protect.
+// understands, records one when it has none and write is set, and raises a
+// manifest below this build's version when write is set. A missing directory
+// is left alone: nothing in it to protect.
 func OpenDir(dir, file, build string, write bool) error {
 	if dir == "" {
 		return nil
@@ -363,28 +415,40 @@ func OpenDir(dir, file, build string, write bool) error {
 	if _, err := os.Stat(dir); err != nil {
 		return nil
 	}
-	p := filepath.Join(dir, file)
-	data, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		if !write {
-			return nil
-		}
-		out, _ := json.MarshalIndent(DirManifest{Version: DirVersion, WrittenBy: build}, "", "  ")
-		return dirlock.AtomicWrite(p, append(out, '\n'), 0600)
-	}
+	m, ok, err := readDirManifest(dir, file)
 	if err != nil {
 		return err
 	}
-	var m DirManifest
-	if err := json.Unmarshal(data, &m); err != nil || m.Version <= 0 {
-		return fmt.Errorf("%s is damaged: move it aside and run again, and it is recreated", p)
-	}
-	if m.Version > DirVersion {
-		by := ""
-		if m.WrittenBy != "" {
-			by = " by feral " + m.WrittenBy
+	version := dirVersion(file)
+	if !ok {
+		if !write {
+			return nil
 		}
-		return fmt.Errorf("%s was written%s (version %d); this build understands version %d. Install a newer feral", dir, by, m.Version, DirVersion)
+		return writeDirManifest(dir, file, version, build)
+	}
+	if write && m.Version < version {
+		return writeDirManifest(dir, file, version, build)
 	}
 	return nil
+}
+
+// RaiseDir records or raises dir's manifest to the version this build writes,
+// even where OpenDir would not write it (a read-only run saving contacts with
+// stamps). A manifest newer than this build understands is still refused.
+func RaiseDir(dir, file, build string) error {
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	m, ok, err := readDirManifest(dir, file)
+	if err != nil {
+		return err
+	}
+	version := dirVersion(file)
+	if ok && m.Version >= version {
+		return nil
+	}
+	return writeDirManifest(dir, file, version, build)
 }

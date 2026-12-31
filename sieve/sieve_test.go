@@ -115,3 +115,12 @@ func TestSanitizeForSieveEscapesInOrder(t *testing.T) {
 		t.Errorf("a newline must not survive into a quoted string, got %q", got)
 	}
 }
+
+func TestReviewDec29SieveDomainBoundary(t *testing.T) {
+	for _, sender := range []string{"example.com", "*example.com"} {
+		script := generateSieveScript([]cfg_acc.Rule{{Sender: sender, Label: "Clients"}})
+		if !strings.Contains(script, `address :domain :is "from" "example.com", address :domain :matches "from" "*.example.com"`) || strings.Contains(script, `"*example.com"`) {
+			t.Errorf("must include example.com and sub.example.com, exclude badexample.com: %s", script)
+		}
+	}
+}

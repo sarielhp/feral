@@ -30,6 +30,9 @@ func TestOutlookClient_LearnSpam_CorruptedLedger(t *testing.T) {
 				urlStr := req.URL.String()
 				if strings.Contains(urlStr, "/mailFolders") && !strings.Contains(urlStr, "/messages") {
 					body := `{"value":[{"id":"folder-junk","displayName":"Junk Email"}]}`
+					if strings.Contains(urlStr, "/mailFolders/junkemail") {
+						body = `{"id":"folder-junk","displayName":"Junk Email"}`
+					}
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Body:       io.NopCloser(strings.NewReader(body)),

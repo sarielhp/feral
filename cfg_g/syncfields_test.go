@@ -70,6 +70,12 @@ var listViewKeys = func() []string {
 	return slices.Insert(out, at+1, "list_views")
 }()
 
+// noAliasKeys are the keys format 8 exports: format 7's, without the contact
+// aliases, which now travel in the contacts book's stamp table.
+var noAliasKeys = slices.DeleteFunc(slices.Clone(listViewKeys), func(k string) bool {
+	return k == SyncAliasesFile
+})
+
 // screenerKeys are the keys format 4 exports, and format 5 too: format
 // 5 changed what a rule holds, not which keys travel.
 var screenerKeys = []string{
@@ -150,6 +156,12 @@ var exportedAtFormat = map[int][]string{
 	6: sendAsKeys,
 	// 7: the user's list views, merged whole by name as links are.
 	7: listViewKeys,
+	// 8: contact aliases leave the export; they travel in the book's stamps.
+	8: noAliasKeys,
+	// 9: service addresses stay with their local credentials.
+	9: slices.DeleteFunc(slices.Clone(noAliasKeys), func(k string) bool {
+		return slices.Contains([]string{"imap_host", "accounts[].imap_host", "accounts[].jmap_session_url", "llm.endpoint"}, k)
+	}),
 }
 
 func TestSyncFormatCoversTheExportedKeys(t *testing.T) {
@@ -169,6 +181,7 @@ func TestSyncView_HoldsNoSecretLocalOrUnknownKey(t *testing.T) {
 	config := `{"format":2,"password":"` + marker + `","download_dir":"/local/dl","editor":"vim",
 		"browser":"firefox","editor_args":["-n"],"save_locations":["/x"],"attachment_save_dir":"/y",
 		"read_only":true,"tui_watch":false,"tui_key_hints":false,"default_account":"a","future_token":"` + marker + `",
+		"machines":{"tvalis":{"ssh":"tvalis","description":"` + marker + `"}},"this_machine":"a",
 		"limit":50,"my_emails":["me@example.com"],
 		"llm":{"api_key":"` + marker + `","model":"m","future_secret":"` + marker + `"},
 		"links":{"mt":{"account":"a","args":["tui"]}},
@@ -189,7 +202,8 @@ func TestSyncView_HoldsNoSecretLocalOrUnknownKey(t *testing.T) {
 		}
 		text := string(out)
 		for _, banned := range []string{marker, "/local/dl", "vim", "firefox", "read_only\"", "tui_watch", "tui_key_hints",
-			"default_account", "account_type", "calendar_manager", "\"format\"", "/home/u/mbox", "\"box\"", "\"/p\""} {
+			"default_account", "account_type", "calendar_manager", "\"format\"", "/home/u/mbox", "\"box\"", "\"/p\"",
+			"machines", "this_machine", "tvalis"} {
 			if strings.Contains(text, banned) {
 				t.Errorf("%s view holds %q: %s", name, banned, text)
 			}

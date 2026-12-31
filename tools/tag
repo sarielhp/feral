@@ -34,8 +34,13 @@ Tooling.entry(HELP) do
   abort "HEAD is not the released commit #{sha}; tag it by hand if intended" unless sha == Tooling.head
   released = Tooling.git('show', "#{sha}:#{ToolSettings::VERSION_FILE}").strip
   abort "released commit carries version #{released}, not #{version}" unless released == version
-  Tooling.git('tag', '-a', tag, '-m', "Release #{tag}") if Tooling.git('tag', '--list', tag).strip.empty?
-  Tooling.git('push', remote, "refs/tags/#{tag}")
+  Tooling.git('tag', '-a', tag, '-m', "Release #{tag}", sha) if Tooling.git('tag', '--list', tag).strip.empty?
+  tag_ref = "refs/tags/#{tag}"
+  object = Tooling.git('rev-parse', '--verify', tag_ref).strip
+  target = Tooling.git('rev-parse', '--verify', "#{object}^{commit}").strip
+  abort "local #{tag} points to #{target}, expected #{sha}" unless target == sha
+  # Push the exact object checked above even if a local ref changes.
+  Tooling.git('push', remote, "#{object}:#{tag_ref}")
   # The tag is annotated (like every tag in this repository), so the ref itself
   # names a tag object rather than the commit; ls-remote reports the commit on a
   # second, peeled <ref>^{} line. Accept either and require the released commit.

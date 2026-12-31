@@ -20,31 +20,26 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-func (m *tuiModel) handleAttachmentSave(att email.Attachment) {
-	savePattern := ""
-	if m.Config() != nil {
-		savePattern = m.Config().AttachmentSaveDir
-	} else if m.cfg != nil {
-		savePattern = m.cfg.AttachmentSaveDir
-	}
-
-	destDir, err := cfg_g.ExpandSavePath(savePattern, time.Now())
+// saveAttachment writes att into the configured save directory and returns what
+// to tell the user, done ("Saved to") before the path. It never overwrites: the sender chose the name, and an
+// existing file of that name used to be replaced by the attachment.
+func (m *tuiModel) saveAttachment(att email.Attachment, done string) string {
+	destDir, err := cfg_g.ExpandSavePath(m.saveDirPattern(), time.Now())
 	if err != nil {
-		m.saveStatus = "Error resolving path: " + err.Error()
-		m.saveStatusTime = time.Now()
-		return
+		return "Error resolving path: " + err.Error()
 	}
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		m.saveStatus = "Error creating dir: " + err.Error()
-		m.saveStatusTime = time.Now()
-		return
+	if m.isDryRun() {
+		return "Dry-run: would save to " + filepath.Join(destDir, att.Filename)
 	}
-	destPath := filepath.Join(destDir, att.Filename)
-	if err := os.WriteFile(destPath, att.Data, 0644); err == nil {
-		m.saveStatus = "Saved to " + destPath
-	} else {
-		m.saveStatus = "Error saving: " + err.Error()
+	path, err := writeNewFile(destDir, att.Filename, att.Data)
+	if err != nil {
+		return "Error saving: " + err.Error()
 	}
+	return done + " " + path
+}
+
+func (m *tuiModel) handleAttachmentSave(att email.Attachment) {
+	m.saveStatus = m.saveAttachment(att, "Saved to")
 	m.saveStatusTime = time.Now()
 }
 

@@ -1,0 +1,115 @@
+package jmap
+
+import (
+	"bytes"
+	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/email"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	"git.sr.ht/~rockorager/go-jmap"
+
+	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/mailclient"
+)
+
+func TestReviewDec29NoSubmissionAnswer(t *testing.T) {
+	err := submissionOutcome(&jmap.Response{})
+	if !mailclient.OutcomeUnknown(err) {
+		t.Fatalf("eligible to retry after missing submission answer: %v", err)
+	}
+}
+
+func TestReviewDec29MailboxSnapshot(t *testing.T) {
+	transport := mockTransport(func(req *http.Request) *http.Response {
+		return fakeReply(req, 200, `{"sessionState":"s","methodResponses":[["Mailbox/get",{"accountId":"acc-1","state":"s","list":[{"id":"mb-inbox","name":"Inbox","role":"inbox"}]},"0"]]}`)
+	})
+	c := mailboxListTestClient(transport)
+	if err := c.loadMailboxes(); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 50 {
+			if _, err := c.getMailboxID("Missing"); err == nil {
+				t.Error("expected missing folder")
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 500 {
+			if _, err := c.SystemFolder(label.RoleInbox); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	wg.Wait()
+}
+
+func TestReviewDec29MissingUpdate(t *testing.T) {
+	c := chunkBatchClient(cachedir.At(t.TempDir()), secondChunkFailsTransport(`{"sessionState":"s","methodResponses":[["Email/set",{"accountId":"acc-1","updated":{"a":null}},"0"]]}`))
+	if err := c.MoveEmail([]email.ID{"a", "b"}, label.FromServer("Inbox"), label.FromServer("Archive")); err == nil {
+		t.Fatal("server acknowledged a, marked a and b successful")
+	}
+}
+
+func TestReviewDec29StaleDraft(t *testing.T) {
+	c, _ := sendServer(`{"methodResponses":[["Email/import",{"notCreated":{"import1":{"type":"alreadyExists","existingId":"current-2"}}},"0"]]}`, 0)
+	tr := c.client.HttpClient.Transport
+	var body string
+	c.client.HttpClient.Transport = mockTransport(func(r *http.Request) *http.Response {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		if strings.Contains(string(data), "EmailSubmission/set") {
+			body = string(data)
+		}
+		resp, err := tr.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	})
+	err := c.SendEmail([]byte("Message-ID: <a@b>\r\nTo: you@example.org\r\nSubject: x\r\n\r\nrevised body\r\n"))
+	if strings.Contains(body, "existing-1") {
+		t.Fatalf("existingId=current-2 but submitted first header match, err=%v, %s", err, body)
+	}
+}
+
+func TestReviewDec29RefusedInSent(t *testing.T) {
+	c, _ := sendServer(importCreated, 0)
+	tr := c.client.HttpClient.Transport
+	var imported, cleaned bool
+	c.client.HttpClient.Transport = mockTransport(func(r *http.Request) *http.Response {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		s := string(data)
+		if strings.Contains(s, "Email/import") && strings.Contains(s, "mb-sent") {
+			imported = true
+		}
+		if strings.Contains(s, "Email/set") {
+			cleaned = true
+		}
+		if strings.Contains(s, "EmailSubmission/set") {
+			return fakeReply(r, 200, `{"methodResponses":[["EmailSubmission/set",{"notCreated":{"sub1":{"type":"forbidden"}}},"0"]]}`)
+		}
+		resp, err := tr.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	})
+	err := c.SendEmail([]byte("Message-ID: <a@b>\r\nTo: you@example.org\r\nSubject: x\r\n\r\nbody\r\n"))
+	if imported && !cleaned && err != nil {
+		t.Fatalf("imported directly into Sent before refusal: %v", err)
+	}
+}

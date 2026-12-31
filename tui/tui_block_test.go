@@ -84,8 +84,8 @@ func runBlockModalExecute(t *testing.T, from, key, wantDest string) {
 	if len(m.emails) != 0 {
 		t.Errorf("expected email removed from index after block, got len %d", len(m.emails))
 	}
-	if !strings.Contains(m.saveStatus, "Blocked") || !strings.Contains(m.saveStatus, wantDest) {
-		t.Errorf("expected saveStatus to mention Blocked and %s, got %q", wantDest, m.saveStatus)
+	if !strings.Contains(m.saveStatus, "Blocking") || !strings.Contains(m.saveStatus, wantDest) {
+		t.Errorf("expected saveStatus to mention Blocking and %s, got %q", wantDest, m.saveStatus)
 	}
 }
 

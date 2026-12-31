@@ -116,6 +116,15 @@ func executeLabelGetWithRetry(ctx context.Context, srv *gmailapi.Service, labelI
 	})
 }
 
+// listsTrashed reports whether a listing of labelID asks for mail in Spam and
+// Trash. Only those two folders do, and a listing by name, whose label is not
+// known: a trashed message keeps its other labels -- SENT and DRAFT always,
+// any label when it was trashed in Gmail's own interface -- and asking for all
+// of it left deleted mail showing in Sent, Drafts and every such label.
+func listsTrashed(labelID string) bool {
+	return labelID == "" || labelID == "SPAM" || labelID == "TRASH"
+}
+
 func listFolderMessageIDs(ctx context.Context, srv *gmailapi.Service, folderName, labelID string, limit int) ([]*gmailapi.Message, error) {
 	var allMsgs []*gmailapi.Message
 	pageToken := ""
@@ -124,7 +133,7 @@ func listFolderMessageIDs(ctx context.Context, srv *gmailapi.Service, folderName
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		call := srv.Users.Messages.List("me").IncludeSpamTrash(true).Context(ctx)
+		call := srv.Users.Messages.List("me").IncludeSpamTrash(listsTrashed(labelID)).Context(ctx)
 		if labelID != "" {
 			call = call.LabelIds(labelID)
 		} else {
@@ -178,7 +187,7 @@ func fetchFolderQueryIDs(ctx context.Context, srv *gmailapi.Service, folderName,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		call := srv.Users.Messages.List("me").IncludeSpamTrash(true).Context(ctx)
+		call := srv.Users.Messages.List("me").IncludeSpamTrash(listsTrashed(labelID)).Context(ctx)
 		if labelID != "" {
 			call = call.LabelIds(labelID).Q(term)
 		} else {
@@ -194,7 +203,10 @@ func fetchFolderQueryIDs(ctx context.Context, srv *gmailapi.Service, folderName,
 		for _, m := range res.Messages {
 			ids = append(ids, m.Id)
 		}
-		if len(ids) >= limit || res.NextPageToken == "" {
+		// A limit of zero or less is no limit, as listFolderMessageIDs reads it:
+		// stopping after one page left every unread or starred message past
+		// it marked read or unflagged.
+		if (limit > 0 && len(ids) >= limit) || res.NextPageToken == "" {
 			break
 		}
 		pageToken = res.NextPageToken
@@ -257,8 +269,18 @@ func fetchAndDownloadEmailsREST(rep report.Reporter, config *Config, folderName 
 	if err != nil {
 		return nil, err
 	}
+	return listFolder(ctx, rep, srv, config, folderName)
+}
 
+// listFolder asks the server what folderName holds, downloads what the cache
+// lacks and records the listing.
+func listFolder(ctx context.Context, rep report.Reporter, srv *gmailapi.Service, config *Config, folderName string) ([]email.ID, error) {
 	labelID, errLabel := resolveLabelIDByNameContext(ctx, srv, config, folderName)
+	if errors.Is(errLabel, errLabelNotFound) {
+		// As every other backend. The query below would answer with nothing,
+		// and a folder that is not there would read as an empty one.
+		return nil, errLabel
+	}
 	if errLabel != nil {
 		slog.Warn("label ID resolution failed, falling back to query search",
 			slog.String("folder", folderName), slog.Any("error", errLabel))
@@ -314,6 +336,15 @@ func ensureLabelHierarchyRESTContext(ctx context.Context, rep report.Reporter, s
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if id, ok := systemLabelID(labelName); ok {
+		if labelNameToID != nil {
+			labelNameToID[strings.ToLower(strings.TrimSpace(labelName))] = id
+		}
+		if labelIDToName != nil {
+			labelIDToName[id] = id
+		}
+		return id, nil
+	}
 	var parts []string
 	for _, p := range strings.Split(labelName, "/") {
 		trimmed := strings.TrimSpace(p)
@@ -344,6 +375,9 @@ func ensureLabelHierarchyRESTContext(ctx context.Context, rep report.Reporter, s
 			}
 		} else {
 			if err := label.ValidateNewName(prefixLabel); err != nil {
+				return "", err
+			}
+			if err := refuseGmailNamespace(prefixLabel); err != nil {
 				return "", err
 			}
 			newL, err := executeGmailOpWithPolicy(ctx, "create label", isRetryableGmailCreateError, func() (*gmailapi.Label, error) {

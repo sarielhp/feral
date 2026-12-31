@@ -6,6 +6,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/sarielhp/feral/terminal"
 )
 
 // lineCursor is the cursor of a one-line field and the text it last cut. The
@@ -147,4 +149,22 @@ func renderField(text string, c lineCursor, style lipgloss.Style) string {
 	}
 	under, size := utf8.DecodeRuneInString(after)
 	return style.Render(before) + style.Reverse(true).Render(string(under)) + style.Render(after[size:])
+}
+
+// renderFieldWithin is renderField cut to width cells around the cursor, so
+// that what is being typed stays on screen in a field longer than its row; an
+// ellipsis marks each side that goes on. A width of zero or less is no limit.
+func renderFieldWithin(text string, c lineCursor, style lipgloss.Style, width int) string {
+	if width <= 0 || terminal.Cells(text)+1 <= width {
+		return renderField(text, c, style)
+	}
+	before, after := c.split(text)
+	afterRoom := min(terminal.Cells(after), width/3)
+	beforeRoom := max(1, width-afterRoom-1)
+	if terminal.Cells(before) > beforeRoom {
+		_, tail := terminal.CutLeft(before, max(0, beforeRoom-1))
+		before = terminal.Ellipsis + tail
+	}
+	after = terminal.Truncate(after, max(0, width-terminal.Cells(before)))
+	return renderField(before+after, lineCursor{Back: utf8.RuneCountInString(after)}, style)
 }

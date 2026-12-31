@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/followup"
@@ -38,11 +39,27 @@ func RenameAccount(config *cfg_g.Config, ident, to string) (AccountRename, error
 	if err != nil {
 		return AccountRename{}, err
 	}
+	// Lock order is watcher, configuration, then each moved store. The
+	// config lock covers planning too, so no save can invalidate the plan.
+	if !config.DryRun && config.CacheRoot != "" {
+		release, lockErr := watcher.HoldWatchLock(config.CacheRoot)
+		if lockErr != nil {
+			return AccountRename{}, fmt.Errorf("cannot rename an account while a watcher runs (stop `feral watch` and close the TUI): %w", lockErr)
+		}
+		defer release()
+	}
+	if !config.DryRun {
+		release, lockErr := dirlock.GuardFile(configPath)
+		defer release()
+		if lockErr != nil {
+			return AccountRename{}, lockErr
+		}
+	}
 	pending, err := cfg_g.PendingRename(configDir)
 	if err != nil {
 		return AccountRename{}, err
 	}
-	fc, err := cfg_g.LoadConfigFile(configPath)
+	fc, err := cfg_g.LoadRenameSource(configPath)
 	if err != nil {
 		return AccountRename{}, err
 	}
@@ -59,13 +76,6 @@ func RenameAccount(config *cfg_g.Config, ident, to string) (AccountRename, error
 	}
 	if config.DryRun {
 		return plan, nil
-	}
-	if config.CacheRoot != "" {
-		release, lockErr := watcher.HoldWatchLock(config.CacheRoot)
-		if lockErr != nil {
-			return plan, fmt.Errorf("cannot rename an account while a watcher runs (stop `feral watch` and close the TUI): %w", lockErr)
-		}
-		defer release()
 	}
 	if err = cfg_g.BeginRename(configDir, plan.From, to); err != nil {
 		return plan, err
@@ -124,10 +134,20 @@ func renameSubject(accounts []cfg_acc.AccountConfig, pending *cfg_g.RenameMarker
 // say which.
 func renameMoves(configDir, cacheRoot, accType, from, to string) ([]RenameMove, error) {
 	oldPaths := cfg_g.AccountFiles(configDir, from)
+	settings, err := cfg_g.AccountDirOnDisk(configDir, from)
+	if err != nil {
+		return nil, err
+	}
+	oldPaths[0] = settings
 	newPaths := cfg_g.AccountFiles(configDir, to)
 	oldPaths = append(oldPaths, mailops.TokenFiles(configDir, cfg_acc.AccountConfig{Name: from, Type: accType})...)
 	newPaths = append(newPaths, mailops.TokenFiles(configDir, cfg_acc.AccountConfig{Name: to, Type: accType})...)
 	if cacheRoot != "" {
+		for _, name := range []string{from, to} {
+			if err := cachedir.CheckOwned(cacheRoot, cachedir.ForAccount(cacheRoot, name)); err != nil {
+				return nil, err
+			}
+		}
 		oldPaths = append(oldPaths, cachedir.ForAccount(cacheRoot, from).Path())
 		newPaths = append(newPaths, cachedir.ForAccount(cacheRoot, to).Path())
 	}

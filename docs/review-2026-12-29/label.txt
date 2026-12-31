@@ -1,0 +1,12 @@
+package label
+
+import "testing"
+
+func TestReviewDec29AmbiguousRole(t *testing.T) {
+	a, b := Item{FullName: "Spam"}, Item{FullName: "spam"}
+	x, e1 := FindSystemFolder(RoleSpam, []Item{a, b}, "OldJunk")
+	y, e2 := FindSystemFolder(RoleSpam, []Item{b, a}, "OldJunk")
+	if e1 == nil && e2 == nil && x != y {
+		t.Fatalf("same two mailboxes, different roles %q and %q", x, y)
+	}
+}

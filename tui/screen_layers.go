@@ -73,7 +73,7 @@ func drawBase(m *tuiModel) string { return m.renderBaseScreen() }
 
 // dimmed draws content over the dimmed list or message.
 func dimmed(m *tuiModel, content string) string {
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), content)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), content)
 }
 
 // banner draws a screen with the error banner under it. The relay banner is
@@ -84,8 +84,12 @@ func banner(render drawFunc) drawFunc {
 }
 
 // dimmedBanner draws a screen over the dimmed list, with the error banner.
+// The dimmed frame leaves the banner its row so the composite still fits.
 func dimmedBanner(render drawFunc) drawFunc {
-	return func(m *tuiModel) string { return m.withErrorBanner(dimmed(m, render(m))) }
+	return func(m *tuiModel) string {
+		h := max(1, m.height-m.errorBannerRows())
+		return m.withErrorBanner(renderDimmedOverlay(m.width, h, m.renderBaseForOverlay(), render(m)))
+	}
 }
 
 // onBase is a layer that draws into the list or message: a prompt, a search,
@@ -118,7 +122,7 @@ func promptLayers() []layer {
 		{id: scrExiting, group: groupExiting, open: func(m *tuiModel) bool { return m.exitPending },
 			key: keyOnly((*tuiModel).handleKeyWhileExiting)},
 		drawn(scrQuitConfirm, groupQuit, func(m *tuiModel) bool { return m.quitConfirmOpen }, keyOnly((*tuiModel).kQuitConfirm),
-			frameQuit, func(m *tuiModel) string { return dimmed(m, quitConfirmBox()) }),
+			frameQuit, func(m *tuiModel) string { return dimmed(m, quitConfirmBox(m)) }),
 		drawn(scrHelpSearch, groupHelp, func(m *tuiModel) bool { return m.showHelp && m.helpFind.typing }, (*tuiModel).kHelp,
 			frameHelp, drawHelp),
 		drawn(scrHelp, groupHelp, func(m *tuiModel) bool { return m.showHelp }, (*tuiModel).kHelp, frameHelp, drawHelp),
@@ -138,8 +142,14 @@ func (m *tuiModel) kLoading(s string) (tea.Model, tea.Cmd) {
 }
 
 // drawHelp draws the help overlay, searched or not, over the dimmed screen.
+// When the folder tree is open it is the screen underneath, so the tree is
+// what help dims.
 func drawHelp(m *tuiModel) string {
-	return dimmed(m, m.withErrorBanner(renderHelp(m)))
+	base := m.renderBaseForOverlay()
+	if m.treeOpen {
+		base = m.withErrorBanner(renderFolderOverlay(m, renderFolderTree(m)))
+	}
+	return renderDimmedOverlay(m.width, m.height, base, m.withErrorBanner(renderHelp(m)))
 }
 
 // modalLayers are compose with the pickers it draws over itself, the save
@@ -189,7 +199,7 @@ func overlayLayers() []layer {
 			frameRuleBox, banner(renderRuleForm)),
 		onBase(scrMenu, g, func(m *tuiModel) bool { return m.menuOpen }, (*tuiModel).kMenu),
 		drawn(scrSpamMenu, g, func(m *tuiModel) bool { return m.spamMenuOpen }, (*tuiModel).kSpamMenu, frameSpam, banner(renderSpamMenu)),
-		drawn(scrDiag, g, func(m *tuiModel) bool { return m.showDiag }, (*tuiModel).kDiag, frameDiag, renderDiag),
+		drawn(scrDiag, g, func(m *tuiModel) bool { return m.showDiag }, (*tuiModel).kDiag, frameDiag, banner(renderDiag)),
 		drawn(scrSummary, g, func(m *tuiModel) bool { return m.showSummary }, (*tuiModel).kSummary, frameSummary, banner(renderSummaryOverlay)),
 		drawn(scrDeadlines, g, func(m *tuiModel) bool { return m.showDeadlinesAgenda }, (*tuiModel).kDeadlinesAgenda,
 			frameDeadlines, banner(renderDeadlinesAgenda)),

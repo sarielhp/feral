@@ -64,6 +64,11 @@ func Repair(account cachedir.Account, fix bool) (RepairReport, error) {
 	if err != nil && !rep.Damaged {
 		return rep, err
 	}
+	if rep.Damaged {
+		if records, err = message_info.Salvage(binP); err != nil {
+			return rep, err
+		}
+	}
 	files, err := messageFiles(downloadDir)
 	if err != nil {
 		return rep, fmt.Errorf("listing cached messages: %w", err)
@@ -71,7 +76,7 @@ func Repair(account cachedir.Account, fix bool) (RepairReport, error) {
 
 	repaired := reconcile(records, files, &rep)
 	rep.Records = len(records)
-	rep.Superseded = stats.Records - len(records)
+	rep.Superseded = max(0, stats.Records-len(records))
 	rep.OldFormat = stats.Old
 	if !fix || !rep.NeedsRewrite() {
 		return rep, nil

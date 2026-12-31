@@ -27,6 +27,9 @@ type Link struct {
 	// Account is the account's canonical name; the preset opens with -A and
 	// it. Empty means none: the link runs against whatever is chosen then.
 	Account string `json:"account,omitempty"`
+	// Disabled keeps a removed account's symlinks from silently selecting
+	// another principal when the name is reused.
+	Disabled bool `json:"disabled,omitempty"`
 	// Args are the preset's other words, stored as words: nothing is ever
 	// split by shell rules or expanded, so "~" and "$HOME" stay as written.
 	Args []string `json:"args,omitempty"`

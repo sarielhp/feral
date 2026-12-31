@@ -137,18 +137,17 @@ func TestWriteSearchMboxLeavesNoTempOnSuccess(t *testing.T) {
 	}
 }
 
-// Messages that are not cached are skipped rather than aborting the export.
-func TestWriteSearchMboxSkipsMissingMessages(t *testing.T) {
-	cacheDir := t.TempDir()
-	seedSearchMessage(t, cacheDir, "present", "here", day(1))
-
+func TestWriteSearchMboxPreservesArchiveOnMissingMessage(t *testing.T) {
+	dir := t.TempDir()
+	seedSearchMessage(t, dir, "present", "here", day(1))
 	dest := filepath.Join(t.TempDir(), "out.mbox")
-	written, err := writeSearchMbox(cachedir.At(cacheDir), dest, []email.ID{"present", "absent"})
-	if err != nil {
-		t.Fatalf("writeSearchMbox: %v", err)
+	if err := os.WriteFile(dest, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if written != 1 {
-		t.Errorf("wrote %d messages, want 1", written)
+	n, err := writeSearchMbox(cachedir.At(dir), dest, []email.ID{"present", "absent"})
+	data, readErr := os.ReadFile(dest)
+	if n != 0 || err == nil || readErr != nil || string(data) != "old" {
+		t.Fatalf("wrote %d, err=%v, archive=%q (%v)", n, err, data, readErr)
 	}
 }
 

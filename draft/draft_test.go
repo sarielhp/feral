@@ -242,7 +242,13 @@ func TestRemoveClearsEmptyDateDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(root)
-	if err != nil || len(entries) != 0 {
-		t.Errorf("root: %v entries, err %v; want it empty and still there", len(entries), err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, e := range entries {
+		if e.Name() != ".sequence" && e.Name() != ".cache.lock" {
+			t.Errorf("unexpected leftover in draft root: %s", e.Name())
+		}
+	}
+
 }

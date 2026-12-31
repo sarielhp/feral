@@ -6,10 +6,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/terminal"
 )
 
 func authBannerModel(t *testing.T, err error) *tuiModel {
@@ -39,6 +42,26 @@ func TestErrorBannerOffersSignInForAuthErrors(t *testing.T) {
 	plain := renderErrorBanner(authBannerModel(t, errors.New("connection refused")))
 	if strings.Contains(plain, "Press L") || !strings.Contains(plain, "Press R to retry") {
 		t.Errorf("an ordinary error got the sign-in banner: %q", plain)
+	}
+}
+
+// The warning glyph in the error banner is two cells in lipgloss and the
+// terminal; cutting the banner at 40, 60 and 80 columns must keep the
+// ellipsis and leave a line exactly the screen's width.
+func TestErrorBannerEndsInEllipsisAtNarrowWidths(t *testing.T) {
+	for _, width := range []int{40, 60, 80} {
+		m := authBannerModel(t, errors.New(strings.Repeat("something failed. ", 12)))
+		m.width = width
+		plain := ansi.Strip(renderErrorBanner(m))
+		if got := ansi.StringWidth(plain); got != width {
+			t.Errorf("width %d: banner is %d cells: %q", width, got, plain)
+		}
+		if got := terminal.Cells(plain); got != width {
+			t.Errorf("width %d: terminal.Cells = %d: %q", width, got, plain)
+		}
+		if !strings.HasSuffix(plain, "…") {
+			t.Errorf("width %d: banner does not end in an ellipsis: %q", width, plain)
+		}
 	}
 }
 

@@ -32,27 +32,53 @@ func ResolveConfigPath(config *Config) (string, string, error) {
 // or malformed file is an error; a config listing no accounts yields an empty
 // account list.
 func LoadConfigFile(configPath string) (*FileConfig, error) {
+	if err := checkNoPendingRename(filepath.Dir(configPath)); err != nil {
+		return nil, err
+	}
+	return loadFile(configPath, false)
+}
+
+// LoadRenameSource reads the config during a resumable rename. The
+// caller uses only account identity until the rename has finished.
+func LoadRenameSource(configPath string) (*FileConfig, error) {
+	return loadFile(configPath, false)
+}
+
+func loadFile(configPath string, migrate bool) (*FileConfig, error) {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("error reading config file %s: %w", configPath, err)
 	}
 	var fc FileConfig
-	if err := json.Unmarshal(data, &fc); err != nil {
-		return nil, fmt.Errorf("error parsing config file %s: %w", configPath, err)
+	if decodeErr := json.Unmarshal(data, &fc); decodeErr != nil {
+		return nil, fmt.Errorf("error parsing config file %s: %w", configPath, decodeErr)
 	}
 
 	if fc.Accounts == nil {
+		var fields map[string]json.RawMessage
+		if decodeErr := json.Unmarshal(data, &fields); decodeErr != nil || fields == nil || fields["accounts"] != nil {
+			return nil, damagedFile(configPath, errors.New("expected a configuration object with a non-null account list"))
+		}
 		empty := []cfg_acc.AccountConfig{}
 		fc.Accounts = &empty
 	}
 
-	if err := fileformat.Check(configPath, fc.Format); err != nil {
-		return nil, err
+	if formatErr := fileformat.Check(configPath, fc.Format); formatErr != nil {
+		return nil, formatErr
 	}
 	configDir := filepath.Dir(configPath)
+	if ownerErr := CheckAccountPaths(*fc.Accounts); ownerErr != nil {
+		return nil, ownerErr
+	}
 	reads := diskReads{configPath: data}
 	for i := range *fc.Accounts {
-		if err := loadAccountFromDisk(configDir, &(*fc.Accounts)[i], reads); err != nil {
+		acc := &(*fc.Accounts)[i]
+		if migrate {
+			err = loadAccountFromDisk(configDir, acc, reads)
+		} else {
+			err = readAccountAt(configDir, acc, reads, false)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -71,9 +97,52 @@ func LoadConfigFile(configPath string) (*FileConfig, error) {
 // unrelated command such as `config add-email` erased a black list or an
 // account's settings for good.
 func loadAccountFromDisk(configDir string, acc *cfg_acc.AccountConfig, reads diskReads) error {
-	MigrateDirSanitization(filepath.Join(configDir, "accounts"), acc.Name)
+	return readAccountAt(configDir, acc, reads, !configWritesForbidden.Load())
+}
+
+// AccountDirOnDisk resolves an existing legacy directory without moving it.
+func AccountDirOnDisk(configDir, name string) (string, error) {
+	return accountSettingsDir(configDir, name, false)
+}
+
+// A legacy path is evidence of ownership only if account.json agrees.
+// Previews read it in place. Writable startup migrates under the config lock.
+func accountSettingsDir(configDir, name string, migrate bool) (string, error) {
+	current := AccountDir(configDir, name)
+	legacy := filepath.Join(configDir, "accounts", LegacySanitizeLabelForCache(name))
+	if current == legacy {
+		return current, nil
+	}
+	if _, err := os.Lstat(current); !errors.Is(err, os.ErrNotExist) {
+		return current, err
+	}
+	info, err := os.Lstat(legacy)
+	if errors.Is(err, os.ErrNotExist) {
+		return current, nil
+	}
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("cannot verify legacy settings directory %s", legacy)
+	}
+	data, err := os.ReadFile(filepath.Join(legacy, "account.json"))
+	if err != nil {
+		return "", err
+	}
+	var owner cfg_acc.AccountConfig
+	if err := json.Unmarshal(data, &owner); err != nil || !strings.EqualFold(owner.Name, name) {
+		return "", fmt.Errorf("legacy settings %s do not identify account %q; separate these files before continuing", legacy, name)
+	}
+	if !migrate {
+		return legacy, nil
+	}
+	return current, os.Rename(legacy, current)
+}
+
+func readAccountAt(configDir string, acc *cfg_acc.AccountConfig, reads diskReads, migrate bool) error {
 	sanitizedName := SanitizeLabelForCache(acc.Name)
-	accountsDir := AccountDir(configDir, acc.Name)
+	accountsDir, err := accountSettingsDir(configDir, acc.Name, migrate)
+	if err != nil {
+		return err
+	}
 	if err := loadAccountJSON(filepath.Join(accountsDir, "account.json"), acc, reads); err != nil {
 		return err
 	}
@@ -492,11 +561,13 @@ func AutoBlacklistInternal(config *Config, senderEmail string) error {
 		Internal: true,
 	})
 
-	fmt.Printf("[+] Auto-blacklisted sender '%s' locally (internal rule pointing to %s).\n",
-		senderEmail, targetLabel)
-
 	// 5. Save back to config
-	return SaveConfigFile(configPath, fc)
+	if err := SaveConfigFile(configPath, fc); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[+] Auto-blacklisted sender '%s' locally (internal rule pointing to %s).\n",
+		senderEmail, targetLabel)
+	return nil
 }
 
 // ExpandSavePath expands ~, %YYYY, %YY, %MM, %DD, %hh, %mm, %ss in the given directory path pattern.

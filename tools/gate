@@ -13,10 +13,15 @@ HELP = <<~TEXT
   Options:
     --full      The release gate: adds every test under -race, govulncheck,
                 gocritic, shadow, revive and dupl.
+    --no-cache  Run every check fresh instead of reusing cached results.
     -h, --help  Show this help; nothing is run.
 TEXT
 
 Tooling.entry(HELP) do
-  abort 'Usage: tools/gate [--full]' unless ARGV.empty? || ARGV == ['--full']
-  Tooling.gate(ARGV == ['--full'])
+  full = ARGV.include?('--full')
+  no_cache = ARGV.include?('--no-cache')
+  allowed = ARGV.reject { |arg| ['--full', '--no-cache'].include?(arg) }
+  abort 'Usage: tools/gate [--full] [--no-cache]' unless allowed.empty? && ARGV.uniq.length == ARGV.length
+  ENV['TOOLING_NO_CACHE'] = '1' if no_cache
+  Tooling.gate(full)
 end

@@ -276,7 +276,7 @@ func TestNewNavigationKeys(t *testing.T) {
 }
 
 // Esc on the bare list with nothing to go back to asks before quitting; Esc
-// in the dialog quits once its grace has passed, and q quits at once.
+// in the dialog is no and keeps the program running, and q quits.
 func TestEscapeToQuit(t *testing.T) {
 	m := newTuiModel(nil, "", nil)
 	m.mode = modeIndex
@@ -288,10 +288,14 @@ func TestEscapeToQuit(t *testing.T) {
 	if !strings.Contains(m.View(), "Quit feral?") {
 		t.Error("the quit dialog is not drawn")
 	}
-	m.quitConfirmAt = time.Now().Add(-quitConfirmGrace)
 	res, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEscape})
+	if res.(*tuiModel).done || cmd != nil {
+		t.Error("Esc in the quit dialog quit instead of staying")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEscape})
+	res, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
 	if !res.(*tuiModel).done || cmd == nil {
-		t.Error("esc in the dialog did not quit")
+		t.Error("q in the dialog did not quit")
 	}
 }
 

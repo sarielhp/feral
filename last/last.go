@@ -2,6 +2,7 @@ package last
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/label"
@@ -98,6 +99,7 @@ func performFolderByFolderFallback(opts Options, out io.Writer, rep report.Repor
 	}
 
 	var allEmails []EmailWithFolder
+	var failures []error
 	seenMsgIDs := make(map[email.ID]bool)
 	dec := new(mime.WordDecoder)
 
@@ -113,6 +115,7 @@ func performFolderByFolderFallback(opts Options, out io.Writer, rep report.Repor
 		cacheDirName := cfg_g.SanitizeLabelForCache(folderName)
 		downloadedIDs, fetchErr := client.FetchAndDownloadEmails(label.FromServer(folderName), cacheDirName)
 		if fetchErr != nil {
+			failures = append(failures, fmt.Errorf("fetch %q: %w", folderName, fetchErr))
 			if config.Verbose {
 				rep.Warnf("Warning: failed to fetch emails from folder %q: %v\n", folderName, fetchErr)
 			}
@@ -134,6 +137,14 @@ func performFolderByFolderFallback(opts Options, out io.Writer, rep report.Repor
 		}
 	}
 
+	if len(failures) > 0 {
+		if len(allEmails) > 0 {
+			partial := *config
+			partial.DryRun = true
+			failures = append(failures, finishAndDisplay(opts, out, rep, allEmails, &partial, n))
+		}
+		return errors.Join(failures...)
+	}
 	return finishAndDisplay(opts, out, rep, allEmails, config, n)
 }
 
@@ -173,7 +184,9 @@ func finishAndDisplay(opts Options, out io.Writer, rep report.Reporter, allEmail
 		vm.MessageIDs[i] = ef.Email.ID
 		vm.FolderMap[ef.Email.ID] = ef.Folder
 	}
-	_ = virtual.Save(config.AccountCache, vm)
+	if !config.DryRun {
+		_ = virtual.Save(config.AccountCache, vm)
+	}
 
 	// 5. Print results with folder names
 	var emailsOnly []email.Email

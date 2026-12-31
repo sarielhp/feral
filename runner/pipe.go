@@ -34,6 +34,10 @@ func RunPipe(out io.Writer, errOut io.Writer, config *cfg_g.Config, opts cli.Pip
 	if err != nil {
 		return err
 	}
+	if config.DryRun {
+		report.Or(rep).Infof("[DRY-RUN] Would pipe %d bytes to %s; not run\n", len(payload), strings.Join(cmdArgs, " "))
+		return nil
+	}
 
 	cmd.Stdin = bytes.NewReader(payload)
 	cmd.Stdout = out
@@ -46,6 +50,9 @@ func RunPipe(out io.Writer, errOut io.Writer, config *cfg_g.Config, opts cli.Pip
 }
 
 func extractPipePayload(rawBytes []byte, opts cli.PipeOptions) ([]byte, error) {
+	if opts.BodyOnly && opts.HeadersOnly {
+		return nil, fmt.Errorf("choose either body or headers, not both")
+	}
 	if opts.BodyOnly {
 		msg, err := mail.ReadMessage(bytes.NewReader(rawBytes))
 		if err != nil {
@@ -66,11 +73,16 @@ func extractPipePayload(rawBytes []byte, opts cli.PipeOptions) ([]byte, error) {
 }
 
 func extractHeadersOnly(rawBytes []byte) []byte {
-	if idx := bytes.Index(rawBytes, []byte("\r\n\r\n")); idx != -1 {
-		return rawBytes[:idx+4]
-	}
-	if idx := bytes.Index(rawBytes, []byte("\n\n")); idx != -1 {
-		return rawBytes[:idx+2]
+	// Stop at the first empty line, even if line endings change mid-message.
+	for start := 0; start < len(rawBytes); {
+		length := bytes.IndexByte(rawBytes[start:], '\n')
+		if length < 0 {
+			break
+		}
+		if length == 0 || (length == 1 && rawBytes[start] == '\r') {
+			return rawBytes[:start+length+1]
+		}
+		start += length + 1
 	}
 	return rawBytes
 }

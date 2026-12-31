@@ -2,7 +2,6 @@ package outlook
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -111,7 +110,7 @@ func (c *client) graphGetJSON(ctx context.Context, urlStr, what string, out any)
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("%s failed: status %d: %s", what, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return decodeJSONBody(resp.Body, out)
 }
 
 func (c *client) fetchAccountMessages(limit int) ([]graphAccountMessage, error) {
@@ -139,7 +138,7 @@ func (c *client) fetchAccountMessages(limit int) ([]graphAccountMessage, error) 
 	var res struct {
 		Value []graphAccountMessage `json:"value"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBody(resp.Body, &res); err != nil {
 		return nil, err
 	}
 	return res.Value, nil

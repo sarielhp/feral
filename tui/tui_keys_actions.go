@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/mailclient"
 
@@ -30,16 +29,13 @@ func (m *tuiModel) kIndexOpenDetail(_ tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.mode = modeDetail
+		m.openAccount = em.Account
 		m.selectedID = em.ID
 		m.detailSplitOpen = false
 		m.rightPaneFocus = false
 		var cmds []tea.Cmd
-		if !em.IsRead {
-			m.emails[m.eIdx].IsRead = true
-			m.noteRead(em.ID, true)
-			if cmd := m.markAsReadCmd(em.ID); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
+		if cmd := m.markReadOnOpen(m.eIdx); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		h := 20
 		if m.height > 0 {
@@ -59,56 +55,47 @@ func (m *tuiModel) kIndexOpenDetail(_ tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *tuiModel) markAsReadCmd(msgID email.ID) tea.Cmd {
-	if m.messageRefusesChanges(msgID) || m.client == nil || m.client.Config() == nil {
+// markReadOnOpen marks the row at index i read when its message is shown,
+// lowering the folder's unread count locally and returning the server mark
+// command, if any.
+func (m *tuiModel) markReadOnOpen(i int) tea.Cmd {
+	if i < 0 || i >= len(m.emails) || m.emails[i].IsRead {
 		return nil
 	}
-	plan := m.planAction([]email.ID{msgID}, m.currentF)
-	return func() tea.Msg {
-		client, err := m.targetClient(plan, msgID)
-		if err != nil {
-			slog.Error("markAsReadCmd: cannot resolve account", slog.String("msgID", string(msgID)), slog.Any("error", err))
-			return nil
-		}
-		if mailclient.Refuses(client) {
-			return nil
-		}
-		account := client.Config().AccountCache
-		_ = cache.MarkIDsRead(account, []email.ID{msgID}, nil)
-		if err := client.MarkAsRead([]email.ID{msgID}); err != nil {
-			// Left pending: the next folder load retries it, and no sync
-			// undoes it meanwhile.
-			slog.Error("markAsReadCmd: client.MarkAsRead failed", slog.String("msgID", string(msgID)), slog.Any("error", err))
-			return nil
-		}
-		_ = cache.ConfirmReads(account, []email.ID{msgID})
-		return nil
-	}
+	id := m.emails[i].ID
+	m.emails[i].IsRead = true
+	m.noteRead(id, true)
+	m.adjustFolderUnread(m.currentF, -1)
+	return m.markAsReadCmd(id)
 }
 
-// markAsUnreadCmd clears the message's read state on the server and in the
-// local cache, so it reads as new again.
+func (m *tuiModel) markAsReadCmd(msgID email.ID) tea.Cmd {
+	return m.markReadStateCmd(msgID, true)
+}
+
 func (m *tuiModel) markAsUnreadCmd(msgID email.ID) tea.Cmd {
+	return m.markReadStateCmd(msgID, false)
+}
+
+// Capture the selected account before starting the asynchronous request.
+func (m *tuiModel) markReadStateCmd(msgID email.ID, read bool) tea.Cmd {
 	if m.messageRefusesChanges(msgID) || m.client == nil || m.client.Config() == nil {
 		return nil
 	}
-	plan := m.planAction([]email.ID{msgID}, m.currentF)
+	ids := []email.ID{msgID}
+	plan := m.planAction(ids, m.currentF)
 	return func() tea.Msg {
 		client, err := m.targetClient(plan, msgID)
 		if err != nil {
-			slog.Error("markAsUnreadCmd: cannot resolve account", slog.String("msgID", string(msgID)), slog.Any("error", err))
+			slog.Error("cannot resolve account for read mark", slog.String("msgID", string(msgID)), slog.Any("error", err))
 			return nil
 		}
 		if mailclient.Refuses(client) {
 			return nil
 		}
-		account := client.Config().AccountCache
-		_ = cache.MarkIDsUnread(account, []email.ID{msgID})
-		if err := client.MarkAsUnread([]email.ID{msgID}); err != nil {
-			slog.Error("markAsUnreadCmd: client.MarkAsUnread failed", slog.String("msgID", string(msgID)), slog.Any("error", err))
-			return nil
+		if markErr := setReadOnServer(accountBatch{client: client, ids: ids}, read, true); markErr != nil {
+			slog.Error("failed to set read mark", slog.String("msgID", string(msgID)), slog.Any("error", markErr))
 		}
-		_ = cache.ConfirmReads(account, []email.ID{msgID})
 		return nil
 	}
 }
@@ -127,17 +114,15 @@ func (m *tuiModel) toggleReadCurrentEmail() (tea.Model, tea.Cmd) {
 		return m, m.showReadOnlyWould(verb, 1, "")
 	}
 	wasRead := m.isRead[targetID]
-	for i := range m.emails {
-		if m.emails[i].ID == targetID {
-			wasRead = m.emails[i].IsRead
-			m.emails[i].IsRead = !wasRead
-			break
-		}
+	if row := m.findEmailByID(targetID); row != nil {
+		wasRead = row.IsRead
 	}
 	m.noteRead(targetID, !wasRead)
 	if wasRead {
+		m.adjustFolderUnread(m.currentF, 1)
 		return m, m.markAsUnreadCmd(targetID)
 	}
+	m.adjustFolderUnread(m.currentF, -1)
 	return m, m.markAsReadCmd(targetID)
 }
 
@@ -160,14 +145,16 @@ func (m *tuiModel) markFolderRead() (tea.Model, tea.Cmd) {
 			continue
 		}
 		m.emails[i].IsRead = true
-		m.noteRead(m.emails[i].ID, true)
-		ids = append(ids, m.emails[i].ID)
+		key := m.rowKey(m.emails[i])
+		m.noteRead(key, true)
+		ids = append(ids, key)
 	}
 	if len(ids) == 0 {
 		m.saveStatus = "Every message in this view is already read."
 		m.saveStatusTime = time.Now()
 		return m, nil
 	}
+	m.adjustFolderUnread(m.currentF, -int64(len(ids)))
 	plan := m.planAction(ids, m.currentF)
 	return m, func() tea.Msg {
 		o := m.dispatchBulkMarkRead(plan, ids, true)
@@ -251,11 +238,11 @@ func (m *tuiModel) startFuzzyFolder() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// loadMoreKey fetches the next page of a server search; elsewhere it does
-// nothing.
+// loadMoreKey fetches the next page of a server search; elsewhere it says
+// that is what the key is for.
 func (m *tuiModel) loadMoreKey() (tea.Model, tea.Cmd) {
 	if !isSearchView(m.currentF) {
-		return m, nil
+		return m, m.showNotice("+ only works in search results")
 	}
 	return m.loadMoreSearchResults()
 }
@@ -316,7 +303,49 @@ func (m *tuiModel) currentEmailID() email.ID {
 	if m.mode == modeIndex && m.eIdx >= 0 && m.eIdx < len(m.emails) {
 		return m.emails[m.eIdx].ID
 	}
+	if m.mode == modeDetail && m.openID != "" {
+		return m.openID
+	}
 	return m.selectedID
+}
+
+// refuseGone refuses an action on the open message once a reload no longer
+// lists it: another program moved it, so the folder on screen is not where it
+// is, and its text stays only to be read.
+func (m *tuiModel) refuseGone(id email.ID) bool {
+	if id == "" || id != m.openGone {
+		return false
+	}
+	m.saveStatus = "This message is no longer in " + folderDisplayName(m.currentF) + "; go back to the list"
+	m.saveStatusTime = time.Now()
+	return true
+}
+
+// listsMessage reports whether the folder's rows, filtered or not, hold id.
+func (m *tuiModel) listsMessage(id email.ID) bool {
+	for i := range m.rawEmails {
+		if m.rawEmails[i].ID == id && (!isUnifiedInbox(m.currentF) || m.openAccount == "" || m.rawEmails[i].Account == m.openAccount) {
+			return true
+		}
+	}
+	return false
+}
+
+// noteOpenAfterReload keeps the reader true to its message after a reload:
+// wasListed says whether the rows held it before. A message that left is
+// marked gone, and said to be.
+func (m *tuiModel) noteOpenAfterReload(wasListed bool) {
+	if m.mode != modeDetail || m.openID == "" {
+		return
+	}
+	if m.listsMessage(m.openID) {
+		m.openGone = ""
+		return
+	}
+	if _, pending := m.pendingEmails[m.openID]; wasListed && !pending {
+		m.openGone = m.openID
+		m.refuseGone(m.openID)
+	}
 }
 
 // beginEmailAction resolves the current email and refuses to act in read-only
@@ -325,7 +354,7 @@ func (m *tuiModel) currentEmailID() email.ID {
 // expiry tick for the caller to return, or nil when there is none.
 func (m *tuiModel) beginEmailAction(verb string) (email.ID, bool, tea.Cmd) {
 	targetID := m.currentEmailID()
-	if targetID == "" {
+	if targetID == "" || m.refuseGone(targetID) {
 		return "", false, nil
 	}
 	if m.messageRefusesChanges(targetID) {
@@ -355,9 +384,10 @@ func (m *tuiModel) stageEmailRemoval(targetID email.ID, pending pendingOpType) {
 		// advances triage to the next one (tui_triage.go).
 		m.triagePendingID = targetID
 	}
-	m.expandWholeThreadForEmail(targetID)
-	m.removeEmailByID(targetID)
-	m.addPending(targetID, pending)
+	key := m.scopedSelection(targetID)
+	m.expandThreadForRemoval(targetID)
+	m.removeEmailByID(key)
+	m.addPending(key, pending)
 	m.showList()
 }
 
@@ -401,9 +431,8 @@ func (m *tuiModel) spamCurrentEmail() (tea.Model, tea.Cmd) {
 // spamEmail marks targetID as spam, with the short undo banner; the caller
 // has already refused what must be refused.
 func (m *tuiModel) spamEmail(targetID email.ID) (tea.Model, tea.Cmd) {
-	m.lastSpammedID = targetID
 	m.lastSpammedTime = time.Now()
-	m.undoSpamBanner = "Marked as spam. Undo spam marking by pressing '" + m.keyHint(groupList, actUnspam) + "' (3s)"
+	m.undoSpamBanner = "Marked as spam — " + m.keyHint(groupList, "undo") + " to undo"
 
 	plan := m.planAction([]email.ID{targetID}, m.currentF)
 	m.stageEmailRemoval(targetID, pendingSpam)
@@ -417,14 +446,10 @@ func (m *tuiModel) spamEmail(targetID email.ID) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) unspamCurrentEmail() (tea.Model, tea.Cmd) {
-	if m.undoSpamVisible() && m.lastSpammedID != "" {
-		targetID := m.lastSpammedID
-		m.undoSpamBanner = ""
-		m.lastSpammedID = ""
-		return m.unspamEmailByID(targetID)
+	if m.refuseGone(m.currentEmailID()) {
+		return m, nil
 	}
-	targetID := m.currentEmailID()
-	return m.unspamEmailByID(targetID)
+	return m.unspamEmailByID(m.currentEmailID())
 }
 
 func (m *tuiModel) unspamEmailByID(targetID email.ID) (tea.Model, tea.Cmd) {
@@ -438,12 +463,10 @@ func (m *tuiModel) unspamEmailByID(targetID email.ID) (tea.Model, tea.Cmd) {
 	// afterwards nothing says which account a unified-inbox message is in.
 	plan := m.planAction([]email.ID{targetID}, m.currentF)
 	if !strings.EqualFold(m.currentF, "inbox") {
-		m.expandWholeThreadForEmail(targetID)
+		m.expandThreadForRemoval(targetID)
 		m.removeEmailByID(targetID)
 	}
-	m.addPending(targetID, pendingUnspam)
-	// Unspam moves it to the inbox: an earlier move of it no longer knows where it is.
-	m.forgetUndo([]email.ID{targetID})
+	m.addPending(plan.key(targetID), pendingUnspam)
 	m.showList()
 	m.showLoad = loadUnspamming
 	m.loadEscNoted = false
@@ -524,19 +547,19 @@ func (m *tuiModel) startDetailSearch() (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) replyFromMessage() (tea.Model, tea.Cmd) {
-	return m, m.replyCmd(m.selectedID, replyToSender)
+	return m, m.replyCmd(m.currentEmailID(), replyToSender)
 }
 
 func (m *tuiModel) replyAllFromMessage() (tea.Model, tea.Cmd) {
-	return m, m.replyCmd(m.selectedID, replyToAll)
+	return m, m.replyCmd(m.currentEmailID(), replyToAll)
 }
 
 func (m *tuiModel) replyListFromMessage() (tea.Model, tea.Cmd) {
-	return m, m.replyCmd(m.selectedID, replyToList)
+	return m, m.replyCmd(m.currentEmailID(), replyToList)
 }
 
 func (m *tuiModel) forwardFromMessage() (tea.Model, tea.Cmd) {
-	return m, m.forwardCmd(m.selectedID)
+	return m, m.forwardCmd(m.currentEmailID())
 }
 
 func (m *tuiModel) openAliasesFromMessage() (tea.Model, tea.Cmd) {
@@ -548,6 +571,9 @@ func (m *tuiModel) navigateDetailEmail(delta int) (tea.Model, tea.Cmd) {
 	if len(m.emails) == 0 {
 		return m, nil
 	}
+	if delta > 0 && m.openGone != "" && m.eIdx < len(m.emails)-1 {
+		delta-- // the row that left was replaced by the next one
+	}
 	m.eIdx += delta
 	if m.eIdx < 0 {
 		m.eIdx = 0
@@ -557,12 +583,8 @@ func (m *tuiModel) navigateDetailEmail(delta int) (tea.Model, tea.Cmd) {
 	}
 	m.selectedID = m.emails[m.eIdx].ID
 	var cmds []tea.Cmd
-	if !m.emails[m.eIdx].IsRead {
-		m.emails[m.eIdx].IsRead = true
-		m.noteRead(m.selectedID, true)
-		if cmd := m.markAsReadCmd(m.selectedID); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
+	if cmd := m.markReadOnOpen(m.eIdx); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
 	m.vp.GotoTop()
 	m.vp.SetContent("")
@@ -601,13 +623,9 @@ func (m *tuiModel) toggleFolderLock() (tea.Model, tea.Cmd) {
 	key := strings.ToLower(m.currentF)
 	m.lockedFolders[key] = !m.lockedFolders[key]
 	if m.lockedFolders[key] {
-		m.err = fmt.Errorf("🔒 Folder %q locked as read-only", folderDisplayName(m.currentF))
-		m.showError = true
-		return m, nil
+		return m, m.showNotice(fmt.Sprintf("🔒 Folder %q locked as read-only", folderDisplayName(m.currentF)))
 	}
-	m.err = fmt.Errorf("🔓 Folder %q unlocked", folderDisplayName(m.currentF))
-	m.showError = true
-	return m, nil
+	return m, m.showNotice(fmt.Sprintf("🔓 Folder %q unlocked", folderDisplayName(m.currentF)))
 }
 
 type saveEmailDoneMsg struct {
@@ -622,6 +640,9 @@ type saveEmailDoneMsg struct {
 }
 
 func (m *tuiModel) promptSaveMessageToFolder() (tea.Model, tea.Cmd) {
+	if m.refuseGone(m.currentEmailID()) {
+		return m, nil
+	}
 	return m.promptSaveMessageToFolderWithID(m.currentEmailID())
 }
 
@@ -660,7 +681,7 @@ func (m *tuiModel) saveEmailToFolder(targetID email.ID, srcFolder, destFolder st
 		m.showError = true
 		return m, nil
 	}
-	if m.isMessageInFolder(targetID, destFolder) {
+	if !isUnifiedInbox(m.currentF) && m.isMessageInFolder(targetID, destFolder) {
 		m.saveStatus = fmt.Sprintf("Message already in %s", destFolder)
 		m.saveStatusTime = time.Now()
 		return m, nil
@@ -677,6 +698,9 @@ func (m *tuiModel) saveEmailToFolder(targetID email.ID, srcFolder, destFolder st
 		}
 		if mailclient.Refuses(client) {
 			return saveEmailDoneMsg{id: targetID, folder: destFolder, err: readOnlyWould("copy", 1, destFolder)}
+		}
+		if plan.unified() {
+			srcFolder = client.InboxFolder().String()
 		}
 		err = client.CopyEmail([]email.ID{targetID}, label.FromServer(srcFolder), label.FromServer(destFolder))
 		return saveEmailDoneMsg{id: targetID, folder: destFolder, err: err}

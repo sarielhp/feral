@@ -34,6 +34,7 @@ import (
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cache/virtual"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/fileformat"
 	"github.com/sarielhp/feral/followup"
 	"github.com/sarielhp/feral/train"
 	"github.com/sarielhp/feral/watcher"
@@ -46,10 +47,11 @@ type Translator func(ctx context.Context, ids []email.ID) (map[email.ID]email.ID
 
 // Options names the account to migrate.
 type Options struct {
-	Account     cachedir.Account // the account's cache
-	AccountName string           // the account, as the watcher keys it
-	CacheRoot   string           // the download directory, where the watcher keeps its state
-	Translate   Translator
+	Account       cachedir.Account // the account's cache
+	LegacyAccount cachedir.Account // optional pre-sanitization directory
+	AccountName   string           // the account, as the watcher keys it
+	CacheRoot     string           // the download directory, where the watcher keeps its state
+	Translate     Translator
 	// Verify proves on the account that Translate gives the IDs Graph
 	// itself lists, before anything is built from it. Optional.
 	Verify func(context.Context) error
@@ -95,32 +97,51 @@ func Migrate(ctx context.Context, opts Options) (Report, error) {
 	if live.IsZero() {
 		return rep, errors.New("no account cache")
 	}
-	staging := live.Path() + stagingSuffix
-	if done, err := resumeSwap(live.Path(), staging); done || err != nil {
-		rep.AlreadyMigrated = done
+	releaseRoot, err := dirlock.GuardFile(live.Path() + ".immutable-migration")
+	defer releaseRoot()
+	if err != nil {
 		return rep, err
 	}
-	if meta.ImmutableIDs(live) {
-		rep.AlreadyMigrated = true
-		return rep, nil
-	}
-	if !meta.HoldsMessages(live) {
-		rep.Empty = true
-		return rep, meta.MarkImmutableIDs(live, opts.Build)
-	}
-	if spliceInFlight(live) {
-		return rep, ErrSpliceInFlight
+	if opts.CacheRoot == "" {
+		opts.CacheRoot = filepath.Dir(live.Path())
 	}
 	releaseWatch, err := watcher.HoldWatchLock(opts.CacheRoot)
 	if err != nil {
 		return rep, fmt.Errorf("close every feral TUI and `feral watch` first: %w", err)
 	}
 	defer releaseWatch()
+	staging := live.Path() + stagingSuffix
+	for _, account := range []cachedir.Account{live, cachedir.At(staging)} {
+		if checkErr := validateCache(account); checkErr != nil {
+			return rep, checkErr
+		}
+	}
+	if legacyErr := adoptLegacyCache(opts, staging); legacyErr != nil {
+		return rep, legacyErr
+	}
+	if _, resumeErr := resumeSwap(live.Path(), staging); resumeErr != nil {
+		return rep, resumeErr
+	}
+	if meta.ImmutableIDs(live) {
+		rep.AlreadyMigrated = true
+		return rep, finishRekey(opts)
+	}
+	if !meta.HoldsMessages(live) {
+		rep.Empty = true
+		return rep, meta.MarkImmutableIDs(live, opts.Build)
+	}
+	if opts.Translate == nil {
+		return rep, errors.New("an Outlook translator is required")
+	}
+
 	release, err := dirlock.Guard(live.Path())
 	if release != nil {
 		defer release()
 	}
 	if err != nil {
+		return rep, err
+	}
+	if err := validateCache(live); err != nil {
 		return rep, err
 	}
 	return migrateLocked(ctx, opts, staging, rep)
@@ -153,6 +174,9 @@ func migrateLocked(ctx context.Context, opts Options, staging string, rep Report
 		_ = os.RemoveAll(staging)
 		return rep, err
 	}
+	if err := saveRekey(staging, opts.AccountName, rename, ids); err != nil {
+		return rep, err
+	}
 	now := time.Now
 	if opts.Now != nil {
 		now = opts.Now
@@ -161,28 +185,27 @@ func migrateLocked(ctx context.Context, opts Options, staging string, rep Report
 	if err := swapIn(live.Path(), staging, rep.Aside); err != nil {
 		return rep, err
 	}
-	rep.WatcherErr = watcher.RekeySeen(opts.CacheRoot, opts.AccountName, rename)
-	if opts.CacheRoot != "" {
-		if err := followup.Rekey(opts.CacheRoot, opts.AccountName, func(id email.ID) (email.ID, bool) {
-			newID, mapped := rename[id]
-			return newID, mapped
-		}); err != nil {
-			return rep, fmt.Errorf("renaming follow-up reminders: %w", err)
-		}
-	}
-	return rep, nil
+	rep.WatcherErr = finishRekey(opts)
+	return rep, rep.WatcherErr
 }
 
 // resumeSwap finishes a migration interrupted between its two renames -- the
 // complete new cache is staged and marked, and no live cache exists -- and
 // discards an incomplete staging directory otherwise.
 func resumeSwap(live, staging string) (bool, error) {
-	if _, err := os.Stat(staging); err != nil {
+	_, err := os.Stat(staging)
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	_, liveErr := os.Stat(live)
 	if meta.ImmutableIDs(cachedir.At(staging)) && errors.Is(liveErr, os.ErrNotExist) {
 		return true, os.Rename(staging, live)
+	}
+	if liveErr != nil {
+		return false, fmt.Errorf("cannot discard staging without a live cache: %w", liveErr)
 	}
 	return false, os.RemoveAll(staging)
 }
@@ -202,17 +225,36 @@ func swapIn(live, staging, aside string) error {
 	return nil
 }
 
-func spliceInFlight(live cachedir.Account) bool {
-	data, err := os.ReadFile(filepath.Join(live.Path(), "splice_journal.json"))
+func validateCache(acct cachedir.Account) error {
+	info, err := os.Lstat(acct.Path())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return false
+		return err
 	}
-	var j struct {
-		Entries map[string]json.RawMessage `json:"entries"`
+	if !info.IsDir() {
+		return fmt.Errorf("not an account cache directory: %s", acct.Path())
 	}
-	// An unreadable journal is treated as in flight: it is the splice's to
-	// judge, not this migration's to discard.
-	return json.Unmarshal(data, &j) != nil || len(j.Entries) > 0
+	if checkErr := meta.Check(acct, "outlook"); checkErr != nil {
+		return checkErr
+	}
+	path := filepath.Join(acct.Path(), "splice_journal.json")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking splice journal: %w", err)
+	}
+	var journal struct {
+		Format  int
+		Entries map[string]json.RawMessage
+	}
+	if json.Unmarshal(data, &journal) != nil || journal.Entries == nil || len(journal.Entries) > 0 {
+		return ErrSpliceInFlight
+	}
+	return fileformat.CheckAt(path, journal.Format, 2)
 }
 
 // collectIDs is every message ID the account's cache, the watcher and
@@ -374,4 +416,31 @@ func copyFolderListing(live, staging cachedir.Account) error {
 		}
 	}
 	return nil
+}
+
+// A legacy rename is part of the migration. Never do it during translator
+// construction, or before checking the watcher, staging and manifest.
+func adoptLegacyCache(opts Options, staging string) error {
+	old := opts.LegacyAccount
+	if old.IsZero() || old == opts.Account {
+		return nil
+	}
+	if err := cachedir.CheckOwned(opts.CacheRoot, old); err != nil {
+		return err
+	}
+	if err := cachedir.CheckOwned(opts.CacheRoot, opts.Account); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(old.Path()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := validateCache(old); err != nil {
+		return err
+	}
+	for _, other := range []string{opts.Account.Path(), staging} {
+		if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot adopt legacy Outlook cache %s while %s may also exist", old.Path(), other)
+		}
+	}
+	return os.Rename(old.Path(), opts.Account.Path())
 }

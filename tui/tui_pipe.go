@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -21,6 +22,27 @@ type messageReadyForPipeMsg struct {
 type pipeFinishedMsg struct {
 	err error
 	cmd string
+}
+
+// reportPipeOutcome reports a finished pipe: a missing executable is named
+// plainly instead of being buried in exec's own message.
+func (m *tuiModel) reportPipeOutcome(msg pipeFinishedMsg) {
+	if errors.Is(msg.err, exec.ErrNotFound) {
+		missing := msg.cmd
+		if fields := strings.Fields(msg.cmd); len(fields) > 0 {
+			missing = fields[0]
+		}
+		var execErr *exec.Error
+		if errors.As(msg.err, &execErr) && execErr.Name != "" {
+			missing = execErr.Name
+		}
+		m.err = fmt.Errorf("command not found: %s", missing)
+		m.showError = true
+		return
+	}
+	m.reportActionOutcome(msg.err,
+		fmt.Sprintf("pipe to %q failed", msg.cmd),
+		fmt.Sprintf("Piped message to %q", msg.cmd))
 }
 
 func (m *tuiModel) kPipePrompt(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -76,6 +98,9 @@ func (m *tuiModel) startPipeAction(cmdStr string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.isDryRun() {
+		return m, m.noteReadOnlyWouldText("Dry run: would pipe the message to " + cmdStr)
+	}
 	client := m.client
 	return m, func() tea.Msg {
 		raw, err := client.GetRawMessage(targetID)

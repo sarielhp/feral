@@ -136,8 +136,8 @@ func (w *Waker) wakeOne(e Entry, clients map[string]WakeClient) error {
 		return fmt.Errorf("move it from %s to the inbox: %w", e.Folder, err)
 	}
 	if cfg != nil && !cfg.AccountCache.IsZero() {
-		if cache.MarkIDsUnread(cfg.AccountCache, ids) == nil {
-			_ = cache.ConfirmReads(cfg.AccountCache, ids)
+		if sent, err := cache.BeginRead(cfg.AccountCache, ids, false); err == nil {
+			_ = sent.Finish(cfg.AccountCache, ids, true)
 		}
 	}
 	return nil

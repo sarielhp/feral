@@ -49,6 +49,10 @@ func TestNotificationTextCountsListsAndEscapes(t *testing.T) {
 		t.Errorf("body is not escaped for markup: %q", body)
 	}
 
+	if _, body = notificationText([]Notification{{Account: "work", Subject: "4 message(s) screened"}}); body != "4 message(s) screened" {
+		t.Errorf("a notice with no sender reads %q", body)
+	}
+
 	var many []Notification
 	for i := range 8 {
 		many = append(many, Notification{Account: "work", From: "s", Subject: string(rune('a' + i))})
@@ -200,5 +204,43 @@ func TestClientCacheReusesUntilAListingFails(t *testing.T) {
 	}
 	if built != 2 {
 		t.Fatalf("after a failed listing %d clients were built, want a fresh one (2)", built)
+	}
+}
+
+// A quiet first poll ends for each account on its own first success. It used
+// to end only when a whole cycle succeeded, so one account that kept failing
+// kept the healthy one recording its new mail silently for the whole session.
+func TestQuietFirstPollEndsPerAccount(t *testing.T) {
+	rep := &recordingReporter{}
+	good := newMock([]cfg_acc.MessageFolderRef{{MessageID: "a", Folder: "Inbox"}},
+		map[email.ID][]byte{
+			"a": rawMessage("old", "alice@example.com"),
+			"b": rawMessage("fresh", "bob@example.com"),
+		})
+	bad := newMock(nil, nil)
+	bad.FailOn = map[string]error{"LatestInboxIDs": errors.New("offline")}
+	deps := testDeps(t, good, rep)
+	deps.Config.Accounts = []cfg_acc.AccountConfig{{Name: "bad", Type: "jmap"}, {Name: "good", Type: "jmap"}}
+	deps.ClientFor = func(acc cfg_acc.AccountConfig) (mailclient.Reader, error) {
+		if acc.Name == "bad" {
+			return bad, nil
+		}
+		return good, nil
+	}
+	deps.quiet = newQuietAccounts(deps.Config.Accounts)
+	notifier := &fakeNotifier{}
+
+	if err := pollOnce(context.Background(), deps, Options{}, rep, notifier, deps.Config.Accounts, deps.Now); err == nil {
+		t.Fatal("the failing account's error was not reported")
+	}
+	good.InboxIDs = []email.ID{"b", "a"}
+	if err := pollOnce(context.Background(), deps, Options{}, rep, notifier, deps.Config.Accounts, deps.Now); err == nil {
+		t.Fatal("the failing account's error was not reported")
+	}
+	if notifier.calls != 1 || len(notifier.got) != 1 || notifier.got[0].Account != "good" {
+		t.Fatalf("new mail on the healthy account was not announced after its first poll: %+v", notifier.got)
+	}
+	if !deps.quiet["bad"] {
+		t.Fatal("the failing account left its quiet poll before it ever succeeded")
 	}
 }

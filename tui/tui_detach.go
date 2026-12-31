@@ -86,6 +86,8 @@ func (m *tuiModel) sortDetachedEmails(rows []email.Email) {
 			isBadEmail(&rows[j]),
 			rows[i].EmailDate,
 			rows[j].EmailDate,
+			rows[i].ID,
+			rows[j].ID,
 			m.sortReverse,
 		)
 	})

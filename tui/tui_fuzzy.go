@@ -107,11 +107,14 @@ func fuzzyFilterEmails(query string, emails []email.Email) []email.Email {
 		}
 	}
 
-	sort.Slice(matches, func(i, j int) bool {
+	sort.SliceStable(matches, func(i, j int) bool {
 		if matches[i].score != matches[j].score {
 			return matches[i].score > matches[j].score
 		}
-		return matches[i].email.EmailDate.After(matches[j].email.EmailDate)
+		if !matches[i].email.EmailDate.Equal(matches[j].email.EmailDate) {
+			return matches[i].email.EmailDate.After(matches[j].email.EmailDate)
+		}
+		return matches[i].email.ID < matches[j].email.ID
 	})
 
 	result := make([]email.Email, 0, len(matches))

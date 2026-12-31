@@ -38,7 +38,11 @@ func initializeRuntime(ctx context.Context, opts cli.StartupOptions) (*cfg_g.Con
 			return nil, err
 		}
 	}
-	app.InitLogger(config.ConfigDir, opts.AppendLogs)
+	if opts.DryRun {
+		app.InitLogger("", true)
+	} else {
+		app.InitLogger(config.ConfigDir, opts.AppendLogs)
+	}
 	return config, nil
 }
 

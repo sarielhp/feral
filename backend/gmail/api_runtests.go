@@ -22,6 +22,8 @@ func doctorRefusal(rep report.Reporter, config *Config) error {
 	if config == nil {
 		return nil
 	}
+	acc, err := cfg_g.Lookup(config.Accounts, string(config.SelectedAccount))
+	known := err == nil && acc != nil
 	if config.ReadOnly || config.DryRun {
 		flag := "--read-only"
 		if config.DryRun {
@@ -30,9 +32,12 @@ func doctorRefusal(rep report.Reporter, config *Config) error {
 		rep.Warnf("doctor would create a label, insert a message into INBOX, move it, then delete both.\n")
 		return fmt.Errorf("refusing to run the diagnostic under %s: it mutates the account by design", flag)
 	}
-	if acc, err := cfg_g.Lookup(config.Accounts, string(config.SelectedAccount)); err == nil && acc != nil && acc.RefusesChanges() {
+	if known && acc.RefusesChanges() {
 		rep.Warnf("doctor would create a label, insert a message into INBOX, move it, then delete both.\n")
 		return fmt.Errorf("refusing to run the diagnostic on account %q (read-only): it mutates the account by design", acc.Name)
+	}
+	if known && acc.Type != "" && acc.Type != "gmail" {
+		return fmt.Errorf("doctor tests a Gmail account, and %q is %s; check it with: feral account test %s", acc.Name, acc.Type, acc.Name)
 	}
 	return nil
 }

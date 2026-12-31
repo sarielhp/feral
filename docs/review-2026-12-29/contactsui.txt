@@ -1,0 +1,15 @@
+package contactsui
+
+import (
+	"github.com/sarielhp/feral/contacts"
+	"testing"
+)
+
+func TestReviewDec29Secondary(t *testing.T) {
+	b := contacts.NewBook()
+	b.Contacts = []contacts.Contact{{Emails: []string{"a@example.org", "b@example.org"}}}
+	got := toChoices(preselected(b, []string{"b@example.org"}), b)
+	if len(got) != 1 || got[0].Email != "b@example.org" {
+		t.Fatalf("preselected b, returned %+v", got)
+	}
+}

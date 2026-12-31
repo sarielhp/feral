@@ -49,6 +49,8 @@ func fakeGraph(req *http.Request) *http.Response {
 	case isGet && strings.HasSuffix(p, "/mailFolders"):
 		return statusResponse(http.StatusOK, "", `{"value":[{"id":"f-inbox","displayName":"Inbox"},`+
 			`{"id":"f-archive","displayName":"Archive"},{"id":"f-junk","displayName":"Junk Email"}]}`)
+	case isGet && strings.HasSuffix(p, "/mailFolders/junkemail"):
+		return statusResponse(http.StatusOK, "", `{"id":"f-junk","displayName":"Junk Email"}`)
 	case strings.HasSuffix(p, "/move"), strings.HasSuffix(p, "/copy"):
 		return statusResponse(http.StatusCreated, "", `{"id":"new-m1"}`)
 	case strings.HasSuffix(p, "/permanentDelete"):

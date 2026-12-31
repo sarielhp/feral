@@ -106,6 +106,14 @@ func TestMboxClient_BasicOps(t *testing.T) {
 	if len(matches) != 1 || matches[0] != ids[2] {
 		t.Errorf("expected match for 'third' to be %q, got %v", ids[2], matches)
 	}
+	// Newest match first, as the interface promises: a limit keeps the
+	// newest, where walking the file from its head kept the oldest.
+	for _, query := range []string{"", "Fixture"} {
+		newest, err := client.SearchEmails(query, 2)
+		if err != nil || len(newest) != 2 || newest[0] != ids[9] || newest[1] != ids[8] {
+			t.Errorf("SearchEmails(%q, 2) = %v, %v; want [%s %s]", query, newest, err, ids[9], ids[8])
+		}
+	}
 
 	// Mutating ops must be blocked
 	if err := client.DeleteLabel(label.FromServer("INBOX")); err != mailclient.ErrReadOnlyOperationBlocked {

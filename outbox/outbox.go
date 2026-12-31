@@ -57,6 +57,7 @@ const heldSubdir = "held"
 type Entry struct {
 	ID        string    `json:"id"`
 	Account   string    `json:"account"`
+	Sender    string    `json:"sender,omitempty"`
 	To        []string  `json:"to"`
 	Subject   string    `json:"subject"`
 	CreatedAt time.Time `json:"created_at"`
@@ -194,6 +195,7 @@ func EnqueueEntry(dir string, e Entry, raw []byte) (*Entry, error) {
 	entry := &Entry{
 		ID:        id,
 		Account:   e.Account,
+		Sender:    e.Sender,
 		To:        e.To,
 		Subject:   e.Subject,
 		CreatedAt: now,

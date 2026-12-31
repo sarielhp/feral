@@ -40,8 +40,8 @@ func TestOutboxFlush_HoldsWhatMayHaveBeenSent(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			config := &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: dir}}
-			e, err := outbox.Enqueue(outbox.Dir(dir), "acct", []string{"b@example.com"}, "hello", []byte("Subject: hello\r\n\r\nbody"))
+			config := &cfg_g.Config{Accounts: []cfg_acc.AccountConfig{{Name: "acct"}}, Paths: cfg_g.Paths{CacheRoot: dir}}
+			e, err := outbox.EnqueueEntry(outbox.Dir(dir), outbox.Entry{Account: "acct", Sender: outbox.SenderFor(config.Accounts[0]), To: []string{"b@example.com"}, Subject: "hello"}, []byte("Subject: hello\r\n\r\nbody"))
 			if err != nil {
 				t.Fatal(err)
 			}

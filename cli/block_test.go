@@ -15,6 +15,7 @@ import (
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
 )
 
@@ -87,6 +88,7 @@ func setupTestBlockSession(t *testing.T) (session *Session, configPath, acctDir 
 					return mailclient.NewCheckingMailClient(&mailclient.MockMailClient{Cfg: &acctCfg, Labels: blockTestFolders}, "default", &cache.NoOpCacheStore{}), nil
 				},
 			},
+			Organize: stubOrganize{ResolveTrashTargetFn: func(mailclient.MailClient) (string, error) { return "Trash", nil }},
 			Contacts: stubContacts{
 				PurgeFn: func(_ *cfg_g.Config, _ string) error {
 					return nil
@@ -414,5 +416,33 @@ func TestBlock_TrashUnplaceableSourceWritesNothing(t *testing.T) {
 	}
 	if rules := (*loaded.Accounts)[0].Rules; len(rules) != 0 {
 		t.Errorf("rules written for a block that did not happen: %+v", rules)
+	}
+}
+
+// black-list add --trash wrote a rule naming Trash whatever the account's
+// trash folder was called, and on an account with none all the same.
+func TestBlock_TrashOptionNamesTheAccountsTrash(t *testing.T) {
+	for trash, want := range map[string]int{"Deleted Items": 1, "": 0} {
+		session, configPath, _ := setupTestBlockSession(t)
+		session.Deps.Organize = stubOrganize{ResolveTrashTargetFn: func(mailclient.MailClient) (string, error) {
+			if trash == "" {
+				return "", label.NoSystemFolder(label.RoleTrash)
+			}
+			return trash, nil
+		}}
+		flagBlockTrash, flagBlockPush = true, false
+		t.Cleanup(func() { flagBlockTrash = false })
+		err := whitelistOrBlacklist(session, "blacklistadd", []string{"annoying@example.com"})
+		if (err == nil) != (want == 1) {
+			t.Errorf("trash %q: err = %v", trash, err)
+		}
+		fc, err := cfg_g.LoadConfigFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules := (*fc.Accounts)[0].Rules
+		if len(rules) != want || (want == 1 && rules[0].Label != trash) {
+			t.Errorf("trash %q: rules = %+v, want %d", trash, rules, want)
+		}
 	}
 }

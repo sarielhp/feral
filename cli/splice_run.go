@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -31,6 +32,7 @@ type splicePlan struct {
 	// copyOnly turns --move into --copy, for a source nothing may be removed
 	// from: a local mbox file.
 	copyOnly bool
+	failures []error
 }
 
 func (p *splicePlan) baseDir() cachedir.Account { return p.src.Config().AccountCache }
@@ -53,7 +55,13 @@ func (p *splicePlan) destFor(year, month string) (label.Folder, error) {
 // isSource reports whether dest is the folder being spliced, which happens
 // when the source is already a keep/ folder for that month.
 func (p *splicePlan) isSource(dest label.Folder) bool {
-	return p.sameAccount() && strings.EqualFold(p.source.String(), dest.String())
+	if !p.sameAccount() {
+		return false
+	}
+	if p.src.BackendType() == "jmap" {
+		return p.source == dest
+	}
+	return strings.EqualFold(p.source.String(), dest.String())
 }
 
 // spliceItem is one message loaded for splicing and the folder it goes to.
@@ -78,6 +86,7 @@ func (p *splicePlan) load(i, total int, id email.ID) (spliceItem, bool) {
 			return spliceItem{id: id, parsed: parsed, raw: raw, dest: dest}, true
 		}
 	}
+	p.failures = append(p.failures, fmt.Errorf("load %s: %w", id, err))
 	fmt.Fprintf(os.Stderr, "  [%d/%d] Error loading %s: %v\n", i+1, total, id, err)
 	return spliceItem{}, false
 }
@@ -118,6 +127,12 @@ func (p *splicePlan) fetchIDs(labelCache SanitizeLabelCache, limit int) ([]email
 // run splices ids in the mode the flags chose and returns every destination
 // it touched.
 func (p *splicePlan) run(ids []email.ID) (map[label.Folder]bool, error) {
+	p.failures = nil
+	touched, err := p.dispatch(ids)
+	return touched, errors.Join(append(p.failures, err)...)
+}
+
+func (p *splicePlan) dispatch(ids []email.ID) (map[label.Folder]bool, error) {
 	switch {
 	case !flagSpliceCopy && !flagSpliceMove:
 		return p.dryRun(ids), nil
@@ -168,9 +183,10 @@ func (p *splicePlan) copyAll(ids []email.ID) map[label.Folder]bool {
 	touched := make(map[label.Folder]bool)
 	mover, err := transfer.NewMover(p.src, p.dest, p.source, transfer.Options{Reporter: p.session.status()})
 	if err != nil {
+		p.failures = append(p.failures, err)
 		return touched
 	}
-	defer func() { _ = mover.Close() }()
+	defer p.closeMover(mover)
 	for i, id := range ids {
 		if i > 0 {
 			fmt.Fprintln(p.session.out(), "---------------")
@@ -192,6 +208,7 @@ func (p *splicePlan) copyOne(i, total int, it spliceItem, mover *transfer.Mover)
 	out := p.session.out()
 	route := fmt.Sprintf("    %s\n       →   %s", p.srcDisplay(), p.destDisplay(it.dest))
 	res := mover.Copy(it.item())
+	p.trackResult(it.id, res)
 	switch {
 	case res.Existed:
 		fmt.Fprintf(p.session.errOut(), "[%d/%d] %s %s | Subject: %q\n", i+1, total, app.PrefixInfo, strings.TrimSpace(string(it.id)), it.parsed.Subject)
@@ -210,6 +227,18 @@ func (p *splicePlan) copyOne(i, total int, it spliceItem, mover *transfer.Mover)
 	default:
 		printSpliceSuccess(out, i, total, it.id, it.parsed.Subject)
 		fmt.Fprintf(out, "%s\n    %s\n", route, app.ColorGreen.Sprint("(copied to destination)"))
+	}
+}
+
+func (p *splicePlan) closeMover(m *transfer.Mover) {
+	if err := m.Close(); err != nil {
+		p.failures = append(p.failures, err)
+	}
+}
+
+func (p *splicePlan) trackResult(id email.ID, res transfer.Result) {
+	if !res.OK() {
+		p.failures = append(p.failures, fmt.Errorf("%s: %s: %w", id, failedStep(res.Failed), res.Err))
 	}
 }
 
@@ -275,14 +304,19 @@ func (p *splicePlan) moveCrossAccount(ids []email.ID) (map[label.Folder]bool, er
 			return nil, err
 		}
 	}
+	// A copy needs no trash, but finishes an interrupted move if there is one.
+	remove, err := trashRemover(p.src)
+	if err != nil && !p.copyOnly {
+		return nil, err
+	}
 	mover, err := transfer.NewMover(p.src, p.dest, p.source, transfer.Options{
-		Remove:   trashRemover(p.session, p.src),
+		Remove:   remove,
 		Reporter: p.session.status(),
 	})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = mover.Close() }()
+	defer p.closeMover(mover)
 
 	touched := make(map[label.Folder]bool)
 	for i, id := range ids {
@@ -306,6 +340,7 @@ func (p *splicePlan) moveOneCrossAccount(i, total int, it spliceItem, mover *tra
 	out := p.session.out()
 	route := fmt.Sprintf("    %s\n       →   %s", p.srcDisplay(), p.destDisplay(it.dest))
 	res := mover.Move(it.item())
+	p.trackResult(it.id, res)
 	if res.Failed == transfer.StageRemove {
 		printSpliceWarn(out, i, total, it.id, it.parsed.Subject)
 		fmt.Fprintf(out, " (confirmed in destination, but failed to remove from source: %v)\n", res.Err)
@@ -328,6 +363,8 @@ func (p *splicePlan) moveOneCrossAccount(i, total int, it spliceItem, mover *tra
 // failedStep is how a cross-account move names the step that stopped it.
 func failedStep(stage transfer.Stage) string {
 	switch stage {
+	case transfer.StageRemove:
+		return "source removal failed"
 	case transfer.StageEnsure:
 		return "failed to create folder"
 	case transfer.StageUpload:
@@ -339,12 +376,12 @@ func failedStep(stage transfer.Stage) string {
 
 // trashRemover removes messages that now live in another account from a
 // source folder, by moving them to the source account's trash.
-func trashRemover(session *Session, src mailclient.MailClient) transfer.Remover {
-	trash := label.FromServer("Trash")
-	if t, err := session.organize().ResolveTrashTarget(src); err == nil && !t.IsZero() {
-		trash = t
+func trashRemover(src mailclient.MailClient) (transfer.Remover, error) {
+	trash, err := src.SystemFolder(label.RoleTrash)
+	if err != nil {
+		return nil, fmt.Errorf("find the trash to move the originals to: %w", err)
 	}
-	return transfer.TrashRemover(src, trash)
+	return transfer.TrashRemover(src, trash), nil
 }
 
 // printTotals prints the message counts of the source and every destination

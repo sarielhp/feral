@@ -250,9 +250,9 @@ func TestScreens_VirtualFolderShownByHumanName(t *testing.T) {
 	}
 	lm := newDetailModel(t, 80, 40, virtual, nil)
 	lm.toggleFolderLock()
-	if lm.err == nil || strings.Contains(lm.err.Error(), "%virtual:") ||
-		!strings.Contains(lm.err.Error(), "thread: Re: Release 0.9 checklist") {
-		t.Errorf("folder lock notice = %v, want the human view name", lm.err)
+	if lm.notice == "" || strings.Contains(lm.notice, "%virtual:") ||
+		!strings.Contains(lm.notice, "thread: Re: Release 0.9 checklist") {
+		t.Errorf("folder lock notice = %q, want the human view name", lm.notice)
 	}
 	refusal, _ := lm.ruleApplyRefusal(&ruleFormState{savedFolder: virtual}, nil)
 	if strings.Contains(refusal, "%virtual:") || !strings.Contains(refusal, `"thread: Re: Release 0.9 checklist"`) {
@@ -265,6 +265,9 @@ func TestScreens_VirtualFolderShownByHumanName(t *testing.T) {
 // only "[]". No line of the drawn message is that alone, and the
 // article link and its References entry survive.
 func TestScreens_EmptyImagePlaceholderIsNotBodyText(t *testing.T) {
+	// This assertion checks an OSC 8 label. Terminals without hyperlinks
+	// display the literal Markdown reference instead.
+	t.Setenv("TERM_PROGRAM", "wezterm")
 	if _, err := exec.LookPath("w3m"); err != nil {
 		t.Skip("w3m not installed; the HTML body would not render this way")
 	}
@@ -526,5 +529,31 @@ func TestScreens_QuotedParagraphsStayApart(t *testing.T) {
 	text := strings.Join(lines, "\n")
 	if !strings.Contains(text, "> Shall we?\n>\n> On Sun, Bob wrote:") {
 		t.Errorf("the quoted paragraphs ran together:\n%s", text)
+	}
+}
+
+// TestScreens_AttachmentBadgeShowsNoNameStub: at 60 columns the Date line
+// had room only for "Quar….pdf" and "i….ics", stubs that name nothing; the
+// badge shows the count alone there, and a name again where one fits.
+func TestScreens_AttachmentBadgeShowsNoNameStub(t *testing.T) {
+	cases := []struct {
+		fixture, at60, at120 string
+	}{
+		{"08-attachments", "📎 9 <v>", "📎 9: Quarterly"},
+		{"09-invitation", "⏰ 📎 1 <v>", "⏰ 📎 1: invite.ics <v>"},
+	}
+	for _, c := range cases {
+		for width, want := range map[int]string{60: c.at60, 120: c.at120} {
+			m := screenDetailModel(t, width, screenFixtures(t)[c.fixture])
+			text := strings.Join(screenLines(m.buildDetailContent(width)), "\n")
+			if !strings.Contains(text, want) {
+				t.Errorf("%s at %d lacks %q:\n%s", c.fixture, width, want, text)
+			}
+			for _, line := range strings.Split(text, "\n") {
+				if width == 60 && strings.Contains(line, "<v>") && strings.Contains(line, "….") {
+					t.Errorf("%s at 60 shows a cut name stub: %q", c.fixture, line)
+				}
+			}
+		}
 	}
 }

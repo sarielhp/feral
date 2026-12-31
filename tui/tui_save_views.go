@@ -45,6 +45,7 @@ func (m *tuiModel) promptSaveMessageToFolderWithID(targetID email.ID) (tea.Model
 	m.treeOpen = true
 	m.showGlobalTree = true
 	m.buildEntries()
+	m.focusFolderEntry(m.currentF)
 	return m, nil
 }
 
@@ -58,13 +59,19 @@ func (m *tuiModel) startSaveMessageToDisk(id email.ID) (tea.Model, tea.Cmd) {
 	m.savingMessageToDisk = true
 	m.savingMessageToFolder = false
 	m.savingMessageID = id
-	client := m.client
+	owner := m.ownerKey(id)
+	plan := m.planAction([]email.ID{id}, m.currentF)
 	return m, func() tea.Msg {
-		raw, err := client.GetRawMessage(id)
+		client, err := m.targetClient(plan, id)
 		if err != nil {
-			return messageReadyToSaveMsg{err: fmt.Errorf("could not retrieve the message: %w", err)}
+			return messageReadyToSaveMsg{owner: owner, err: err}
 		}
-		return messageReadyToSaveMsg{name: messageFileName(id, raw), raw: raw}
+		raw, err := client.GetRawMessage(id)
+
+		if err != nil {
+			return messageReadyToSaveMsg{owner: owner, err: fmt.Errorf("could not retrieve the message: %w", err)}
+		}
+		return messageReadyToSaveMsg{owner: owner, name: messageFileName(id, raw), raw: raw}
 	}
 }
 
@@ -235,9 +242,9 @@ func renderSaveHelp(m *tuiModel) string {
 	var title string
 	var rows []helpRow
 	if m.savingMessageToFolder {
-		title = "ACTIVE KEYS - SAVE TO LABEL"
+		title = "ACTIVE KEYS - COPY TO FOLDER/LABEL"
 		rows = []helpRow{
-			{keys: "Enter / F2", desc: "Save to selected folder/label"},
+			{keys: "Enter / F2", desc: "Copy to selected folder/label"},
 			{keys: "F3", desc: "Switch to Save to Disk view"},
 			{keys: "↑ / k, ↓ / j", desc: "Navigate folder tree"},
 			{keys: "PgUp / PgDn", desc: "Page up / down"},
@@ -251,7 +258,7 @@ func renderSaveHelp(m *tuiModel) string {
 		title = "ACTIVE KEYS - SAVE TO DISK"
 		rows = []helpRow{
 			{keys: "Enter / F2 / s", desc: "Save file in current directory"},
-			{keys: "F3", desc: "Switch to Save to Label view"},
+			{keys: "F3", desc: "Switch to Copy to folder/label view"},
 			{keys: "↑ / k, ↓ / j", desc: "Navigate entries"},
 			{keys: "Enter / → / l", desc: "Open directory"},
 			{keys: "Backspace / ←", desc: "Parent directory"},
@@ -293,7 +300,7 @@ func renderSaveHelp(m *tuiModel) string {
 		Width(dialogWidth).
 		Render(sb.String())
 
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), dialogBox)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), dialogBox)
 }
 
 func saveFolderBoxDimensions(m *tuiModel) (int, int) {
@@ -301,7 +308,7 @@ func saveFolderBoxDimensions(m *tuiModel) (int, int) {
 	if m.width > 0 && boxW > m.width {
 		boxW = m.width
 	}
-	boxH := min(24, max(5, m.height-6))
+	boxH := min(24, max(5, m.height-2))
 	if m.height > 0 && boxH > m.height {
 		boxH = m.height
 	}
@@ -310,7 +317,7 @@ func saveFolderBoxDimensions(m *tuiModel) (int, int) {
 
 func (m *tuiModel) saveFolderInfoLines(boxW int, headerStyle, pathStyle lipgloss.Style) []string {
 	var lines []string
-	lines = append(lines, headerStyle.Render(" 📁 SELECT SAVE LABEL / FOLDER "))
+	lines = append(lines, headerStyle.Render(" 📁 COPY TO FOLDER/LABEL "))
 	lines = append(lines, "")
 
 	msgLabel := string(m.savingMessageID)
@@ -340,12 +347,16 @@ func (m *tuiModel) saveFolderInfoLines(boxW int, headerStyle, pathStyle lipgloss
 // searched, the filter being typed. The save dialog and the rule picker's
 // header differ only in the line above these.
 func (m *tuiModel) saveFolderRuleLines(boxW int) []string {
-	lines := []string{lipgloss.NewStyle().Foreground(lipgloss.Color("#334466")).Render(strings.Repeat("─", max(10, boxW-4)))}
+	inner := max(10, boxW-4)
+	lines := []string{lipgloss.NewStyle().Foreground(lipgloss.Color("#334466")).Render(strings.Repeat("─", inner))}
 	if !m.inFolderSearch {
 		return lines
 	}
-	prompt := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffdd44")).Render(" Filter: /")
-	val := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).Render(m.folderSearch + "█")
+	promptText := " Filter: /"
+	prompt := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffdd44")).Render(promptText)
+	room := max(1, inner-terminal.Cells(promptText))
+	val := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).
+		Render(terminal.TruncateLeft(m.folderSearch+"█", room))
 	return append(lines, prompt+val)
 }
 
@@ -426,18 +437,24 @@ func renderSaveFolderDialog(m *tuiModel) string {
 
 	lines := m.saveFolderInfoLines(boxW, headerStyle, pathStyle)
 
-	footerText := " [Enter/F2] Save to Label | [F3] Save to Disk | [F1] Keys\n [/] Filter | [Tab] Fold | [j/k, ↑/↓] Move | [Esc] Cancel"
-	footerRows := strings.Count(footerText, "\n") + 1
-	availLines := max(3, boxH-len(lines)-3-footerRows)
-
+	footerWidth := max(10, boxW-4)
+	footerLines := strings.Split(fitHints(footerWidth, " | ", []string{
+		"[Enter/F2] Copy to folder/label", "[F3] Save to Disk", "[F1] Keys",
+		"[/] Filter", "[Tab] Fold", "[j/k, ↑/↓] Move", "[Esc] Cancel",
+	}), "\n")
+	innerH := max(3, boxH-2)
+	if len(lines) > 1 && strings.TrimSpace(lines[1]) == "" && innerH-len(lines)-1-len(footerLines) < 1 {
+		lines = append(lines[:1], lines[2:]...)
+	}
+	availLines := max(1, innerH-len(lines)-1-len(footerLines))
 	lines = append(lines, m.saveFolderListingLines(availLines, boxW)...)
 
-	for len(lines) < boxH-2-footerRows {
+	for len(lines) < innerH-1-len(footerLines) {
 		lines = append(lines, "")
 	}
 
 	lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("#334466")).Render(strings.Repeat("─", max(10, boxW-4))))
-	lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("#8888aa")).Render(footerText))
+	lines = append(lines, footerLines...)
 
 	content := strings.Join(lines, "\n")
 	return lipgloss.NewStyle().

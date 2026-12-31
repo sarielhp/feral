@@ -123,11 +123,15 @@ func TestLiveMonkey(t *testing.T) {
 	for _, start := range monkeyStarts {
 		pressed := 0
 		for round := 1; pressed < share; round++ {
+			previous := pressed
 			ok := t.Run(fmt.Sprintf("%s/round%d", start.screen, round), func(t *testing.T) {
 				pressed += monkeyRound(t, rng, start.keys, share-pressed)
 			})
 			if !ok {
 				return
+			}
+			if pressed == previous {
+				t.Fatalf("no progress in %s round %d; check live test prerequisites", start.screen, round)
 			}
 		}
 	}

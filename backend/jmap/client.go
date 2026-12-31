@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sarielhp/feral/cache/cachedir"
-	mailemail "github.com/sarielhp/feral/email"
-	"github.com/sarielhp/feral/label"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -21,6 +18,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sarielhp/feral/backend/spamlearn"
+	"github.com/sarielhp/feral/cache/cachedir"
+	mailemail "github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/label"
 
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/folderindex"
@@ -37,6 +39,7 @@ import (
 )
 
 type client struct {
+	spamlearn.Snapshot
 	config             *cfg_g.Config
 	account            cfg_acc.AccountConfig
 	initMu             sync.Mutex
@@ -44,7 +47,9 @@ type client struct {
 	needMailboxesRetry bool
 	accID              jmap.ID
 	mailboxID          map[string]jmap.ID
-	sentMailboxID      jmap.ID
+	mailboxRole        map[jmap.ID]string
+	spamWarning        sync.Once
+	confirmedSpam      jmap.ID
 	rep                report.Reporter
 }
 
@@ -155,6 +160,8 @@ func authenticateContext(ctx context.Context, client *jmap.Client) error {
 }
 
 func (c *client) loadMailboxes() error {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
 	return c.loadMailboxesContext(context.Background())
 }
 
@@ -188,28 +195,21 @@ func (c *client) loadMailboxesContext(ctx context.Context) error {
 		}
 	}
 
-	c.mailboxID = make(map[string]jmap.ID)
+	// Filled before they are the client's, so no reader meets half a listing.
+	ids, roles := make(map[string]jmap.ID, len(mbs)), make(map[jmap.ID]string, len(mbs))
 	getFullPath := mailboxFullPath(mbs)
 
-	c.sentMailboxID = ""
 	for _, mb := range mbs {
-		fullPath := getFullPath(mb)
-		c.mailboxID[fullPath] = mb.ID
-
-		if strings.EqualFold(string(mb.Role), "sent") {
-			c.sentMailboxID = mb.ID
+		path := getFullPath(mb)
+		if _, duplicate := ids[path]; duplicate || path == "" || mb.ID == "" {
+			c.needMailboxesRetry = true
+			return fmt.Errorf("invalid or ambiguous JMAP mailbox %q", path)
 		}
+		ids[path] = mb.ID
+		roles[mb.ID] = string(mb.Role)
 	}
-
-	if c.sentMailboxID == "" {
-		for _, mb := range mbs {
-			nameLower := strings.ToLower(mb.Name)
-			if nameLower == "sent" || nameLower == "sent items" || nameLower == "sent messages" {
-				c.sentMailboxID = mb.ID
-				break
-			}
-		}
-	}
+	c.mailboxID, c.mailboxRole = ids, roles
+	c.needMailboxesRetry = false
 
 	return nil
 }
@@ -226,126 +226,118 @@ func (c *client) getMailboxID(name string) (jmap.ID, error) {
 		return "", err
 	}
 
-	if id, ok := c.findMailboxID(name); ok {
+	if id, err := c.findMailboxID(name); err == nil {
 		return id, nil
 	}
 
 	if err := c.loadMailboxes(); err != nil {
 		return "", fmt.Errorf("failed to reload mailboxes: %w", err)
 	}
-	if id, ok := c.findMailboxID(name); ok {
-		return id, nil
-	}
-
-	return "", fmt.Errorf("%w: %s", errMailboxNotFound, name)
+	return c.findMailboxID(name)
 }
 
-func (c *client) findMailboxID(name string) (jmap.ID, bool) {
-	if id, ok := c.mailboxID[name]; ok {
-		return id, true
+// findMailboxID is the mailbox whose full path is name, in any case. A name
+// that only a nested mailbox ends in is refused (label.NestedOnlyError), as is
+// one that several mailboxes share but for case: the caller may be about to
+// empty the mailbox, and a guess would empty the wrong one. errMailboxNotFound
+// is the one answer that lets a caller create it.
+func (c *client) findMailboxID(name string) (jmap.ID, error) {
+	boxes := c.mailboxes()
+	if id, ok := boxes.ids[name]; ok {
+		return id, nil
 	}
-
-	for _, k := range c.resolvePriorityKeys(name) {
-		if id, ok := c.mailboxID[k]; ok {
-			return id, true
-		}
-	}
-
 	var matches []string
-	for k := range c.mailboxID {
+	for k := range boxes.ids {
 		if strings.EqualFold(k, name) {
 			matches = append(matches, k)
 		}
 	}
-	if len(matches) > 0 {
-		return c.resolveMatchingMailbox(name, matches)
+	if len(matches) > 1 {
+		sort.Strings(matches)
+		return "", fmt.Errorf("%q could be any of %q; write the one you mean exactly", name, matches)
 	}
-
-	lowerSuffix := "/" + strings.ToLower(name)
-	for k := range c.mailboxID {
-		if strings.HasSuffix(strings.ToLower(k), lowerSuffix) {
-			matches = append(matches, k)
+	if len(matches) == 1 {
+		return boxes.ids[matches[0]], nil
+	}
+	if strings.EqualFold(name, c.inboxName()) {
+		for id, role := range boxes.roles {
+			if role == string(label.RoleInbox) {
+				return id, nil
+			}
 		}
 	}
-	if len(matches) > 0 {
-		return c.resolveMatchingMailbox(name, matches)
+	if err := label.NestedOnly(name, boxes.ids); err != nil {
+		return "", err
 	}
-
-	return "", false
-}
-
-func (c *client) resolveMatchingMailbox(name string, matches []string) (jmap.ID, bool) {
-	sort.Strings(matches)
-	firstID := c.mailboxID[matches[0]]
-
-	distinct := false
-	for _, m := range matches[1:] {
-		if c.mailboxID[m] != firstID {
-			distinct = true
-			break
+	if label.HasUsualName(label.RoleSpam, name) {
+		folder, err := label.FindSystemFolder(label.RoleSpam, boxes.items(), "")
+		if err == nil {
+			return boxes.ids[folder.String()], nil
+		}
+		if !errors.Is(err, label.ErrNoSystemFolder) {
+			return "", err
 		}
 	}
-	if distinct {
-		slog.Warn("getMailboxID multiple distinct mailboxes matched; selecting first",
-			slog.String("lookupName", name),
-			slog.String("selectedKey", matches[0]),
-			slog.Any("matches", matches))
-	}
-	return firstID, true
+	return "", fmt.Errorf("%w: %s", errMailboxNotFound, name)
 }
 
-func (c *client) resolvePriorityKeys(name string) []string {
-	lowerName := strings.ToLower(name)
-	inboxName := c.inboxName()
-	if lowerName == "inbox" || strings.EqualFold(name, inboxName) {
-		return []string{inboxName, "Inbox", "INBOX", "inbox"}
-	}
-	if lowerName == "spam" || strings.EqualFold(name, "junk") {
-		return []string{"Spam", "spam", "SPAM", "Junk", "junk"}
-	}
-	return nil
+// Published maps are immutable. A reader always takes the pair together.
+type mailboxSnapshot struct {
+	ids   map[string]jmap.ID
+	roles map[jmap.ID]string
 }
 
+func (c *client) mailboxes() mailboxSnapshot {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+	return mailboxSnapshot{c.mailboxID, c.mailboxRole}
+}
+
+// getOrCreateMailbox is the mailbox mail is about to be filed in, created if
+// there is none of that name.
 func (c *client) getOrCreateMailbox(name string) (jmap.ID, error) {
 	id, err := c.getMailboxID(name)
-	if err == nil {
-		return id, nil
-	}
 	// Only a mailbox the server's list does not hold may be created. A
 	// failure to read the list says nothing about whether it is there.
 	if !errors.Is(err, errMailboxNotFound) {
-		return "", err
+		return id, err
 	}
+	return c.createMailboxPath(name)
+}
 
+// createMailboxPath is the mailbox at exactly the path name, creating each
+// level that is missing, whatever other mailboxes end in the same name.
+func (c *client) createMailboxPath(name string) (jmap.ID, error) {
 	parts := strings.Split(name, "/")
 	var parentID jmap.ID
-
-	for i := 0; i < len(parts); i++ {
+	for i, part := range parts {
 		currentPath := strings.Join(parts[:i+1], "/")
-		id, err = c.getMailboxID(currentPath)
+		id, err := c.getMailboxID(currentPath)
 		if err != nil {
-			if !errors.Is(err, errMailboxNotFound) {
+			if !mayCreate(err) {
 				return "", err
 			}
-			createdID, errCreate := c.createMailboxLevel(context.Background(), currentPath, parts[i], parentID)
-			if errCreate != nil {
-				return "", errCreate
+			if id, err = c.createMailboxLevel(context.Background(), currentPath, part, parentID); err != nil {
+				return "", err
 			}
-
-			id = createdID
-			if errRefresh := c.loadMailboxes(); errRefresh != nil {
-				return "", errRefresh
+			if err := c.loadMailboxes(); err != nil {
+				return "", err
 			}
 		}
 		parentID = id
 	}
-
 	return parentID, nil
 }
 
+// mayCreate reports whether a lookup's failure means that no mailbox has that
+// full path.
+func mayCreate(err error) bool {
+	var nested *label.NestedOnlyError
+	return errors.Is(err, errMailboxNotFound) || errors.As(err, &nested)
+}
+
 func (c *client) EnsureLabelExists(folder label.Folder) error {
-	name := folder.String()
-	_, err := c.getOrCreateMailbox(name)
+	_, err := c.createMailboxPath(folder.String())
 	return err
 }
 
@@ -401,7 +393,7 @@ func (c *client) setKeyword(messageIDs []mailemail.ID, keyword string, value boo
 	if err != nil {
 		return err
 	}
-	if setErr := setOutcomeError(resp); setErr != nil {
+	if setErr := checkedEmailSet(resp, toJmapIDs(messageIDs), nil); setErr != nil {
 		return setErr
 	}
 	var failed []mailemail.ID
@@ -589,7 +581,7 @@ func (c *client) GetMatchingLabels(prefix string) ([]string, error) {
 
 	var result []string
 	prefixLower := strings.ToLower(prefix)
-	for name := range c.mailboxID {
+	for name := range c.mailboxes().ids {
 		if strings.HasPrefix(strings.ToLower(name), prefixLower) {
 			result = append(result, name)
 		}
@@ -635,6 +627,9 @@ func (c *client) queryFolderEmailIDs(mbID jmap.ID, limit int) ([]jmap.ID, error)
 		Sort: []*email.SortComparator{
 			{Property: "receivedAt", IsAscending: false},
 		},
+	}
+	if limit < 0 {
+		return c.allFolderIDs(q)
 	}
 	if limit > 0 {
 		q.Limit = uint64(limit)
@@ -706,6 +701,10 @@ func ensureMessagesDir(cacheDir string) error {
 
 // FetchAndDownloadEmails downloads emails from a JMAP mailbox.
 func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]mailemail.ID, error) {
+	return c.fetchFolder(folder, max(c.config.Limit, 0))
+}
+
+func (c *client) fetchFolder(folder label.Folder, limit int) ([]mailemail.ID, error) {
 	folderName := folder.String()
 	if err := c.init(); err != nil {
 		return nil, err
@@ -716,9 +715,19 @@ func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]mailem
 		return nil, err
 	}
 
+	folderName = ""
+	for name, id := range c.mailboxes().ids {
+		if id == mbID {
+			folderName = name
+			break
+		}
+	}
+	if folderName == "" {
+		return nil, fmt.Errorf("mailbox changed while resolving %q", folder)
+	}
 	slog.Info("FetchAndDownloadEmails: querying mailbox", slog.String("folder", folderName), slog.String("mailboxId", string(mbID)))
 
-	ids, err := c.queryFolderEmailIDs(mbID, c.config.Limit)
+	ids, err := c.queryFolderEmailIDs(mbID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -773,28 +782,28 @@ func (c *client) RewriteRuleLabelCasing(label string) string {
 		return label
 	}
 
-	jmapLabels := make(map[string]string)
-	for path := range c.mailboxID {
-		jmapLabels[strings.ToLower(path)] = path
-	}
-
+	boxes := c.mailboxes()
 	parts := strings.Split(label, "/")
-	for i := 1; i <= len(parts); i++ {
-		prefix := strings.Join(parts[:i], "/")
-		lowerPrefix := strings.ToLower(prefix)
-		if exactName, ok := jmapLabels[lowerPrefix]; ok {
-			exactParts := strings.Split(exactName, "/")
-			for idx, val := range exactParts {
-				if idx >= len(parts) {
-					break
-				}
-				if parts[idx] != val {
-					parts[idx] = val
-				}
+	for n := len(parts); n > 0; n-- {
+		prefix := strings.Join(parts[:n], "/")
+		if _, ok := boxes.ids[prefix]; ok {
+			return label
+		}
+		match := ""
+		for path := range boxes.ids {
+			if !strings.EqualFold(path, prefix) {
+				continue
 			}
+			if match != "" {
+				return label
+			}
+			match = path
+		}
+		if match != "" {
+			return match + label[len(prefix):]
 		}
 	}
-	return strings.Join(parts, "/")
+	return label
 }
 
 func (c *client) inboxName() string {
@@ -814,4 +823,41 @@ func (c *client) Capabilities() mailclient.Capabilities {
 // InboxFolder is the account's inbox, as the server names it.
 func (c *client) InboxFolder() label.Folder {
 	return label.FromServer(c.inboxName())
+}
+
+// A training run snapshots all IDs before any messages can be filed.
+func (c *client) allFolderIDs(q *email.Query) ([]jmap.ID, error) {
+	q.Limit = batchLimit
+	q.CalculateTotal = true
+	var ids []jmap.ID
+	seen := map[jmap.ID]bool{}
+	for {
+		q.Position = int64(len(ids))
+		req := &jmap.Request{}
+		req.Invoke(q)
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		page, err := queryResponseIDs(resp)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range page {
+			if seen[id] {
+				return nil, fmt.Errorf("JMAP repeated a message while listing spam")
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		var total uint64
+		for _, inv := range resp.Responses {
+			if r, ok := inv.Args.(*email.QueryResponse); ok {
+				total = r.Total
+			}
+		}
+		if len(page) == 0 || (total > 0 && uint64(len(ids)) >= total) || (total == 0 && len(page) < batchLimit) {
+			return ids, nil
+		}
+	}
 }

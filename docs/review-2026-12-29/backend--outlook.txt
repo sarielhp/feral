@@ -1,0 +1,26 @@
+package outlook
+
+import (
+	"github.com/sarielhp/feral/cfg_acc"
+	"github.com/sarielhp/feral/report"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestReviewDec29RemoteRules(t *testing.T) {
+	deleted := false
+	c := outlookTestClient(mockTransport(func(req *http.Request) *http.Response {
+		if req.Method == "DELETE" {
+			deleted = true
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"value":[{"id":"r1","displayName":"mail_cli_rule_1"}]}`))}
+	}))
+	c.rep = report.Discard()
+	c.config.Rules = []cfg_acc.Rule{{List: "list.example.org", Label: "Archive"}}
+	err := c.ExportRules()
+	if deleted {
+		t.Fatalf("only local-only rules, attempted remote delete, err=%v", err)
+	}
+}

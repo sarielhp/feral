@@ -6,12 +6,21 @@ import (
 	"time"
 
 	"github.com/sarielhp/feral/app"
+	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
+
+// exampleTimeTomorrow formats tomorrow at hour:00 the way package when reads
+// an absolute time, so a runtime prompt's example stays in the future.
+func exampleTimeTomorrow(now time.Time, hour int) string {
+	day := now.AddDate(0, 0, 1)
+	t := time.Date(day.Year(), day.Month(), day.Day(), hour, 0, 0, 0, now.Location())
+	return t.Format("2006-01-02 15:04")
+}
 
 func (m *tuiModel) topBarAccountName() string {
 	if m.Config() != nil {
@@ -81,68 +90,116 @@ func (m *tuiModel) buildTopBarInfo(account, folder, unreadStr string, unread int
 	return m.buildTopBarInfoFitted(account, folder, unreadStr, unread, 1<<30)
 }
 
-// buildTopBarInfoFitted is buildTopBarInfo cut to avail cells. The folder
-// gives up its cells first, with an ellipsis: the unread count (and the
-// tagged count, then the read-only tag) stay ahead of the folder's tail
-// instead of being cut off the end of the whole string, which lost
-// "30 unread" entirely at 60 columns and ran the folder into the help hint.
-// The read-only tag is never dropped: when the folder alone cannot make
-// room it shortens to "[RO]", and only then do the account name and the
-// folder shrink to a cell each -- cutting the whole string to avail
-// (below) takes the unread tail first, and the tag sits ahead of it, so
-// "[RO]" stays visible at every width. Dropping the tag outright, as
-// this did, lost "[READ-ONLY]" entirely at 60 columns. The one
-// exception is the conversation fallback title ("No thread -- recent
-// mail from …"): it is the whole subject of the view, so when it alone
-// overflows, the tagged count, the read-only tag and the account prefix
-// (with their separators) are dropped first and only then is the
-// address shortened -- otherwise the title collapsed to "No thread -…"
-// at 80 columns and to a bare ellipsis at 60.
-func (m *tuiModel) buildTopBarInfoFitted(account, folder, unreadStr string, unread, avail int) render.ColoredString {
-	ro := ""
+// topBarReadOnlyTag is the read-only marker for the top bar: the account's
+// tag or the folder's, or "" when the folder is writable.
+func (m *tuiModel) topBarReadOnlyTag() string {
 	if m.isAccountReadOnly() {
-		ro = " [READ-ONLY]"
-	} else if m.isCurrentFolderReadOnly() {
-		ro = " [RO-FOLDER]"
+		return " [READ-ONLY]"
 	}
-	tagged := ""
-	if m.countTagged() > 0 {
-		tagged = fmt.Sprintf(" | %d tagged", m.countTagged())
+	if m.isCurrentFolderReadOnly() {
+		return " [RO-FOLDER]"
 	}
-	unreadPart := " | " + unreadStr
-	shownStr := m.filterShownStr()
-	if shownStr != "" {
-		unreadPart = " | " + shownStr + unreadPart
+	return ""
+}
+
+// topBarTaggedForms are the ways the tagged count may be shown, widest
+// first: the full wording, a short one, and a compact "+N" marker that
+// stays ahead of the folder text when the bar is narrow.
+func topBarTaggedForms(n int) []string {
+	if n <= 0 {
+		return []string{""}
 	}
-	accText, folderText := account, folder
-	leadW := 3 + 3 // the " · " before the account and the " - " after it
-	fits := func() bool {
-		room := avail - (leadW + terminal.Cells(accText) + terminal.Cells(ro) +
-			terminal.Cells(unreadPart) + terminal.Cells(tagged))
-		if room < 1 {
-			return false
-		}
-		folderText = terminal.Truncate(folder, room)
-		return true
+	return []string{
+		fmt.Sprintf(" | %d tagged", n),
+		fmt.Sprintf(" | %d tg", n),
+		fmt.Sprintf(" +%d", n),
 	}
-	total := leadW + terminal.Cells(accText) + terminal.Cells(ro) +
-		terminal.Cells(folder) + terminal.Cells(unreadPart) + terminal.Cells(tagged)
-	if total > avail && strings.HasPrefix(folder, noThreadTitlePrefix) {
-		tagged, ro, accText, leadW = "", "", "", 0
+}
+
+// topBarFit holds the parts of a top-bar info line while it is fitted into
+// the cells available: the folder and account give way to the unread,
+// tagged and read-only counts ahead of them.
+type topBarFit struct {
+	avail      int
+	folder     string
+	unreadPart string
+	leadW      int
+	acc        string
+	ro         string
+	tagged     string
+}
+
+func (f *topBarFit) fixedW() int {
+	return f.leadW + terminal.Cells(f.acc) + terminal.Cells(f.ro) +
+		terminal.Cells(f.unreadPart) + terminal.Cells(f.tagged)
+}
+
+func (f *topBarFit) fits() (string, bool) {
+	room := f.avail - f.fixedW()
+	if room < 1 {
+		return "", false
 	}
-	if total > avail && !fits() {
-		tagged = ""
-		if !fits() {
-			ro = shortReadOnlyTag(ro)
-			if !fits() {
-				folderText = terminal.Truncate(folder, 1)
-				room := avail - (leadW + terminal.Cells(accText) + terminal.Cells(ro) +
-					terminal.Cells(unreadPart) + terminal.Cells(folderText))
-				accText = terminal.Truncate(accText, max(0, room))
+	return terminal.Truncate(f.folder, room), true
+}
+
+// fitTopBarFolder picks the widest tagged form and read-only tag that leave
+// the folder at least one cell, shortening the read-only tag before cutting
+// the folder down to a cell and the account name.
+func fitTopBarFolder(f *topBarFit, forms []string) string {
+	for _, ro := range []string{f.ro, shortReadOnlyTag(f.ro)} {
+		f.ro = ro
+		for _, cand := range forms {
+			f.tagged = cand
+			if folderText, ok := f.fits(); ok {
+				return folderText
 			}
 		}
 	}
-	info := topBarLead(accText, ro, leadW)
+	f.ro = shortReadOnlyTag(f.ro)
+	f.tagged = forms[len(forms)-1]
+	folderText := terminal.Truncate(f.folder, 1)
+	room := f.avail - (f.leadW + terminal.Cells(f.ro) + terminal.Cells(f.unreadPart) +
+		terminal.Cells(f.tagged) + terminal.Cells(folderText))
+	f.acc = terminal.Truncate(f.acc, max(0, room))
+	return folderText
+}
+
+// buildTopBarInfoFitted is buildTopBarInfo cut to avail cells. The folder
+// gives up its cells first, with an ellipsis: the unread count, the tagged
+// count and the read-only tag stay ahead of the folder's tail instead of
+// being cut off the end of the whole string, which lost "30 unread"
+// entirely at 60 columns and ran the folder into the help hint. The tagged
+// count shortens ("N tagged" -> "N tg" -> "+N") rather than vanishing, and
+// the read-only tag shortens to "[RO]" before the account name and folder
+// shrink to a cell each. The one exception is the conversation fallback
+// title ("No thread -- recent mail from …"): it is the whole subject of the
+// view, so when it alone overflows, the tagged count, the read-only tag and
+// the account prefix (with their separators) are dropped first and only
+// then is the address shortened -- otherwise the title collapsed to
+// "No thread -…" at 80 columns and to a bare ellipsis at 60.
+func (m *tuiModel) buildTopBarInfoFitted(account, folder, unreadStr string, unread, avail int) render.ColoredString {
+	ro := m.topBarReadOnlyTag()
+	shownStr := m.filterShownStr()
+	unreadPart := " | " + unreadStr
+	if shownStr != "" {
+		unreadPart = " | " + shownStr + unreadPart
+	}
+	fit := topBarFit{avail: avail, folder: folder, unreadPart: unreadPart,
+		leadW: 3 + 3, acc: account, ro: ro}
+	forms := topBarTaggedForms(m.countTagged())
+	fit.tagged = forms[0]
+	folderText := folder
+	total := fit.leadW + terminal.Cells(account) + terminal.Cells(ro) +
+		terminal.Cells(folder) + terminal.Cells(unreadPart) + terminal.Cells(fit.tagged)
+	if total > avail && strings.HasPrefix(folder, noThreadTitlePrefix) {
+		fit.ro, fit.acc, fit.leadW = "", "", 0
+		forms = []string{""}
+		fit.tagged = ""
+	}
+	if total > avail {
+		folderText = fitTopBarFolder(&fit, forms)
+	}
+	info := topBarLead(fit.acc, fit.ro, fit.leadW)
 	info = joinCol(info, render.Plain(folderText).WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
 	if shownStr != "" {
 		info = joinCol(info, render.Plain(" | ").WithFg(render.ColorFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
@@ -154,8 +211,8 @@ func (m *tuiModel) buildTopBarInfoFitted(account, folder, unreadStr string, unre
 		unreadFg = render.ColorHighlightFg
 	}
 	info = joinCol(info, render.Plain(unreadStr).WithFg(unreadFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
-	if tagged != "" {
-		info = joinCol(info, render.Plain(tagged).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
+	if fit.tagged != "" {
+		info = joinCol(info, render.Plain(fit.tagged).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
 	}
 	if info.Width() > avail {
 		info = info.TruncateTo(max(0, avail))
@@ -164,14 +221,6 @@ func (m *tuiModel) buildTopBarInfoFitted(account, folder, unreadStr string, unre
 		info = joinCol(info, render.Plain(fmt.Sprintf(" | Screener: %d", n)).WithFg(render.ColorHighlightFg).WithBg(render.ColorTopBg)).WithBgAll(render.ColorTopBg)
 	}
 	return info
-}
-
-func (m *tuiModel) renderTopBarPrompt(leftStr, rightStr string, leftW, rightW int, topBgStyle lipgloss.Style) string {
-	boxText, boxStyle, ok := m.topBarPromptBox()
-	if !ok {
-		return ""
-	}
-	return m.renderPromptBox(topBarFrame{leftStr, rightStr, leftW, rightW, topBgStyle}, boxText, boxStyle)
 }
 
 // topBarFrame is the fixed context a top-bar prompt box is drawn into: the
@@ -185,11 +234,20 @@ type topBarFrame struct {
 	topBgStyle lipgloss.Style
 }
 
-// topBarPromptBox returns the text and style of whichever top-bar prompt is
-// open, or ok=false when none is. The tagged-set menu and the ;a move
+// topBarPrompt is one active top-bar prompt: its fixed label, the typed
+// input with its cursor glyph, and the box style. The label stays put while
+// the input scrolls left so its tail and cursor are always visible.
+type topBarPrompt struct {
+	label string
+	input string
+	style lipgloss.Style
+}
+
+// topBarPrompt returns the label and typed input of whichever top-bar prompt
+// is open, or ok=false when none is. The tagged-set menu and the ;a move
 // prompt are not here: they are drawn on the bottom line (tui_bottom_line.go),
 // where the whole line is theirs.
-func (m *tuiModel) topBarPromptBox() (string, lipgloss.Style, bool) {
+func (m *tuiModel) topBarPrompt() (topBarPrompt, bool) {
 	switch {
 	case m.inSearch || m.searchQuery != "":
 		prefix := "/"
@@ -202,58 +260,108 @@ func (m *tuiModel) topBarPromptBox() (string, lipgloss.Style, bool) {
 		if m.inSearch {
 			cursor = "█"
 		}
-		return " " + prefix + m.searchQuery + cursor + " ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#cc1111")).Background(lipgloss.Color("#d8d8d8")).Bold(true), true
+		return topBarPrompt{" " + prefix, m.searchQuery + cursor,
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#cc1111")).Background(lipgloss.Color("#d8d8d8")).Bold(true)}, true
 	case m.inPipePrompt:
-		return " | " + m.pipeCommand + "█ ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#11cc11")).Background(lipgloss.Color("#222222")).Bold(true), true
+		return topBarPrompt{" Pipe to command: ", m.pipeCommand + "█",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#11cc11")).Background(lipgloss.Color("#222222")).Bold(true)}, true
 	case m.inTagPatternPrompt:
-		return " Tag Pattern: " + m.tagPatternQuery + "█ ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#222222")).Bold(true), true
+		return topBarPrompt{" Tag Pattern: ", m.tagPatternQuery + "█",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#222222")).Bold(true)}, true
 	case m.inSaveNamePrompt:
 		label := "Save as saved search: "
 		if m.saveNameKind == saveNameMbox {
 			label = "Export to mbox: "
 		}
-		return " " + label + m.saveNameQuery + "█ ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
+		return topBarPrompt{" " + label, m.saveNameQuery + "█",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true)}, true
 	case m.inSnoozePrompt:
-		return " Snooze until (+2h, tomorrow 8am, 2026-12-01 09:00): " + m.snoozeQuery + "█ ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
+		return topBarPrompt{" Snooze until (+2h, tomorrow 8am, " + exampleTimeTomorrow(snoozeNow(), 9) + "): ", m.snoozeQuery + "█",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true)}, true
 	case m.inFollowupPrompt:
-		return " Remind me if no reply by? (e.g. +3d, monday 9am): " + m.followupQuery + "█ ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
+		return topBarPrompt{" Remind me if no reply by? (e.g. +3d, monday 9am): ", m.followupQuery + "█",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true)}, true
 	case m.inReplyDraftPrompt:
-		return " Draft a reply. Instruction (one line): " + m.replyDraftQuery + "█ ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true), true
+		return topBarPrompt{" Draft a reply. Instruction (one line): ", m.replyDraftQuery + "█",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd700")).Background(lipgloss.Color("#331133")).Bold(true)}, true
 	case m.inRemoteSearch:
-		return " Remote: " + m.remoteSearchQuery + "█ ",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#00ffff")).Background(lipgloss.Color("#112233")).Bold(true), true
+		return topBarPrompt{" Remote: ", m.remoteSearchQuery + "█",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#00ffff")).Background(lipgloss.Color("#112233")).Bold(true)}, true
 	default:
-		return "", lipgloss.Style{}, false
+		return topBarPrompt{}, false
 	}
 }
 
+// topBarPromptBox is the prompt's label and input as one string with its
+// trailing space, for callers that only need the text and style.
+func (m *tuiModel) topBarPromptBox() (string, lipgloss.Style, bool) {
+	p, ok := m.topBarPrompt()
+	if !ok {
+		return "", lipgloss.Style{}, false
+	}
+	return p.label + p.input + " ", p.style, true
+}
+
+// topBarPromptCells is the full width of a prompt's text with its trailing
+// space.
+func topBarPromptCells(p topBarPrompt) int {
+	return terminal.Cells(p.label) + terminal.Cells(p.input) + 1
+}
+
 // renderPromptBox centres a prompt box between the top bar's left and right
-// segments, truncating the text to the space the frame leaves.
-func (m *tuiModel) renderPromptBox(f topBarFrame, boxText string, style lipgloss.Style) string {
-	boxText = truncateBoxText(boxText, max(6, m.width-f.leftW-f.rightW-4))
+// segments. The label is kept and the input scrolls left so its tail and
+// cursor stay visible; when the bar is too narrow the input gives way before
+// the label does.
+func (m *tuiModel) renderPromptBox(f topBarFrame, p topBarPrompt) string {
+	available := max(1, m.width-f.leftW-f.rightW)
+	boxText := fitPromptBoxText(p.label, p.input, max(1, available-4))
 	boxW := terminal.Cells(boxText)
 
 	remaining := max(0, m.width-f.leftW-f.rightW-boxW)
-	leftPad := 1
+	leftPad := 0
 	if remaining >= 2 {
 		leftPad = 2
+	} else if remaining == 1 {
+		leftPad = 1
 	}
 	rightPad := max(0, remaining-leftPad)
 
 	var sb strings.Builder
 	sb.WriteString(f.leftStr)
 	sb.WriteString(f.topBgStyle.Render(strings.Repeat(" ", leftPad)))
-	sb.WriteString(style.Render(boxText))
+	sb.WriteString(p.style.Render(boxText))
 	sb.WriteString(f.topBgStyle.Render(strings.Repeat(" ", rightPad)))
 	sb.WriteString(f.rightStr)
 	return sb.String()
+}
+
+// fitPromptBoxText fits a label and input (with its cursor) into maxW cells,
+// keeping the label and the end of the input visible. The input scrolls left
+// with an ellipsis, as the move prompt does; when even the label does not fit,
+// the whole prompt scrolls left so the cursor still stays on the line.
+func fitPromptBoxText(label, input string, maxW int) string {
+	if maxW < 1 {
+		return ""
+	}
+	full := label + input + " "
+	if terminal.Cells(full) <= maxW {
+		return full
+	}
+	labelW := terminal.Cells(label)
+	if labelW+2 > maxW {
+		return terminal.TruncateLeft(full, maxW)
+	}
+	room := maxW - labelW - 1
+	var visible string
+	switch {
+	case terminal.Cells(input) <= room:
+		visible = input
+	case room == 1:
+		_, visible = terminal.CutLeft(input, 1)
+	default:
+		visible = terminal.TruncateLeft(input, room)
+	}
+	return label + visible + " "
 }
 
 // truncateBoxText shortens text to maxW cells, ending it with an ellipsis and
@@ -294,6 +402,7 @@ func renderTopBar(m *tuiModel) string {
 	// A top bar wider than the screen would wrap. Fit the info into what
 	// the menus, the hint and at least one space before the hint leave:
 	// the folder is cut with an ellipsis, the unread count stays.
+	prompt, hasPrompt := m.topBarPrompt()
 	avail := 0
 	if m.width > 0 {
 		avail = max(0, m.width-menuW-rightW-1)
@@ -301,15 +410,21 @@ func renderTopBar(m *tuiModel) string {
 		right = right.TruncateTo(0)
 		rightW = right.Width()
 	}
-	info := m.buildTopBarInfoFitted(account, folder, unreadStr, unread, avail)
+	infoAvail := avail
+	if hasPrompt && m.width > 0 {
+		room := max(0, m.width-menuW-rightW)
+		need := min(topBarPromptCells(prompt), max(1, room-4))
+		infoAvail = max(0, room-need-4)
+	}
+	info := m.buildTopBarInfoFitted(account, folder, unreadStr, unread, infoAvail)
 
 	leftW := menuW + info.Width()
 	topBgStyle := lipgloss.NewStyle().Background(lipgloss.Color(t.Get(render.ColorTopBg)))
 	leftStr := menuStr + info.Render(t)
 	rightStr := right.Render(t)
 
-	if prompt := m.renderTopBarPrompt(leftStr, rightStr, leftW, rightW, topBgStyle); prompt != "" {
-		return prompt
+	if hasPrompt {
+		return m.renderPromptBox(topBarFrame{leftStr, rightStr, leftW, rightW, topBgStyle}, prompt)
 	}
 
 	spacesNeeded := max(0, m.width-leftW-rightW)
@@ -324,6 +439,15 @@ func joinCol(cols ...render.ColoredString) render.ColoredString {
 	return render.ColoredString{Segments: all}
 }
 
+// emailRowNumber is the number drawn beside a row: its assigned thread
+// number when the threaded list gave it one, else its 1-based position.
+func emailRowNumber(em email.Email, pos int) int {
+	if em.ThreadIndex != 0 {
+		return em.ThreadIndex
+	}
+	return pos + 1
+}
+
 // emailRows renders the index rows for emails[start:end] at the given
 // width, in the current list view resolved once for the whole listing.
 // It is the shared body of the full index and the split-view index pane.
@@ -332,13 +456,10 @@ func (m *tuiModel) emailRows(start, end, width int) []string {
 	t := m.theme.Theme()
 	rows := make([]string, 0, end-start)
 	for i := start; i < end; i++ {
-		idxVal := m.emails[i].ThreadIndex
-		if idxVal == 0 {
-			idxVal = i + 1
-		}
-		ghosted := m.isPending(m.emails[i].ID)
+		idxVal := emailRowNumber(m.emails[i], i)
+		ghosted := m.isPending(m.rowKey(m.emails[i]))
 		row := view.Row(m.emails[i], width, idxVal, render.RowStyle{
-			Highlight: i == m.eIdx, Ghosted: ghosted, Tagged: m.isTagged(m.emails[i].ID),
+			Highlight: i == m.eIdx, Ghosted: ghosted, Tagged: m.isTagged(m.rowKey(m.emails[i])),
 		})
 		rows = append(rows, indexZone(i, row.Render(t)))
 	}
@@ -418,10 +539,13 @@ func renderHelpFrame(content, borderColor string, helpBg lipgloss.Color) string 
 // underlying screen relies on.
 func renderDimmedOverlay(width, height int, base, content string) string {
 	contentLines := strings.Split(content, "\n")
-	contentHeight := len(contentLines)
-	if contentHeight > height {
+	if height <= 0 {
 		return content
 	}
+	if len(contentLines) > height {
+		contentLines = cropDialogLines(contentLines, height)
+	}
+	contentHeight := len(contentLines)
 
 	baseLines := dimmedBaseLines(width, height, base)
 	topPad := (height - contentHeight) / 2
@@ -435,6 +559,20 @@ func renderDimmedOverlay(width, height int, base, content string) string {
 		baseLines[topPad+i] = spliceDialogRow(baseLines[topPad+i], l, left, boxWidth)
 	}
 	return strings.Join(baseLines, "\n")
+}
+
+// cropDialogLines cuts a dialog taller than the terminal down to height
+// rows, keeping its top border and title and its closing rows (the hint row
+// and bottom border), and dropping body rows from the middle.
+func cropDialogLines(lines []string, height int) []string {
+	head := min(3, height)
+	tail := height - head
+	out := make([]string, 0, height)
+	out = append(out, lines[:head]...)
+	if tail > 0 {
+		out = append(out, lines[len(lines)-tail:]...)
+	}
+	return out
 }
 
 // spliceDialogRow places one dialog line over a dimmed base row at column
@@ -472,38 +610,39 @@ func dimmedBaseLines(width, height int, base string) []string {
 	return lines
 }
 
+// renderErrorBanner draws the one row bannerLines counts: text is made safe
+// for one line and cut to the width before styling, so a long error ends in
+// an ellipsis instead of wrapping and pushing the layout off the screen.
 func renderErrorBanner(m *tuiModel) string {
 	if m.err == nil {
 		return ""
 	}
-	if text, ok := readOnlyWouldTextOf(m.err); ok {
-		// A simulated action reached the error banner (a handler that
-		// could not turn it into a notice): it is not an error, and
-		// retrying it in read-only would only refuse again.
-		if m.width > 0 {
-			text = terminal.Truncate(text, m.width)
+	text, bg := "", "#d32f2f"
+	if would, ok := readOnlyWouldTextOf(m.err); ok {
+		text = would
+		bg = "#2e7d32"
+	} else {
+		text = fmt.Sprintf("⚠️ Error: %v | Press %s to retry, Esc to dismiss", m.err, m.keyHint(groupList, "refresh"))
+		if isAuthError(m.err) {
+			// The error itself says to run `account login` from a terminal, which
+			// is right for the CLI; here 'L' does exactly that in place, showing
+			// the sign-in link and code. Say so, or nobody finds the key.
+			text = fmt.Sprintf("🔑 %s needs to sign in again | Press L to sign in now (shows the link and code), Esc to dismiss",
+				m.currentAccountLabel())
 		}
-		return lipgloss.NewStyle().
-			Width(m.width).
-			Foreground(lipgloss.Color("#ffffff")).
-			Background(lipgloss.Color("#2e7d32")).
-			Bold(true).
-			Render(text)
 	}
-	errStr := fmt.Sprintf("⚠️ Error: %v | Press %s to retry, Esc to dismiss", m.err, m.keyHint(groupList, "refresh"))
-	if isAuthError(m.err) {
-		// The error itself says to run `account login` from a terminal, which
-		// is right for the CLI; here 'L' does exactly that in place, showing
-		// the sign-in link and code. Say so, or nobody finds the key.
-		errStr = fmt.Sprintf("🔑 %s needs to sign in again | Press L to sign in now (shows the link and code), Esc to dismiss",
-			m.currentAccountLabel())
+	text = email.SanitizeLine(text)
+	if m.width > 0 {
+		text = terminal.Truncate(text, m.width)
 	}
 	return lipgloss.NewStyle().
 		Width(m.width).
+		MaxWidth(m.width).
+		MaxHeight(1).
 		Foreground(lipgloss.Color("#ffffff")).
-		Background(lipgloss.Color("#d32f2f")).
+		Background(lipgloss.Color(bg)).
 		Bold(true).
-		Render(errStr)
+		Render(text)
 }
 
 func renderUndoSpamBanner(m *tuiModel) string {
@@ -523,10 +662,17 @@ func renderUndoSpamBanner(m *tuiModel) string {
 
 func renderDiag(m *tuiModel) string {
 	logs := app.GetDiagLogs()
-	content := strings.Join(logs, "\n")
+	width := max(1, m.width)
+	lines := make([]string, len(logs))
+	for i, line := range logs {
+		lines[i] = terminal.Truncate(line, width)
+	}
+	content := strings.Join(lines, "\n")
 
+	barText := fitHints(m.width, " | ", []string{"Diagnostics Panel", "Ctrl+D: Close", "j/k: Scroll", "End: Bottom"})
+	barRows := strings.Count(barText, "\n") + 1
 	m.diagVp.Width = max(20, m.width)
-	m.diagVp.Height = max(5, m.height-1)
+	m.diagVp.Height = max(1, m.height-barRows-m.errorBannerRows())
 	if content != m.diagLastContent {
 		m.diagVp.SetContent(content)
 		m.diagVp.GotoBottom()
@@ -541,8 +687,9 @@ func renderDiag(m *tuiModel) string {
 
 	bar := lipgloss.NewStyle().
 		Width(m.width).
+		MaxWidth(m.width).
 		Foreground(lipgloss.Color(m.theme.Theme().Get(render.ColorHighlightFg))).
-		Render(" Diagnostics Panel | Ctrl+D: Close | j/k: Scroll | End: Bottom")
+		Render(barText)
 
 	return lipgloss.JoinVertical(lipgloss.Bottom, panel, bar)
 }
@@ -588,10 +735,8 @@ func renderAttachmentDrawer(m *tuiModel) string {
 	}
 
 	statusText := " F1: help  |  Enter/v: preview  |  o: open  |  s: quick save"
-	if m.saveStatus != "" {
-		if time.Since(m.saveStatusTime) < 4*time.Second {
-			statusText = " Status: " + m.saveStatus
-		}
+	if m.saveStatusFresh() {
+		statusText = " Status: " + m.saveStatus
 	}
 
 	// One row, cut rather than wrapped: wrapping pushed the drawer a row down.

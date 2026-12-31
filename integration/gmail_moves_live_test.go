@@ -18,7 +18,8 @@ import (
 // These tests check what snooze and the TUI's undo do on a real Gmail
 // account. Unlike the rest of the mutation suite they reach past run-named
 // folders, because what they test lives there: a woken message goes to INBOX,
-// a spam mark to SPAM, an archive out of INBOX, and snooze uses the account's
+// a spam mark to SPAM, an archive out of INBOX, a draft to DRAFT and TRASH, and
+// snooze uses the account's
 // Snoozed label (created if missing, removed again only if this test created
 // it). They run under the same guards -- FERAL_LIVE_MUTATE, an explicitly
 // named account, account_type "test" -- and each permanently deletes the
@@ -192,4 +193,45 @@ func TestMutationGmailUndoArchive(t *testing.T) {
 		t.Fatalf("moving back from %s, as undo does: %v", archive, err)
 	}
 	requireIn(t, client, subject, inbox.String())
+}
+
+// TestMutationGmailDraftUploadAndRetire does to a server draft what compose
+// does: uploads a copy to the resolved Drafts folder, then retires it to the
+// trash. Gmail names the label DRAFT -- it refuses to create DRAFTS -- and
+// lets no edit add DRAFT to a message or take it off, so both steps depend on
+// how the backend names and moves it.
+func TestMutationGmailDraftUploadAndRetire(t *testing.T) {
+	client, _ := gmailMutationClient(t)
+	drafts, err := organize.ResolveDraftsTarget(client)
+	if err != nil {
+		t.Fatalf("resolving the drafts folder: %v", err)
+	}
+	trash, err := organize.ResolveTrashTarget(client)
+	if err != nil {
+		t.Fatalf("resolving the trash: %v", err)
+	}
+	subject := runFolder("draft")
+	raw := []byte("From: probe@feral-test.example\r\nTo: probe@feral-test.example\r\nSubject: " + subject +
+		"\r\nMessage-ID: <" + subject + "@feral-test.example>\r\n\r\nA draft.\r\n")
+
+	id, err := client.UploadRawEmail(raw, drafts)
+	if err != nil {
+		t.Fatalf("uploading a draft to %s: %v", drafts, err)
+	}
+	t.Cleanup(func() {
+		if err := client.DeleteMessages([]email.ID{id}, drafts); err != nil {
+			t.Logf("could not delete test draft %s: %v", id, err)
+		}
+	})
+	requireIn(t, client, subject, drafts.String())
+
+	if err := client.MoveEmail([]email.ID{id}, drafts, trash); err != nil {
+		t.Fatalf("retiring the draft to %s: %v", trash, err)
+	}
+	requireIn(t, client, subject, trash.String(), drafts.String())
+
+	if err := client.MoveEmail([]email.ID{id}, trash, drafts); err != nil {
+		t.Fatalf("moving the draft back, as undo does: %v", err)
+	}
+	requireIn(t, client, subject, drafts.String(), trash.String())
 }

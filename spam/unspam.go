@@ -2,6 +2,7 @@ package spam
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/cachedir"
@@ -16,54 +17,38 @@ import (
 	"mime"
 	"net/mail"
 	"os"
-	"strconv"
-	"strings"
 )
 
-func parseSpamicity(output string) float32 {
-	if idx := strings.Index(output, "spamicity="); idx != -1 {
-		sub := output[idx+10:]
-		if endIdx := strings.IndexAny(sub, ", \r\n"); endIdx != -1 {
-			sub = sub[:endIdx]
-		}
-		if val, errParse := strconv.ParseFloat(strings.TrimSpace(sub), 64); errParse == nil {
-			return float32(val)
-		}
+// wasSpamTrained reports whether either spam training ledger records msgID.
+// A damaged ledger is treated as not recording it: the unspam itself is the
+// user's decision and must still go through.
+func wasSpamTrained(configDir string, downloadDir cachedir.Account, msgID email.ID) bool {
+	if train.OpenOrEmpty(train.MessageIDPath(configDir)).Has(string(msgID)) {
+		return true
 	}
-	return 0.0
+	return train.OpenOrEmpty(train.SpamUIDPath(downloadDir)).Has(string(msgID))
 }
 
-func trainHamUntilMarked(rep report.Reporter, emailBytes []byte, msgID email.ID, config *cfg_g.Config) (float32, error) {
-	var score float32
-	for i := 0; i < 15; i++ {
-		curScore, isSpam, _ := CheckSpamScore(emailBytes)
-		score = curScore
-		if !config.Quiet {
-			rep.Infof("    Bogofilter score: %f\n", score)
-		}
-
-		if !isSpam {
-			if !config.Quiet {
-				rep.Successf("    Message %s is now classified as Ham locally (score: %f).\n", msgID, score)
-			}
-			return score, nil
-		}
-
-		if !config.Quiet {
-			rep.Infof("    Training message %s as Ham (attempt %d/15, current score: %f)...\n", msgID, i+1, score)
-		}
-		if err := TrainHam(emailBytes); err != nil {
-			return score, fmt.Errorf("bogofilter training failed: %w", err)
-		}
+// trainHamOnce trains emailBytes as ham once. When the message was recorded
+// as spam-trained it unregisters that spam training in the same bogofilter
+// call (-Sn); otherwise it only registers ham (-n). Training is best-effort:
+// the user's unspam decision always stands.
+func trainHamOnce(rep report.Reporter, emailBytes []byte, msgID email.ID, config *cfg_g.Config, spamTrained bool) {
+	if cfg_g.LocalWritesForbidden() {
+		rep.Warnf("Bogofilter ham training skipped for %s: %v\n", msgID, cfg_g.ErrLocalWriteForbidden)
+		return
 	}
-
-	curScore, isSpam, _ := CheckSpamScore(emailBytes)
-	score = curScore
-	if !isSpam {
-		return score, nil
+	flag := "-n"
+	if spamTrained {
+		flag = "-Sn"
 	}
-
-	return score, fmt.Errorf("message %s is still not classified as Ham locally after training (score: %f)", msgID, score)
+	if err := trainBogofilter(emailBytes, flag, "ham"); err != nil {
+		rep.Warnf("Bogofilter ham training failed for %s: %v\n", msgID, err)
+		return
+	}
+	if !config.Quiet {
+		rep.Successf("Learned message %s as ham locally.\n", msgID)
+	}
 }
 
 // clearTrainedDBs forgets a message across all three training records, so the
@@ -128,11 +113,8 @@ func UnspamByID(rep report.Reporter, client interface {
 		rep.Infof("Training message %s (%q) as ham locally...\n", targetID, subject)
 	}
 
-	_, err = trainHamUntilMarked(rep, emailBytes, msgID, config)
-	if err != nil {
-		return err
-	}
-
+	spamTrained := wasSpamTrained(config.ConfigDir, client.Config().AccountCache, msgID)
+	trainHamOnce(rep, emailBytes, msgID, config, spamTrained)
 	clearTrainedDBs(rep, client.Config().AccountCache, config.ConfigDir, msgID, config.Quiet)
 
 	_ = msg.SetOverride(client.Config().AccountCache, msgID, msg.OverrideHam)
@@ -150,7 +132,7 @@ func UnspamByID(rep report.Reporter, client interface {
 	if err := client.MoveToInbox([]email.ID{msgID}, label.FromServer(folderName)); err != nil {
 		return fmt.Errorf("failed to move message to inbox: %w", err)
 	}
-	_ = folderindex.MoveBatch(client.Config().AccountCache, []email.ID{msgID}, folderName, client.InboxFolder().String())
+
 	if !config.Quiet {
 		rep.Successf("Successfully moved message %s to inbox.\n", targetID)
 	}
@@ -202,12 +184,8 @@ func UnspamFolder(rep report.Reporter, client interface {
 			continue
 		}
 
-		_, err = trainHamUntilMarked(rep, emailBytes, id, config)
-		if err != nil {
-			rep.Warnf("Bogofilter training failed for ID %s: %v\n", id, err)
-			continue
-		}
-
+		spamTrained := wasSpamTrained(config.ConfigDir, client.Config().AccountCache, id)
+		trainHamOnce(rep, emailBytes, id, config, spamTrained)
 		clearTrainedDBs(rep, client.Config().AccountCache, config.ConfigDir, id, config.Quiet)
 		_ = msg.SetOverride(client.Config().AccountCache, id, msg.OverrideHam)
 		successIDs = append(successIDs, id)
@@ -223,7 +201,7 @@ func UnspamFolder(rep report.Reporter, client interface {
 		if err := client.MoveToInbox(successIDs, folder); err != nil {
 			return fmt.Errorf("failed to move messages to inbox: %w", err)
 		}
-		_ = folderindex.MoveBatch(client.Config().AccountCache, successIDs, folderName, client.InboxFolder().String())
+
 		rep.Successf("Successfully moved %d email(s) to inbox.\n", len(successIDs))
 	} else {
 		rep.Warnf("No emails successfully trained as ham.\n")
@@ -232,8 +210,8 @@ func UnspamFolder(rep report.Reporter, client interface {
 	return nil
 }
 
-// ResetLearning drops every message's scan evidence and deletes the three
-// training ledgers, leaving the user's overrides intact. It is the "start over"
+// ResetLearning drops every message's scan evidence and the account's training
+// records, leaving the user's overrides intact. It is the "start over"
 // path for a filter whose scores have been poisoned.
 func ResetLearning(rep report.Reporter, config *cfg_g.Config) error {
 	downloadDir := config.AccountCache
@@ -247,8 +225,10 @@ func ResetLearning(rep report.Reporter, config *cfg_g.Config) error {
 		return fmt.Errorf("failed to reset classifications: %w", err)
 	}
 
+	if err := forgetTrained(downloadDir, configDir); err != nil {
+		return err
+	}
 	for _, path := range []string{
-		train.MessageIDPath(configDir),
 		train.SpamUIDPath(downloadDir),
 		train.HamPath(downloadDir),
 	} {
@@ -263,5 +243,40 @@ func ResetLearning(rep report.Reporter, config *cfg_g.Config) error {
 		rep.Successf("Successfully reset all cache scores and local training data.\n")
 	}
 
+	return nil
+}
+
+// forgetTrained takes the account's messages off the ledger every account
+// shares. Deleting the ledger, as a reset used to, made the other accounts
+// teach the filter all their spam a second time.
+func forgetTrained(account cachedir.Account, configDir string) error {
+	var ids []string
+	msg.ForEachID(account, func(id email.ID) bool {
+		ids = append(ids, string(id))
+		return false
+	})
+	ids = append(ids, train.OpenOrEmpty(train.SpamUIDPath(account)).IDs()...)
+	// A message marked as spam leaves the cache but stays listed in the spam
+	// folder, which is where learning again would look for it.
+	folders, err := folderindex.Folders(account)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("listing the account's folders: %w", err)
+	}
+	for _, folder := range folders {
+		listed, listErr := folderindex.IDs(account, folder)
+		if listErr != nil && !errors.Is(listErr, os.ErrNotExist) {
+			return fmt.Errorf("listing %s: %w", folder, listErr)
+		}
+		for _, id := range listed {
+			ids = append(ids, string(id))
+		}
+	}
+	ledger, err := train.Open(train.MessageIDPath(configDir))
+	if err != nil {
+		return err
+	}
+	if _, err := ledger.RemoveAll(ids); err != nil {
+		return fmt.Errorf("forgetting the account's trained messages: %w", err)
+	}
 	return nil
 }

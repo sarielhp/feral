@@ -92,20 +92,31 @@ func TestHistory_NotFromAnOverlay(t *testing.T) {
 	}
 }
 
-// An Esc burst that runs past the last view opens the quit dialog but does
-// not confirm it; another key keeps the program running, and q quits.
+// Esc past the last view opens the quit dialog; Esc and Enter stay, an
+// unrelated key leaves the dialog open, and y and q quit.
 func TestQuitDialog_BurstAndKeys(t *testing.T) {
 	m := aliasModel(t)
 	m.mode = modeIndex
 	m.Update(escKey)
-	m.Update(escKey) // same burst: inside the grace
-	if m.done || !m.quitConfirmOpen {
-		t.Fatalf("burst: done=%v dialog=%v", m.done, m.quitConfirmOpen)
-	}
-	press(m, "j")
+	m.Update(escKey) // Esc in the dialog is no: the program stays
 	if m.done || m.quitConfirmOpen {
-		t.Fatalf("other key: done=%v dialog=%v", m.done, m.quitConfirmOpen)
+		t.Fatalf("esc in the dialog: done=%v dialog=%v", m.done, m.quitConfirmOpen)
 	}
+	m.Update(escKey)
+	press(m, "j")
+	if m.done || !m.quitConfirmOpen {
+		t.Fatalf("other key: done=%v dialog=%v, want it ignored and open", m.done, m.quitConfirmOpen)
+	}
+	press(m, "enter")
+	if m.done || m.quitConfirmOpen {
+		t.Fatalf("enter: done=%v dialog=%v, want it cancelled", m.done, m.quitConfirmOpen)
+	}
+	m.Update(escKey)
+	if _, cmd := m.Update(key("y")); !m.done || cmd == nil {
+		t.Fatal("y in the dialog did not quit")
+	}
+	m = aliasModel(t)
+	m.mode = modeIndex
 	m.Update(escKey)
 	if _, cmd := m.Update(key("q")); !m.done || cmd == nil {
 		t.Fatal("q in the dialog did not quit")
@@ -159,7 +170,10 @@ func TestHistory_BackToAFolder(t *testing.T) {
 	if m.currentF != "INBOX" || m.mode != modeIndex {
 		t.Fatalf("back to the folder: %q mode %v", m.currentF, m.mode)
 	}
-	m.enterFolder("Work")
+	_, cmd := m.enterFolder("Work")
+	if cmd != nil {
+		m.Update(cmd())
+	}
 	m.Update(escKey)
 	if m.currentF != "INBOX" {
 		t.Fatalf("Esc after the tree's move: %q", m.currentF)

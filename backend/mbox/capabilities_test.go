@@ -17,7 +17,7 @@ func TestMboxCapabilities(t *testing.T) {
 		&cfg_g.Config{AccountCache: cachedir.At(t.TempDir())}, filepath.Join(t.TempDir(), "spool"))
 	want := mailclient.Capabilities{SingleFolder: true, RemoveByDelete: true}
 	if got := c.Capabilities(); got.SingleFolder != want.SingleFolder || got.RemoveByDelete != want.RemoveByDelete ||
-		got.FoldersHaveRoles || got.IDsChangeOnMove || got.WellKnownFolders != (mailclient.WellKnownFolders{}) {
+		got.FoldersHaveRoles || got.IDsChangeOnMove {
 		t.Errorf("Capabilities() = %+v, want %+v", got, want)
 	}
 }

@@ -43,7 +43,12 @@ func (e *PartialMoveError) Error() string {
 	if len(e.Failed) == 1 {
 		return fmt.Sprintf("%v (1 message not %s: %s)", e.Err, what, e.Failed[0])
 	}
-	return fmt.Sprintf("%v (%d messages not %s: %s)", e.Err, len(e.Failed), what, strings.Join(email.IDStrings(e.Failed), ", "))
+	const named = 10 // a failed Gmail batch can hold a thousand
+	names := strings.Join(email.IDStrings(e.Failed[:min(named, len(e.Failed))]), ", ")
+	if more := len(e.Failed) - named; more > 0 {
+		names += fmt.Sprintf(" and %d more", more)
+	}
+	return fmt.Sprintf("%v (%d messages not %s: %s)", e.Err, len(e.Failed), what, names)
 }
 
 func (e *PartialMoveError) Unwrap() error { return e.Err }

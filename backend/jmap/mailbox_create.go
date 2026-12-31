@@ -80,8 +80,11 @@ func (c *client) recheckMailboxExists(currentPath string) (jmap.ID, bool, error)
 	if err := c.loadMailboxes(); err != nil {
 		return "", false, err
 	}
-	id, ok := c.findMailboxID(currentPath)
-	return id, ok, nil
+	id, err := c.findMailboxID(currentPath)
+	if mayCreate(err) {
+		return "", false, nil
+	}
+	return id, err == nil, err
 }
 
 func (c *client) attemptCreateMailbox(ctx context.Context, currentPath, localName string, parentID jmap.ID) (jmap.ID, error) {

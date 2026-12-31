@@ -3,7 +3,7 @@ package integration
 import (
 	"bytes"
 	"fmt"
-	"os"
+
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -16,18 +16,9 @@ import (
 )
 
 // cliBinaryPath resolves an executable feral binary.
-// It checks ~/bin/feral first, then builds a temporary test binary if needed.
+// Always exercise the current checkout, even when an installed binary exists.
 func cliBinaryPath(t *testing.T) string {
 	t.Helper()
-
-	home, err := os.UserHomeDir()
-	if err == nil {
-		userBin := filepath.Join(home, "bin", "feral")
-		if _, err := os.Stat(userBin); err == nil {
-			return userBin
-		}
-	}
-
 	tempDir := t.TempDir()
 	binPath := filepath.Join(tempDir, "feral")
 	cmd := exec.Command("go", "build", "-o", binPath, "..")
@@ -40,7 +31,7 @@ func cliBinaryPath(t *testing.T) string {
 func cliTestAccount(t *testing.T) string {
 	t.Helper()
 
-	if testenv.Getenv(t, mutateEnvVar) == "" {
+	if testenv.Getenv(t, mutateEnvVar) != "1" {
 		t.Skipf("CLI live tests are opt-in; set %s=1 to run them", mutateEnvVar)
 	}
 	name := testenv.Getenv(t, mutateAcctVar)
@@ -84,8 +75,10 @@ func TestCLIScanInbox(t *testing.T) {
 		t.Fatalf("feral -A %s %%Inbox failed: %v\nStderr: %s\nStdout: %s", acct, err, stderr, stdout)
 	}
 
-	if !strings.Contains(stdout, "Inbox") && !strings.Contains(stderr, "Inbox") {
-		t.Errorf("expected output to mention Inbox, got:\nStdout: %s\nStderr: %s", stdout, stderr)
+	// Gmail reports INBOX and Outlook reports Inbox. Check the scan summary
+	// so a diagnostic mentioning the inbox cannot satisfy the assertion.
+	if !strings.Contains(strings.ToLower(stdout), ":inbox (scan).") {
+		t.Errorf("expected an Inbox scan summary, got:\nStdout: %s\nStderr: %s", stdout, stderr)
 	}
 }
 

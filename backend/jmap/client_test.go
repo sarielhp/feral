@@ -212,8 +212,6 @@ func TestJMAPClient_GetMailboxID_ExactAndCaseInsensitive(t *testing.T) {
 		{"ARCHIVE", "id-archive"},
 		{"INBOX/Projects", "id-proj"},
 		{"inbox/projects", "id-proj"},
-		{"Projects", "id-proj"},
-		{"projects", "id-proj"},
 	}
 
 	for _, tc := range tests {
@@ -227,8 +225,11 @@ func TestJMAPClient_GetMailboxID_ExactAndCaseInsensitive(t *testing.T) {
 		}
 	}
 
-	if _, err := c.getMailboxID("NonExistent"); err == nil {
-		t.Errorf("expected error for NonExistent, got nil")
+	// Projects is not a folder here; INBOX/Projects is, and must be named.
+	for _, name := range []string{"NonExistent", "Projects", "projects"} {
+		if id, err := c.getMailboxID(name); err == nil {
+			t.Errorf("getMailboxID(%q) = %q, want an error", name, id)
+		}
 	}
 }
 
@@ -249,13 +250,10 @@ func TestJMAPClient_GetMailboxID_CasingCollision(t *testing.T) {
 		t.Errorf("getMailboxID(work) = %q, err: %v, want id-work-lower", id, err)
 	}
 
-	// Ambiguous casing lookup handles gracefully without error
-	id, err := c.getMailboxID("WORK")
-	if err != nil {
-		t.Fatalf("getMailboxID(WORK) unexpected error: %v", err)
-	}
-	if id != "id-work-lower" && id != "id-work-upper" {
-		t.Errorf("getMailboxID(WORK) unexpected ID: %q", id)
+	// Two folders that differ only in case, and neither named exactly: a guess
+	// could empty or delete the wrong one.
+	if id, err := c.getMailboxID("WORK"); err == nil {
+		t.Errorf("getMailboxID(WORK) = %q, want a refusal naming both", id)
 	}
 }
 

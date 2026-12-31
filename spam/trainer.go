@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +49,39 @@ func trainBogofilter(emailBytes []byte, flag, kind string) error {
 	return nil
 }
 
+// ParseBogofilterOutput reads bogofilter -v's X-Bogosity verdict token
+// (Spam, Ham or Unsure) and its spamicity score. The verdict is the header's
+// token itself, never a substring of the whole output: only "Spam" is spam;
+// "Unsure" (0.52 on an unknown token) and "Ham" are not.
+func ParseBogofilterOutput(output string) (verdict string, score float32) {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "X-Bogosity:") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, "X-Bogosity:"))
+		if comma := strings.IndexByte(rest, ','); comma >= 0 {
+			rest = rest[:comma]
+		}
+		verdict = strings.TrimSpace(rest)
+		break
+	}
+	return verdict, parseSpamicity(output)
+}
+
+func parseSpamicity(output string) float32 {
+	if idx := strings.Index(output, "spamicity="); idx != -1 {
+		sub := output[idx+10:]
+		if endIdx := strings.IndexAny(sub, ", \r\n"); endIdx != -1 {
+			sub = sub[:endIdx]
+		}
+		if val, errParse := strconv.ParseFloat(strings.TrimSpace(sub), 64); errParse == nil {
+			return float32(val)
+		}
+	}
+	return 0.0
+}
+
 // CheckSpamScore evaluates an email with Bogofilter and returns its spam score and verdict.
 func CheckSpamScore(emailBytes []byte) (float32, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), bogofilterTimeout)
@@ -71,7 +105,6 @@ func CheckSpamScore(emailBytes []byte) (float32, bool, error) {
 	}
 
 	outStr := outBuf.String()
-	score := parseSpamicity(outStr)
-	isSpam := strings.Contains(outStr, "Spam") || score >= 0.5
-	return score, isSpam, nil
+	verdict, score := ParseBogofilterOutput(outStr)
+	return score, verdict == "Spam", nil
 }

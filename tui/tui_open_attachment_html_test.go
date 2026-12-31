@@ -46,7 +46,9 @@ func TestOpenAttachmentFile_HtmlRewriteFailureDoesNotLaunch(t *testing.T) {
 	cfg.SelectedAccount = "finder"
 	m := newTuiModel(&mailclient.MockMailClient{Cfg: cfg}, "INBOX", nil)
 	att := email.Attachment{Filename: "page.html", ContentType: "text/html", Data: []byte(raw)}
-	_ = m.openAttachmentFile(att, path)
+	if err := m.openAttachmentFile(att, path); err == nil {
+		t.Fatal("expected rewrite error on read-only HTML attachment")
+	}
 
 	select {
 	case openedPath := <-opened:
@@ -57,7 +59,7 @@ func TestOpenAttachmentFile_HtmlRewriteFailureDoesNotLaunch(t *testing.T) {
 		if !strings.Contains(string(data), "Content-Security-Policy") {
 			t.Errorf("browser was handed unrewritten sender HTML (no email.ForBrowser policy): %q", data)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(50 * time.Millisecond):
 		// No browser launch: failing closed is the correct behaviour.
 	}
 }

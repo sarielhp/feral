@@ -30,13 +30,7 @@ func TestLegacyTokenFileName_UsesLegacySanitizer(t *testing.T) {
 	}
 }
 
-// TestGetTokenPath_MigratesHashedTokenForward is H4's regression for the
-// *current* (hash-suffixed) token scheme: tokenFileName's "safe" prefix
-// also shifted for an account name holding a character outside
-// [A-Za-z0-9_-], so a token saved under the old prefix before this fix
-// would otherwise look missing after it, forcing an unnecessary
-// re-authentication. GetTokenPath must find and move it forward itself.
-func TestGetTokenPath_MigratesHashedTokenForward(t *testing.T) {
+func TestGetTokenPathPreservesLegacyFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfg := &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: tmpDir}}
 	accName := "corp.com"
@@ -55,15 +49,31 @@ func TestGetTokenPath_MigratesHashedTokenForward(t *testing.T) {
 		t.Fatalf("test fixture invalid: %q sanitizes the same both ways", accName)
 	}
 
-	loaded, err := loadToken(newPath)
+	loaded, err := loadToken(oldPath)
 	if err != nil {
-		t.Fatalf("expected the old-scheme token migrated to %q: %v", newPath, err)
+		t.Fatalf("unexpected token change at %q: %v", newPath, err)
 	}
 	if loaded.AccessToken != "old-scheme-token" {
-		t.Errorf("migrated token content mismatch: got %q", loaded.AccessToken)
+		t.Errorf("legacy token changed: got %q", loaded.AccessToken)
 	}
-	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
-		t.Errorf("expected old-scheme token file removed, stat err = %v", err)
+	if _, statErr := os.Stat(newPath); !os.IsNotExist(statErr) {
+		t.Errorf("unexpected token change at %v", statErr)
+	}
+	cfg.DryRun = true
+	preview, err := newTokenSource(cfg, accName).Token()
+	if err != nil || preview.AccessToken != tok.AccessToken {
+		t.Fatalf("legacy preview failed: %v", err)
+	}
+	if files, listErr := os.ReadDir(tmpDir); listErr != nil || len(files) != 1 || files[0].Name() != filepath.Base(oldPath) {
+		t.Fatalf("preview modified files: %v, %v", files, listErr)
+	}
+	cfg.DryRun = false
+	actual, err := newTokenSource(cfg, accName).Token()
+	if err != nil || actual.AccessToken != tok.AccessToken {
+		t.Fatalf("legacy migration failed: %v", err)
+	}
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatal(err)
 	}
 }
 

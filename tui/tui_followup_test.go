@@ -55,7 +55,7 @@ func TestFollowupKeyRecordsOnSentMail(t *testing.T) {
 	m.showError, m.err = false, nil
 
 	press(m, "Q")
-	typeLine(m, "monday 9am")
+	typeLine(m, "+2d")
 	press(m, "enter")
 	if m.showError || m.inFollowupPrompt {
 		t.Fatalf("enter: error %v, prompt %v", m.err, m.inFollowupPrompt)

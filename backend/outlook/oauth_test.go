@@ -3,6 +3,7 @@ package outlook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -522,8 +523,8 @@ func TestTokenSource_MigrationFailurePropagated(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected TokenContext to fail when migration fails, got nil error")
 	}
-	if !strings.Contains(err.Error(), "failed to migrate legacy outlook token to secure storage") {
-		t.Errorf("expected migration error to be surfaced directly, got: %v", err)
+	if !strings.Contains(err.Error(), "locking Outlook token before update") || !errors.Is(err, os.ErrPermission) {
+		t.Errorf("expected migration lock failure, got: %v", err)
 	}
 }
 

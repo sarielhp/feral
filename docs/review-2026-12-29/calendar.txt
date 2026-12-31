@@ -1,0 +1,17 @@
+package calendar
+
+import (
+	"testing"
+	"time"
+)
+
+func TestReviewDec29FloatingClock(t *testing.T) {
+	t.Setenv("TZ", "America/Chicago")
+	ev, err := ParseFirstICSEvent("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:test@example.org\r\nSUMMARY:Office hours\r\nDTSTART:20260108T090000\r\nDTEND:20260108T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.EndParsed.Sub(ev.StartParsed); got != time.Hour {
+		t.Fatalf("09:00 to 10:00 lasts %v from %v to %v", got, ev.StartParsed, ev.EndParsed)
+	}
+}

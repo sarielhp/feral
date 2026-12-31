@@ -120,7 +120,12 @@ func takeDotlock(lockPath string) (string, error) {
 		}
 		if fi, statErr := os.Stat(lockPath); statErr == nil && time.Since(fi.ModTime()) > dotlockStaleAt {
 			slog.Warn("mbox: breaking a stale dotlock", slog.String("path", lockPath), slog.Time("since", fi.ModTime()))
-			_ = os.Remove(lockPath)
+			if removeErr := os.Remove(lockPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return "", fmt.Errorf("remove stale dotlock %q: %w", lockPath, removeErr)
+			}
+			if time.Now().After(deadline) {
+				return "", fmt.Errorf("timeout removing stale dotlock %q", lockPath)
+			}
 			continue
 		}
 		if time.Now().After(deadline) {

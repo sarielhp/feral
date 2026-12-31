@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -55,65 +54,98 @@ func (m *tuiModel) saveFolderInfoLinesForRule() []string {
 	return lines
 }
 
-// renderRuleForm draws the form (or, after saving, the apply prompt) as a
-// small box over the dimmed base screen. Every line is fitted to the box in
-// terminal cells, sender text and all: the box never exceeds the screen.
+// renderRuleForm draws the form (or, after saving, the shared apply dialog)
+// as a small box over the dimmed base screen. Every line is fitted to the
+// box in terminal cells, sender text and all: the box never exceeds the
+// screen. At small heights the vertical padding goes, the blank under the
+// title goes, and the note is capped to two lines with an ellipsis, so the
+// fields survive the crop.
 func renderRuleForm(m *tuiModel) string {
 	form := m.ruleForm
 	if form == nil {
 		return m.renderBaseScreen()
+	}
+	if form.applyPrompt && !form.refuseReadOnly {
+		return renderRuleApplyDialog(m, form)
 	}
 	width := min(72, max(20, m.width-4))
 	if m.width > 0 && width > m.width {
 		width = m.width
 	}
 	inner := max(1, width-6) // border + padding
-	var b strings.Builder
-	title := "MAKE A RULE FROM THIS MESSAGE"
-	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffaa00")).
-		Render(terminal.Truncate(title, inner)) + "\n\n")
-	if form.applyPrompt {
-		if form.refuseReadOnly {
-			// Not asked, because the answer is already no: only the saved,
-			// unapplied rule is shown.
-			b.WriteString(strings.Join(ruleFormPlainLines("Rule saved; not applied (read-only)", inner, lipgloss.Color("#dddddd"), false), "\n") + "\n")
-		} else {
-			b.WriteString(strings.Join(ruleFormPlainLines(form.applyLine(), inner, lipgloss.Color("#dddddd"), false), "\n") + "\n\n")
-			if form.refuseApply != "" {
-				b.WriteString(strings.Join(ruleFormPlainLines(form.refuseApply, inner, lipgloss.Color("#ff5555"), false), "\n") + "\n")
-			} else {
-				b.WriteString(strings.Join(ruleFormPlainLines("Press y to apply it now, or any other key to leave it.", inner, lipgloss.Color("#888888"), false), "\n") + "\n")
-			}
+	padV := 1
+	if m.height > 0 && m.height < 22 {
+		padV = 0
+	}
+	lines := ruleFormContentLines(form, inner, padV == 0)
+	if m.height > 0 {
+		budget := max(1, m.height-2-2*padV)
+		if len(lines) > budget {
+			lines = lines[:budget]
 		}
-	} else {
-		b.WriteString(strings.Join(ruleFormFieldLines("Match on", form.matchLabel(), form.field == ruleFieldMatch, inner), "\n") + "\n")
-		b.WriteString(strings.Join(ruleFormFieldLines("", form.textLabel(), form.field == ruleFieldText, inner), "\n") + "\n")
-		b.WriteString(strings.Join(ruleFormFieldLines("Action", form.actionLabel(), form.field == ruleFieldAction, inner), "\n") + "\n")
-		if form.action == ruleActionFolder {
-			b.WriteString(strings.Join(ruleFormFieldLines("Folder", form.folderLabel(), form.field == ruleFieldFolder, inner), "\n") + "\n")
-		}
-		if form.deferLoad {
-			b.WriteString(strings.Join(ruleFormPlainLines("Finding the archive folder…", inner, lipgloss.Color("#888888"), false), "\n") + "\n")
-		}
-		if form.err != "" {
-			b.WriteString(strings.Join(ruleFormErrorLines(form.err, inner, lipgloss.Color("#ff5555"), false), "\n") + "\n")
-		}
-		footer := "[Tab] next field  [↑/↓] change  [Ctrl+G] pick folder  [Enter] save  [Esc] cancel"
-		b.WriteString(strings.Join(ruleFormPlainLines(footer, inner, lipgloss.Color("#888888"), false), "\n") + "\n")
 	}
 	box := lipgloss.NewStyle().
 		Background(lipgloss.Color("#16162a")).
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("#ffaa00")).
-		Padding(1, 2).
+		Padding(padV, 2).
 		Width(width).
-		Render(b.String())
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), box)
+		Render(strings.Join(lines, "\n"))
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), box)
 }
 
-// applyLine is the prompt after saving: "Apply to <folder> now? (y/N)".
-func (f *ruleFormState) applyLine() string {
-	return fmt.Sprintf("Apply to %s now? (y/N)", folderDisplayName(f.savedFolder))
+// ruleFormContentLines builds the form's body: the title, the fields (always
+// kept), the deferred load or error note, and the footer. A read-only apply
+// refusal shows only the saved, unapplied line. compact drops the blank under
+// the title and caps the note to two lines.
+func ruleFormContentLines(form *ruleFormState, inner int, compact bool) []string {
+	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffaa00")).
+		Render(terminal.Truncate("MAKE A RULE FROM THIS MESSAGE", inner))
+	lines := []string{title}
+	if !compact {
+		lines = append(lines, "")
+	}
+	if form.applyPrompt {
+		return append(lines, ruleFormPlainLines("Rule saved; not applied (read-only)", inner, lipgloss.Color("#dddddd"), false)...)
+	}
+	lines = append(lines,
+		ruleFormFieldLines("Match on", form.matchLabel(), form.field == ruleFieldMatch, inner)...)
+	lines = append(lines,
+		ruleFormFieldLines("", form.textLabel(), form.field == ruleFieldText, inner)...)
+	lines = append(lines,
+		ruleFormFieldLines("Action", form.actionLabel(), form.field == ruleFieldAction, inner)...)
+	if form.action == ruleActionFolder {
+		lines = append(lines,
+			ruleFormFieldLines("Folder", form.folderLabel(), form.field == ruleFieldFolder, inner)...)
+	}
+	if form.deferLoad {
+		lines = append(lines, ruleFormPlainLines("Finding the archive folder…", inner, lipgloss.Color("#888888"), false)...)
+	}
+	if form.err != "" {
+		noteLines := 0
+		if compact {
+			noteLines = 2
+		}
+		lines = append(lines, ruleFormErrorLinesMax(form.err, inner, lipgloss.Color("#ff5555"), false, noteLines)...)
+	}
+	footer := "[Tab] next field  [↑/↓] change  [Ctrl+G] pick folder  [Enter] save  [Esc] cancel"
+	lines = append(lines, ruleFormPlainLines(footer, inner, lipgloss.Color("#888888"), false)...)
+	return lines
+}
+
+// renderRuleApplyDialog is the after-save "Apply to <folder> now?" question
+// in the shared yes/no dialog.
+func renderRuleApplyDialog(m *tuiModel, form *ruleFormState) string {
+	d := confirmDialog{
+		title:    "Apply to " + folderDisplayName(form.savedFolder) + " now?",
+		verb:     "Apply",
+		severity: confirmWarning,
+	}
+	if form.refuseApply != "" {
+		d.body = []confirmBodyLine{{text: form.refuseApply}}
+	}
+	box := d.render(m.width, m.height)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), box)
 }
 
 // matchLabel is the match selector's value: "sender", "subject" or "list".
@@ -170,16 +202,19 @@ func (f *ruleFormState) folderLabel() string {
 // up. An empty label (the match text) draws no colon of its own.
 func ruleFormFieldLines(label, value string, focused bool, inner int) []string {
 	const labelW = 10
+	// The focus mark sits in the prefix column, so every field's label lines
+	// up in the same column whether focused or not.
 	prefix := "  "
 	if focused {
-		prefix = " "
+		prefix = "▸ "
 	}
 	keyText := ""
 	if label != "" {
 		keyText = label + ":"
 	}
 	key := terminal.Pad(keyText, labelW)
-	avail := max(1, inner-len(prefix)-labelW)
+	prefixW := terminal.Cells(prefix)
+	avail := max(1, inner-prefixW-labelW)
 	if focused {
 		avail-- // room for the cursor mark at the value's end
 	}
@@ -197,35 +232,47 @@ func ruleFormFieldLines(label, value string, focused bool, inner int) []string {
 		if i == 0 {
 			lines = append(lines, prefix+key+style.Render(text))
 		} else {
-			lines = append(lines, strings.Repeat(" ", len(prefix)+labelW)+style.Render(text))
+			lines = append(lines, strings.Repeat(" ", prefixW+labelW)+style.Render(text))
 		}
 	}
 	return lines
 }
 
-// ruleFormErrorLines draws the form's error, which names what failed
+// ruleFormErrorLinesMax draws the form's error, which names what failed
 // before its first ": " ("archive folder: archive target folder not
 // found on server (neither Archive nor All Mail exists here)").
 // Continuation lines indent under the value's first column, as a
 // field's do in ruleFormFieldLines, instead of flush under the label.
 // An error with no short label before a colon is plain text, as before.
-func ruleFormErrorLines(s string, inner int, color lipgloss.Color, bold bool) []string {
+// maxLines > 0 caps the drawn lines to that count, ending the last with an
+// ellipsis.
+func ruleFormErrorLinesMax(s string, inner int, color lipgloss.Color, bold bool, maxLines int) []string {
 	label, value, ok := strings.Cut(s, ": ")
 	if !ok || label == "" || terminal.Cells(label) > 24 {
-		return ruleFormPlainLines(s, inner, color, bold)
+		return ruleFormPlainLinesMax(s, inner, color, bold, maxLines)
 	}
 	head := "  " + label + ": "
 	room := inner - terminal.Cells(head)
 	if room < 12 {
-		return ruleFormPlainLines(s, inner, color, bold)
+		return ruleFormPlainLinesMax(s, inner, color, bold, maxLines)
 	}
 	style := lipgloss.NewStyle().Foreground(color)
 	if bold {
 		style = style.Bold(true)
 	}
 	indent := strings.Repeat(" ", terminal.Cells(head))
-	var lines []string
-	for i, part := range wrapRuleText(value, room) {
+	parts := wrapRuleText(value, room)
+	if maxLines > 0 && len(parts) > maxLines {
+		parts = parts[:maxLines]
+		prefix := indent
+		if maxLines == 1 {
+			prefix = head
+		}
+		avail := max(1, inner-terminal.Cells(prefix))
+		parts[maxLines-1] = terminal.Truncate(parts[maxLines-1]+terminal.Ellipsis, avail)
+	}
+	lines := make([]string, 0, len(parts))
+	for i, part := range parts {
 		if i == 0 {
 			lines = append(lines, head+style.Render(part))
 			continue
@@ -238,13 +285,24 @@ func ruleFormErrorLines(s string, inner int, color lipgloss.Color, bold bool) []
 // ruleFormPlainLines draws plain text in color, wrapped by words to the
 // inner width instead of cut at it.
 func ruleFormPlainLines(s string, inner int, color lipgloss.Color, bold bool) []string {
+	return ruleFormPlainLinesMax(s, inner, color, bold, 0)
+}
+
+// ruleFormPlainLinesMax is ruleFormPlainLines with an optional cap on the
+// number of lines, marking a cut with an ellipsis on the last one.
+func ruleFormPlainLinesMax(s string, inner int, color lipgloss.Color, bold bool, maxLines int) []string {
 	style := lipgloss.NewStyle().Foreground(color)
 	if bold {
 		style = style.Bold(true)
 	}
-	lines := wrapRuleText(s, max(1, inner-2))
-	for i := range lines {
-		lines[i] = "  " + style.Render(lines[i])
+	parts := wrapRuleText(s, max(1, inner-2))
+	if maxLines > 0 && len(parts) > maxLines {
+		parts = parts[:maxLines]
+		parts[maxLines-1] = terminal.Truncate(parts[maxLines-1]+terminal.Ellipsis, max(1, inner-2))
+	}
+	lines := make([]string, len(parts))
+	for i, part := range parts {
+		lines[i] = "  " + style.Render(part)
 	}
 	return lines
 }

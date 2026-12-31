@@ -193,7 +193,9 @@ func TestScreener_ApproveFailedMoveRecordsNothing(t *testing.T) {
 	}
 }
 
-func TestScreener_ApprovePartialMoveRecordsNothing(t *testing.T) {
+// A partial move records no approval, but what did move is undoable: z
+// moves it back to Screener and removes no approval, since none was added.
+func TestScreener_ApprovePartialMoveRecordsNoApproval(t *testing.T) {
 	m, mock, cfgDir := screenerFixture(t)
 	mock.FailOn = map[string]error{"MoveEmail": &mailclient.PartialMoveError{
 		Failed: []email.ID{"scr2"}, Err: errors.New("server refused scr2")}}
@@ -202,8 +204,11 @@ func TestScreener_ApprovePartialMoveRecordsNothing(t *testing.T) {
 	if got := approvedOnDisk(t, cfgDir); len(got) != 0 {
 		t.Fatalf("approved_senders = %v after a partial move, want nothing recorded", got)
 	}
-	if len(m.undoStack) != 0 {
-		t.Errorf("a partial move recorded an undo entry (%d), want none", len(m.undoStack))
+	if len(m.undoStack) != 1 || len(m.undoStack[0].batches) != 1 {
+		t.Fatalf("undo stack after a partial move = %+v, want one entry for what moved", m.undoStack)
+	}
+	if b := m.undoStack[0].batches[0]; !sameIDs(b.ids, []email.ID{"scr1"}) || b.approvedSender != "" {
+		t.Errorf("undo batch = ids %v, approved sender %q; want only the moved scr1 and no approval", b.ids, b.approvedSender)
 	}
 	alice := m.screener.groups[0]
 	if alice.addr != "alice@new.example" || !sameIDs(alice.ids, []email.ID{"scr2"}) {
@@ -316,6 +321,28 @@ func TestScreener_BlockUsesExistingPath(t *testing.T) {
 	}
 }
 
+// A block whose server rule could not be set still filed the message: the
+// sender leaves the Screener, and the error is shown. The sender stayed listed,
+// with a message no longer there.
+func TestScreener_BlockWithoutServerRuleStillFilesTheMessage(t *testing.T) {
+	m, mock, _ := screenerFixture(t)
+	openScreenerView(t, m)
+	mock.FailOn = map[string]error{"ExportRules": errors.New("403")}
+	screenerKeys(m, "j", "B", "t")
+	if got := screenerGroupAddrs(m); !slices.Equal(got, []string{"alice@new.example"}) {
+		t.Errorf("groups after the block = %v, want only alice", got)
+	}
+	if !m.showError || m.err == nil || !strings.Contains(m.err.Error(), "403") {
+		t.Errorf("error shown = %v, want the server's refusal", m.err)
+	}
+
+	mock.FailOn["MoveEmail"] = errors.New("no")
+	screenerKeys(m, "B", "t")
+	if got := screenerGroupAddrs(m); len(got) != 1 {
+		t.Errorf("groups after a block that moved nothing = %v, want alice still waiting", got)
+	}
+}
+
 func TestScreener_ViewFitsWidths(t *testing.T) {
 	m, _, _ := screenerFixture(t)
 	long := "山田 花子 <hanako@jp.example> and a subject with wide characters 日本語の長い件名です " +
@@ -334,5 +361,27 @@ func TestScreener_ViewFitsWidths(t *testing.T) {
 		for _, line := range tooWide(m.View(), w) {
 			t.Errorf("screener at %d columns: a line is clipped: %q", w, line)
 		}
+	}
+}
+
+// A move that succeeded but whose approval could not be recorded is still
+// undoable: the messages are in the inbox, and z must reach them.
+func TestScreener_ApproveUnrecordedIsUndoable(t *testing.T) {
+	m, _, cfgDir := screenerFixture(t)
+	openScreenerView(t, m)
+	cfg_g.ForbidConfigWrites(true)
+	t.Cleanup(func() { cfg_g.ForbidConfigWrites(false) })
+	screenerKeys(m, "y")
+	if got := approvedOnDisk(t, cfgDir); len(got) != 0 {
+		t.Fatalf("approved_senders = %v, want nothing recorded", got)
+	}
+	if !strings.Contains(m.saveStatus, "not recorded") {
+		t.Fatalf("status %q does not say the approval was not recorded", m.saveStatus)
+	}
+	if len(m.undoStack) != 1 || len(m.undoStack[0].batches) != 1 {
+		t.Fatalf("undo stack = %+v, want one entry for the moved messages", m.undoStack)
+	}
+	if b := m.undoStack[0].batches[0]; !sameIDs(b.ids, []email.ID{"scr1", "scr2"}) || b.approvedSender != "" {
+		t.Errorf("undo batch = ids %v, approved sender %q; want scr1, scr2 and no approval", b.ids, b.approvedSender)
 	}
 }

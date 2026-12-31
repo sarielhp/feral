@@ -132,11 +132,15 @@ func moveAlias(book *Book, old, next any) error {
 	return nil
 }
 
-// dropAlias removes alias from every contact's own aliases.
+// dropAlias removes alias from every person's own aliases. A group's name is
+// local and is never removed from outside.
 func dropAlias(book *Book, alias string) {
 	for i := range book.Contacts {
 		c := &book.Contacts[i]
-		c.Aliases = slices.DeleteFunc(c.Aliases, func(a string) bool { return strings.EqualFold(a, alias) })
+		if c.IsGroup() {
+			continue
+		}
+		c.Aliases = slices.DeleteFunc(c.Aliases, func(a string) bool { return sameAliasKey(a, alias) })
 	}
 }
 

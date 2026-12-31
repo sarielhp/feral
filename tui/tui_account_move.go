@@ -184,7 +184,7 @@ func (m *tuiModel) dispatchAccountMove(p actionPlan, ids []email.ID, target move
 	var moved []undoBatch
 	shown := target.String()
 	for _, b := range batches {
-		done, err := m.moveBatch(b, target)
+		done, err := p.route(m).moveBatch(b, target)
 		if len(done.ids) > 0 {
 			moved = append(moved, done)
 		}
@@ -227,7 +227,25 @@ func (m *tuiModel) moveBatch(b accountBatch, target moveTarget) (undoBatch, erro
 	if err != nil {
 		return undoBatch{}, err
 	}
+	cfg := dst.Config()
+	if cfg == nil {
+		return undoBatch{}, errors.New("cannot check destination folder permissions")
+	}
+	accounts := cfg.Accounts
+	if len(accounts) == 0 {
+		accounts = m.getAccounts()
+	}
+	if len(accounts) > 0 {
+		acc, lookupErr := cfg_g.Lookup(accounts, string(cfg.SelectedAccount))
+		if lookupErr != nil {
+			return undoBatch{}, lookupErr
+		}
+		if acc.RefusesChanges() || acc.IsFolderReadOnly(dest.String()) {
+			return undoBatch{}, fmt.Errorf("%s:%s is locked read-only", acc.Name, dest)
+		}
+	}
 	source := label.FromServer(b.folder)
+
 	if !within {
 		moved, moveErr := m.bk.transfer().MoveAcross(b.client, dst, source, b.ids, dest)
 		done := newUndoBatch(b.client, dest, source, moved)
@@ -259,9 +277,16 @@ func sameAccountName(cl mailclient.MailClient, name string) bool {
 func (m *tuiModel) handleAccountMoveDone(msg accountMoveDoneMsg) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
 	m.loadEscNoted = false
-	for _, id := range msg.moved {
-		m.removeEmailByID(id)
+	if isUnifiedInbox(m.currentF) {
+		for _, batch := range msg.undo {
+			for _, id := range batch.ids {
+				m.removeEmailByID(scopedID(batch.account, id))
+			}
+		}
+	} else {
+		m.removeEmailsByID(msg.moved)
 	}
+
 	m.dropFromSavedSet(msg.moved)
 	if msg.err == nil && len(msg.moved) == 0 {
 		m.saveStatus = fmt.Sprintf("Nothing moved: already in %s", msg.dest)
@@ -277,6 +302,9 @@ func (m *tuiModel) handleAccountMoveDone(msg accountMoveDoneMsg) (tea.Model, tea
 	m.reportActionOutcome(msg.err,
 		fmt.Sprintf("moved %d message(s) to %s; the rest stayed", len(msg.moved), msg.dest),
 		fmt.Sprintf("Moved %d message(s) to %s", len(msg.moved), msg.dest)+note)
+	if len(msg.moved) > 0 {
+		return m, m.withFolderRefresh(nil)
+	}
 	return m, nil
 }
 

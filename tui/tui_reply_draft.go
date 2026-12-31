@@ -59,7 +59,7 @@ func (m *tuiModel) replyDraftRefusal() string {
 	if m.isDryRun() {
 		return "--dry-run: would send this thread to the LLM and draft a reply; nothing drafted"
 	}
-	if m.sessionReadOnly() || m.isAccountReadOnly() {
+	if m.sessionReadOnly() || m.isAccountReadOnly() || (m.compose != nil && m.accountRefusesChanges(m.compose.AccountName)) {
 		return "reply draft refused under --read-only: the thread would be sent to the LLM endpoint"
 	}
 	cfg := m.Config()

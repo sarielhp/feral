@@ -163,6 +163,7 @@ func ConfigCmd(session *Session) clihelp.Command {
 			},
 			newConfigPullCmd(session),
 			newConfigSyncCmd(session),
+			newConfigMachineCmd(session),
 		},
 		Examples: []clihelp.Example{
 			{Line: "feral config show"},

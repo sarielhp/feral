@@ -62,12 +62,27 @@ func TestHelpStyle_EveryVisibleCommand(t *testing.T) {
 				t.Errorf("%s: flag %s has no one-line description: %q", path, opt.Flags, opt.Description)
 			}
 		}
+		usage, _, _ := strings.Cut(c.UsageLine, " <")
+		if missing := missingCommand(app, usage); missing != "" {
+			t.Errorf("%s: its usage line %q runs %q, which is no command", path, c.UsageLine, missing)
+		}
 		for _, ex := range c.Examples {
 			if missing := missingCommand(app, ex.Line); missing != "" {
 				t.Errorf("%s: example %q runs %q, which is no command", path, ex.Line, missing)
 			}
 		}
 	})
+}
+
+// `label sort examples` prints a list of its own, which went on naming the
+// command by its old name, `feral splice`.
+func TestHelpStyle_SortExamplesRun(t *testing.T) {
+	app := InitCLI(&Session{Config: &cfg_g.Config{}})
+	for _, ex := range getSpliceExampleList() {
+		if missing := missingCommand(app, ex.command); missing != "" {
+			t.Errorf("example %q runs %q, which is no command", ex.command, missing)
+		}
+	}
 }
 
 // TestHelpStyle_ExampleCheckerCatchesAStaleExample: the example check is

@@ -94,13 +94,39 @@ func TestListKeyHints_DropsWholeHintsAtNarrowWidths(t *testing.T) {
 		if strings.Contains(line, "…") {
 			t.Errorf("width %d: a hint was cut: %q", width, line)
 		}
-		// Whole hints from the end go first: at 60 the filter is the
-		// last that fits, at 80 everything fits.
-		if width == 60 && (!strings.Contains(line, "/ filter") || strings.Contains(line, "folders") || strings.Contains(line, "h help")) {
+		// Whole hints from the end go first: at 60 the exit hints and the
+		// first action hints fit, T tag and / filter are dropped; at 80
+		// everything fits.
+		if width == 60 && (!strings.Contains(line, "h help") || !strings.Contains(line, "f folders") ||
+			strings.Contains(line, "T tag") || strings.Contains(line, "/ filter")) {
 			t.Errorf("width 60: wrong hints kept: %q", line)
 		}
-		if width == 80 && (!strings.Contains(line, "f folders") || !strings.Contains(line, "h help")) {
+		if width == 80 && (!strings.Contains(line, "h help") || !strings.Contains(line, "f folders") ||
+			!strings.Contains(line, "/ filter")) {
 			t.Errorf("width 80: wrong hints kept: %q", line)
+		}
+	}
+}
+
+// At narrow widths the list key bar keeps its way out longest: h help and
+// f folders survive after the action hints have been dropped.
+func TestListKeyHints_ExitHintsSurviveNarrowWidths(t *testing.T) {
+	for _, width := range []int{40, 80} {
+		m := hintListModel(t, width, 24, 30)
+		line := lastLine(screenText(m))
+		for _, want := range []string{"h help", "f folders"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("width %d: exit hint %q lost: %q", width, want, line)
+			}
+		}
+		if strings.Contains(line, "…") {
+			t.Errorf("width %d: a hint was cut: %q", width, line)
+		}
+		if w := terminal.Cells(line); w > width {
+			t.Errorf("width %d: hint line is %d cells: %q", width, w, line)
+		}
+		if !strings.HasSuffix(strings.TrimRight(line, " "), "12/30") {
+			t.Errorf("width %d: position lost from %q", width, line)
 		}
 	}
 }

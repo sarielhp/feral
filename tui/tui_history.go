@@ -23,11 +23,6 @@ const (
 // historyLimit is how many views back (or forward) the stacks reach.
 const historyLimit = 20
 
-// quitConfirmGrace is how long the quit dialog ignores Esc after it opens:
-// Esc pressed in a burst to back out of screens, or held down and repeating,
-// must not confirm a quit the user never saw. q is never ignored.
-const quitConfirmGrace = 500 * time.Millisecond
-
 // sentToastFor is how long "Message sent" stays over the list. It does not
 // take keys, so it never swallows the keystroke after a send.
 var sentToastFor = 2 * time.Second
@@ -136,7 +131,7 @@ func (m *tuiModel) restoreEntry(entry historyEntry, verb string) (tea.Model, tea
 		m.endDetailFilter()
 		m.rememberPosition()
 		m.rawEmails = entry.raw
-		m.currentF = entry.folder
+		m.setCurrentFolder(entry.folder)
 		m.showList()
 		m.rebuildVisibleEmails()
 		m.selectSearchRow(entry.selected)
@@ -154,21 +149,22 @@ func (m *tuiModel) escBack() (tea.Model, tea.Cmd) {
 		return m.goBack()
 	}
 	m.quitConfirmOpen = true
-	m.quitConfirmAt = time.Now()
 	return m, nil
 }
 
-// kQuitConfirm owns the keys while the quit dialog is open: q quits, Esc
-// quits once the dialog has been up past its grace, any other key keeps
-// the program running.
+// kQuitConfirm owns the keys while the quit dialog is open: y/Y and q/Q
+// quit, n/N/Esc/Enter stay, and any other key leaves the dialog open.
 func (m *tuiModel) kQuitConfirm(s string) (tea.Model, tea.Cmd) {
-	switch {
-	case s == "q" || s == "Q":
-	case s == "esc" && time.Since(m.quitConfirmAt) >= quitConfirmGrace:
-	case s == "esc":
-		return m, nil // part of the burst that opened the dialog
-	default:
+	switch confirmAnswerString(s) {
+	case confirmKeyNo:
 		m.quitConfirmOpen = false
+		return m, nil
+	case confirmKeyYes:
+		m.quitConfirmOpen = false
+		m.done = true
+		return m, tea.Quit
+	}
+	if s != "q" && s != "Q" {
 		return m, nil
 	}
 	m.quitConfirmOpen = false
@@ -177,15 +173,12 @@ func (m *tuiModel) kQuitConfirm(s string) (tea.Model, tea.Cmd) {
 }
 
 // quitConfirmBox is the quit dialog, drawn over the dimmed screen.
-func quitConfirmBox() string {
-	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#4a9e6e")).Padding(1, 3).Bold(true).
-		Foreground(lipgloss.Color("#ffdd44")).Background(lipgloss.Color("#2b2b2b")).
-		Render(strings.Join([]string{
-			" Quit feral? ",
-			"",
-			"q or Esc: quit     any other key: stay",
-		}, "\n"))
+func quitConfirmBox(m *tuiModel) string {
+	return confirmDialog{
+		title:    "Quit feral?",
+		verb:     "Quit",
+		severity: confirmNeutral,
+	}.render(m.width, m.height)
 }
 
 // sentToastExpiredMsg redraws the screen when the toast's time is up.
@@ -258,6 +251,11 @@ func (m *tuiModel) historyMouse(b tea.MouseButton) (tea.Model, tea.Cmd) {
 // list or the reader, with nothing open over it.
 func (m *tuiModel) canMoveInHistory() bool {
 	if m.mode != modeIndex && m.mode != modeDetail {
+		return false
+	}
+	// The mouse buttons do not pass through the layer table, so ask it: a
+	// dialog left open over another folder would act on the wrong one.
+	if top := m.keyScreen(); top != scrList && top != scrMessage {
 		return false
 	}
 	return !m.showHelp && !m.treeOpen && !m.inSearch && m.aliasView == nil &&

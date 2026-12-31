@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -90,7 +91,7 @@ func TestIDTranslator_RequestFailureIsAnError(t *testing.T) {
 }
 
 // $search answers with default IDs whatever was asked for, so under
-// immutable IDs its results are translated; an ID that cannot be is kept.
+// immutable IDs its results are translated; untranslated results are omitted.
 func TestSearchEmails_TranslatesUnderImmutableIDs(t *testing.T) {
 	for _, immutable := range []bool{false, true} {
 		g := &graphStub{searchIDs: []string{"AQMk-1", "AQMk-2"}, untranslatable: map[string]bool{"AQMk-2": true}}
@@ -101,9 +102,9 @@ func TestSearchEmails_TranslatesUnderImmutableIDs(t *testing.T) {
 		}
 		want := []email.ID{"AQMk-1", "AQMk-2"}
 		if immutable {
-			want = []email.ID{"imm-AQMk-1", "AQMk-2"}
+			want = []email.ID{"imm-AQMk-1"}
 		}
-		if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		if !slices.Equal(got, want) {
 			t.Errorf("immutable=%v: search gave %v, want %v", immutable, got, want)
 		}
 		if !immutable && g.translateCalls != 0 {

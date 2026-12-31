@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -95,9 +96,9 @@ func (c *CheckingMailClient) fixReceivedFolder() error {
 		if err != nil {
 			return fmt.Errorf("failed to resolve account config for fixing: %w", err)
 		}
-		appropriate := "received"
-		if strings.EqualFold(resolved.Account.Type, "outlook") {
-			appropriate = "Archive"
+		_, appropriate, ok := cfg_acc.FolderDefaults(resolved.Account.Type)
+		if !ok {
+			appropriate = "received"
 		}
 		resolved.Account.ReceivedFolder = appropriate
 		if err := cfg_g.SaveConfigFile(resolved.Path, resolved.File); err != nil {
@@ -167,7 +168,32 @@ func (c *CheckingMailClient) InboxMessageBefore(ctx context.Context, cutoff time
 // CheckAndApplyRules delegates unchanged; the decorator adds no cache
 // reconciliation for the rules a backend applies.
 func (c *CheckingMailClient) CheckAndApplyRules(messageIDs []email.ID, source label.Folder, cacheSubdir string) ([]email.ID, error) {
-	return c.Delegate.CheckAndApplyRules(messageIDs, source, cacheSubdir)
+	kept, err := c.Delegate.CheckAndApplyRules(messageIDs, source, cacheSubdir)
+	if err == nil {
+		c.unlistRuled(messageIDs, kept, source)
+	}
+	return kept, err
+}
+
+// unlistRuled takes the messages the rules filed elsewhere off source's index,
+// which went on listing them there. Where each went only its rule knows; that
+// folder lists them when it is next opened.
+func (c *CheckingMailClient) unlistRuled(asked, kept []email.ID, source label.Folder) {
+	cfg := c.reindexConfig()
+	if cfg == nil || slices.ContainsFunc(cfg.Rules, func(r cfg_acc.Rule) bool { return strings.EqualFold(r.Label, source.String()) }) {
+		return
+	}
+	left := make(map[email.ID]bool, len(kept))
+	for _, id := range kept {
+		left[id] = true
+	}
+	filed := slices.DeleteFunc(slices.Clone(asked), func(id email.ID) bool { return left[id] })
+	if len(filed) == 0 {
+		return
+	}
+	if err := folderindex.RemoveBatch(cfg.AccountCache, source.String(), filed); err != nil {
+		slog.Warn("cache reindex after rules failed", slog.Int("count", len(filed)), slog.Any("error", err))
+	}
 }
 
 // SetFlagged delegates the flag change, then records it in the cache
@@ -239,8 +265,10 @@ func (c *CheckingMailClient) MoveEmail(messageIDs []email.ID, source, dest label
 // named folder alone left it listed under every other label it had.
 func (c *CheckingMailClient) DeleteMessages(messageIDs []email.ID, folder label.Folder) error {
 	messageIDs = email.DedupeIDs(messageIDs)
+	return c.reconcileDeletion(messageIDs, c.Delegate.DeleteMessages(messageIDs, folder))
+}
+func (c *CheckingMailClient) reconcileDeletion(messageIDs []email.ID, err error) error {
 	var deleted []email.ID
-	err := c.Delegate.DeleteMessages(messageIDs, folder)
 	if err != nil {
 		deleted = movedDespite(messageIDs, err)
 	} else {
@@ -270,19 +298,6 @@ func (c *CheckingMailClient) CopyEmail(messageIDs []email.ID, source, dest label
 	return nil
 }
 
-// spamFolder is where ReportSpam files a message on this backend: the
-// well-known spam folder when the backend declares one (authoritative over
-// configuration), else the configured spam folder, else "Spam".
-func (c *CheckingMailClient) spamFolder() label.Folder {
-	if name := c.Capabilities().WellKnownFolders.Spam; name != "" {
-		return label.FromServer(name)
-	}
-	if cfg := c.Config(); cfg != nil && cfg.SpamFolder != "" {
-		return label.FromServer(cfg.SpamFolder)
-	}
-	return label.FromServer("Spam")
-}
-
 // ReportSpam delegates, then reindexes what moved from source to the spam
 // folder, including the part of a batch the server accepted when another
 // message was refused. Outlook's ReportSpam calls its own MoveEmail
@@ -290,7 +305,10 @@ func (c *CheckingMailClient) spamFolder() label.Folder {
 // is fine once the decorator reindexes here.
 func (c *CheckingMailClient) ReportSpam(messageIDs []email.ID, source label.Folder) error {
 	messageIDs = email.DedupeIDs(messageIDs)
-	dest := c.spamFolder()
+	dest, err := c.SystemFolder(label.RoleSpam)
+	if err != nil {
+		return err
+	}
 	if err := c.Delegate.ReportSpam(messageIDs, source); err != nil {
 		c.reindexMoved(movedDespite(messageIDs, err), source, dest)
 		return err
@@ -315,9 +333,12 @@ func (c *CheckingMailClient) ReportSpam(messageIDs []email.ID, source label.Fold
 // reconciled: it may be missing from the destination index, or stay listed
 // in another folder's index, until that folder is next listed.
 func (c *CheckingMailClient) MoveAllSpam(dest label.Folder) error {
-	spam := c.spamFolder()
+	spam, err := c.SystemFolder(label.RoleSpam)
+	if err != nil {
+		return err
+	}
 	before := c.indexedIDs(spam)
-	err := c.Delegate.MoveAllSpam(dest)
+	err = c.Delegate.MoveAllSpam(dest)
 	cfg := c.reindexConfig()
 	if cfg == nil {
 		return err
@@ -349,9 +370,12 @@ func (c *CheckingMailClient) MoveAllSpam(dest label.Folder) error {
 // purged: it may stay listed in another folder's index until that folder is
 // next listed.
 func (c *CheckingMailClient) DeleteAllSpam() error {
-	spam := c.spamFolder()
+	spam, err := c.SystemFolder(label.RoleSpam)
+	if err != nil {
+		return err
+	}
 	before := c.indexedIDs(spam)
-	err := c.Delegate.DeleteAllSpam()
+	err = c.Delegate.DeleteAllSpam()
 	cfg := c.reindexConfig()
 	if cfg == nil {
 		return err
@@ -503,13 +527,37 @@ func (c *CheckingMailClient) EnsureLabelExists(name label.Folder) error {
 // or read-only (simulated) rename changes no index, and a case-only rename
 // shares one index file with the old spelling, so it is left intact.
 func (c *CheckingMailClient) RenameLabel(oldName, newName label.Folder) error {
-	sameIndex := cfg_g.SanitizeLabelForCache(oldName.String()) == cfg_g.SanitizeLabelForCache(newName.String())
+	return c.changeName(oldName, newName, c.Delegate.RenameLabel)
+}
+
+// LabelMerger explicitly opts into combining user labels on supporting accounts.
+type LabelMerger interface {
+	MergeLabel(oldName, newName label.Folder) error
+}
+
+// MergeLabel combines labels only on a writable backend that supports it.
+func (c *CheckingMailClient) MergeLabel(oldName, newName label.Folder) error {
+	if Refuses(c) {
+		return ErrReadOnlyOperationBlocked
+	}
+	d, ok := c.Delegate.(LabelMerger)
+	if !ok {
+		return fmt.Errorf("this account cannot merge labels")
+	}
+	return c.changeName(oldName, newName, d.MergeLabel)
+}
+
+func (c *CheckingMailClient) changeName(oldName, newName label.Folder, change func(label.Folder, label.Folder) error) error {
+	sameIndex := folderindex.SameFolder(oldName.String(), newName.String())
+	if c.BackendType() == "jmap" {
+		sameIndex = oldName == newName
+	}
 	cfg := c.reindexConfig()
 	var oldIDs []email.ID
 	if cfg != nil && !sameIndex {
 		oldIDs = c.indexedIDs(oldName)
 	}
-	err := c.Delegate.RenameLabel(oldName, newName)
+	err := change(oldName, newName)
 	if err == nil && cfg != nil && !sameIndex {
 		c.forgetRenamedIndex(cfg, oldName, newName, oldIDs)
 	}

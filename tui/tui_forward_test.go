@@ -36,7 +36,7 @@ func forwardRawMessage() []byte {
 func TestTUI_PrepareForward(t *testing.T) {
 	m, _, _ := setupTestComposeModel(t, false)
 
-	prepared, err := m.prepareForward(forwardRawMessage())
+	prepared, err := m.prepareForward(processedForForward(forwardRawMessage()), m.client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestTUI_PrepareForward(t *testing.T) {
 
 func TestTUI_ForwardTemplate(t *testing.T) {
 	m, _, _ := setupTestComposeModel(t, false)
-	prepared, err := m.prepareForward(forwardRawMessage())
+	prepared, err := m.prepareForward(processedForForward(forwardRawMessage()), m.client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestTUI_ForwardTemplate(t *testing.T) {
 // cancelled one.
 func TestForwardUntouchedTemplateKeepsCompose(t *testing.T) {
 	m, _, _ := setupTestComposeModel(t, false)
-	prepared, err := m.prepareForward(forwardRawMessage())
+	prepared, err := m.prepareForward(processedForForward(forwardRawMessage()), m.client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +153,7 @@ func TestForwardKeyBinding(t *testing.T) {
 	if cmd := press(m, "b"); cmd == nil {
 		t.Fatal("b in the list did not start a forward")
 	}
+	press(m, "esc") // give up on the message being fetched
 	// z is undo on night/undo and H snoozes, so the unbound contrast key is Z.
 	if cmd := press(m, "Z"); cmd != nil || m.keyScreen() != scrList {
 		t.Fatal("Z is bound to something; the contrast key for this test is not")

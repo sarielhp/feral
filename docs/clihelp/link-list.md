@@ -5,7 +5,7 @@ parent: 'feral link'
 
 # feral link list
 
-Each link with what it runs and its state: ok; no symlink; symlink elsewhere (a file of that name that is not this feral); not on PATH (the symlink is there, but typing the name does not reach it); account missing (its account was removed -- running it fails until an account of that name exists again).
+Each link with what it runs and its state: ok; no symlink; symlink elsewhere (a file of that name that is not this feral); not on PATH (the symlink is there, but typing the name does not reach it); account missing or disabled (recreate the link after checking its account).
 
 ## Usage
 

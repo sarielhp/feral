@@ -76,10 +76,16 @@ func accountOptions(choice *accountChoice) []clihelp.Option {
 // The list checked is the one the loader read, not clihelp's, which on the
 // run that migrated was read before the key existed.
 func refuseStrayAccountName(config *cfg_g.Config, invoked string) error {
-	if !config.LinksDeclared || invoked == "" || invoked == app.AppName || invoked == cfg_g.LegacyAppName {
+	if !config.LinksDeclared || invoked == "" || invoked == app.AppName {
 		return nil
 	}
-	if _, declared := config.Links[invoked]; declared || !cfg_g.NamesAccount(config.Accounts, invoked) {
+	if link, declared := config.Links[invoked]; declared && link.Account != "" {
+		if _, err := cfg_g.NamedAccount(config.Accounts, link.Account); err != nil || link.Disabled {
+			return fmt.Errorf("%w: link %q no longer has its account %q; explicitly recreate it with feral link add --force", clihelp.ErrUsage, invoked, link.Account)
+		}
+		return nil
+	}
+	if _, declared := config.Links[invoked]; declared || invoked == cfg_g.LegacyAppName || !cfg_g.NamesAccount(config.Accounts, invoked) {
 		return nil
 	}
 	account := invoked

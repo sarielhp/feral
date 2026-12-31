@@ -1,13 +1,13 @@
 package tui
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache/msg"
-	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/terminal"
 	"github.com/sarielhp/feral/tui/render"
@@ -29,6 +29,10 @@ func (m *tuiModel) openAttachmentList() (tea.Model, tea.Cmd) {
 		m.openAccountOverlay()
 		return m, nil
 	}
+	if m.attachmentOwner != "" && m.attachmentOwner != m.ownerKey(m.currentEmailID()) {
+		m.attachments = nil
+		m.attachmentKeys = nil
+	}
 	if len(m.attachments) == 0 {
 		m.loadAttachmentsForCurrentEmail()
 	}
@@ -46,22 +50,21 @@ func (m *tuiModel) openAttachmentList() (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) loadAttachmentsForCurrentEmail() {
-	cfg := m.Config()
-	if cfg == nil {
-		cfg = m.cfg
-	}
-	if cfg == nil {
+	account, err := m.attachmentCache()
+	if err != nil {
 		return
 	}
 	msgID := m.currentEmailID()
 	if msgID == "" {
 		return
 	}
-	data, err := msg.Read(cfg.AccountCache, msgID)
+	data, err := msg.Read(account, msgID)
 	if err != nil {
 		return
 	}
+	m.attachmentOwner, m.attachmentOriginal = m.ownerKey(msgID), sha256.Sum256(data)
 	atts, _ := email.ExtractAttachments(data)
+	atts = m.visibleParts(account, atts)
 	if plain, html, err := email.ExtractAlternativeBodyParts(data); err == nil {
 		var parts []email.Attachment
 		if strings.TrimSpace(html) != "" {
@@ -78,6 +81,7 @@ func (m *tuiModel) loadAttachmentsForCurrentEmail() {
 				Data:        []byte(plain),
 			})
 		}
+		m.attachmentKeys = append(make([]string, len(parts)), m.attachmentKeys...)
 		atts = append(parts, atts...)
 	}
 	m.attachments = atts
@@ -225,21 +229,7 @@ func (m *tuiModel) quickSaveAttachment(idx int) (tea.Model, tea.Cmd) {
 	if idx < 0 || idx >= len(m.attachments) {
 		return m, nil
 	}
-	att := m.attachments[idx]
-	savePattern := m.saveDirPattern()
-	destDir, err := cfg_g.ExpandSavePath(savePattern, time.Now())
-	if err != nil {
-		m.saveStatus = "Error resolving path: " + err.Error()
-		m.saveStatusTime = time.Now()
-		return m, nil
-	}
-	destPath, err := writeNewFile(destDir, att.Filename, att.Data)
-	if err != nil {
-		m.saveStatus = "Error saving: " + err.Error()
-		m.saveStatusTime = time.Now()
-		return m, nil
-	}
-	m.saveStatus = "Quick-saved to " + destPath
+	m.saveStatus = m.saveAttachment(m.attachments[idx], "Quick-saved to")
 	m.saveStatusTime = time.Now()
 	return m, nil
 }
@@ -292,56 +282,6 @@ func (m *tuiModel) openAttachmentExternally(idx int, openedPrefix, errorPrefix s
 	m.saveStatusTime = time.Now()
 }
 
-func (m *tuiModel) applyAttachmentDeletions() {
-	if len(m.attachmentDeleted) == 0 {
-		return
-	}
-	cfg := m.Config()
-	if cfg == nil {
-		cfg = m.cfg
-	}
-	if cfg == nil {
-		return
-	}
-	msgID := m.currentEmailID()
-	if msgID == "" {
-		return
-	}
-
-	var filenamesToDelete []string
-	for idx := range m.attachmentDeleted {
-		if idx >= 0 && idx < len(m.attachments) {
-			filenamesToDelete = append(filenamesToDelete, m.attachments[idx].Filename)
-		}
-	}
-	if len(filenamesToDelete) == 0 {
-		return
-	}
-
-	rawEML, err := msg.Read(cfg.AccountCache, msgID)
-	if err != nil {
-		return
-	}
-	newEML, stripped, err := email.StripAttachmentsFromEML(rawEML, filenamesToDelete)
-	if err != nil || !stripped {
-		return
-	}
-
-	info, _ := msg.GetInfo(cfg.AccountCache, msgID)
-	receivedDate := time.Now()
-	if info != nil && !info.Date.IsZero() {
-		receivedDate = info.Date
-	}
-	if err := msg.Store(cfg.AccountCache, msgID, newEML, receivedDate); err == nil {
-		m.saveStatus = fmt.Sprintf("Deleted %d attachment(s) from local cache", len(filenamesToDelete))
-		m.saveStatusTime = time.Now()
-		if atts, err := email.ExtractAttachments(newEML); err == nil {
-			m.attachments = atts
-		}
-		m.detailVpDirty = true
-	}
-}
-
 func (m *tuiModel) renderAttachmentListView() string {
 	if m.attachmentViewerOpen {
 		return m.renderAttachmentViewer()
@@ -382,6 +322,7 @@ func (m *tuiModel) renderAttachmentViewer() string {
 	subj := email.BidiDisplay(terminal.Truncate(email.SanitizeLine(m.currentEmailSubject()), 30))
 	headerText := fmt.Sprintf("Folder: %s | Message: %s | Attachment: %s (%s)",
 		m.currentF, subj, attName, formatFileSize(attSize))
+	headerText = terminal.Truncate(headerText, max(1, boxW-2))
 
 	header := headerStyle.Render(headerText)
 	div := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Get(render.ColorBorder))).
@@ -399,18 +340,24 @@ func (m *tuiModel) renderAttachmentViewer() string {
 	})
 	footer = markHints(footer, attachmentListHints...)
 
+	height := max(1, m.height-m.errorBannerRows())
 	var lines []string
 	// The body gets what the header, the rules and the footer rows leave.
-	m.attachmentViewerVp.Height = max(3, m.height-4-strings.Count(footer, "\n"))
-	lines = append(lines, header, div, m.attachmentViewerVp.View(), div, footer)
+	m.attachmentViewerVp.Height = max(3, height-5-strings.Count(footer, "\n"))
+	status := ""
+	if m.saveStatusFresh() {
+		statusStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#88c0d0")).Bold(true)
+		status = statusStyle.Render(terminal.Truncate("  "+email.SanitizeLine(m.saveStatus), max(1, boxW)))
+	}
+	lines = append(lines, header, div, m.attachmentViewerVp.View(), div, status, footer)
 	content := strings.Join(lines, "\n")
-	return lipgloss.NewStyle().Background(bg).Width(m.width).Height(m.height).Render(content)
+	return lipgloss.NewStyle().Background(bg).Width(m.width).Height(height).Render(content)
 }
 
 // attachmentColumns are the widths the attachment list's columns take
 // at the model's width: the name column, which takes the leftover width
 // (measured from the widest row prefix, so the name field is one width
-// for every row), the size and MIME columns, and the room a [DELETED]
+// for every row), the size and MIME columns, and the room a [HIDDEN]
 // badge needs when any row carries one. Below 72 columns the MIME
 // column is dropped so no row wraps.
 func (m *tuiModel) attachmentColumns() (nameW, sizeW, mimeW, delW int, showMime bool) {
@@ -425,7 +372,7 @@ func (m *tuiModel) attachmentColumns() (nameW, sizeW, mimeW, delW int, showMime 
 		mimeW = max(mimeW, terminal.Cells(mime))
 		iconW = max(iconW, terminal.Cells(strings.TrimSpace(getAttachmentIcon(att))))
 		if m.attachmentDeleted[i] {
-			delW = terminal.Cells(" [DELETED]")
+			delW = terminal.Cells(" [HIDDEN]")
 		}
 	}
 	if mimeW > 22 {
@@ -463,11 +410,32 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 	div := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Get(render.ColorBorder))).
 		Render(strings.Repeat("─", boxW))
 
+	height := max(1, m.height-m.errorBannerRows())
+	dimStyle := lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color(t.Get(render.ColorDate)))
+	keyStyle := lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color("#ffd700")).Bold(true)
+
+	footer := fitHints(m.width-1, "  |  ", []string{
+		keyStyle.Render("[Enter] View"),
+		keyStyle.Render("[o/x] Open ext"),
+		keyStyle.Render("[c] Add to calendar"),
+		keyStyle.Render("[s] Save to disk"),
+		keyStyle.Render("[S] Quick save"),
+		keyStyle.Render("[d] Hide"),
+		keyStyle.Render("[u] Keep"),
+		dimStyle.Render("[j/k] Navigate"),
+		dimStyle.Render("[Esc/q] Back"),
+	})
+	footer = markHints(footer, attachmentListHints...)
+	footerRows := strings.Count(footer, "\n") + 1
+
 	var lines []string
 	lines = append(lines, header, div, "")
 
 	nameW, sizeW, mimeW, _, showMime := m.attachmentColumns()
-	availH := max(5, m.height-7)
+	availH := max(1, height-6-footerRows)
+	if len(m.attachments) > availH && availH > 1 {
+		availH--
+	}
 	for i, att := range m.attachments {
 		if i >= availH {
 			lines = append(lines, fmt.Sprintf("  ... (+%d more attachments)", len(m.attachments)-availH))
@@ -489,7 +457,7 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 
 		delBadge := ""
 		if m.attachmentDeleted[i] {
-			delBadge = " " + lipgloss.NewStyle().Foreground(lipgloss.Color("#e06c75")).Bold(true).Render("[DELETED]")
+			delBadge = " " + lipgloss.NewStyle().Foreground(lipgloss.Color("#e06c75")).Bold(true).Render("[HIDDEN]")
 		}
 
 		prefix := fmt.Sprintf("%s%d. [%s] ", cursor, i+1, strings.TrimSpace(icon))
@@ -516,29 +484,13 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 		lines = append(lines, rowZone(frameAttList, i, 0, "  "+rowText))
 	}
 
-	dimStyle := lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color(t.Get(render.ColorDate)))
-	keyStyle := lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color("#ffd700")).Bold(true)
-
-	footer := fitHints(m.width-1, "  |  ", []string{
-		keyStyle.Render("[Enter] View"),
-		keyStyle.Render("[o/x] Open ext"),
-		keyStyle.Render("[c] Add to calendar"),
-		keyStyle.Render("[s] Save to disk"),
-		keyStyle.Render("[S] Quick save"),
-		keyStyle.Render("[d] Delete"),
-		keyStyle.Render("[u] Undelete"),
-		dimStyle.Render("[j/k] Navigate"),
-		dimStyle.Render("[Esc/q] Back"),
-	})
-	footer = markHints(footer, attachmentListHints...)
-
-	for len(lines) < m.height-3-(strings.Count(footer, "\n")+1) {
+	for len(lines) < height-3-footerRows {
 		lines = append(lines, "")
 	}
 
-	if m.saveStatus != "" {
+	if m.saveStatusFresh() {
 		statusStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#88c0d0")).Bold(true)
-		lines = append(lines, "  "+statusStyle.Render(m.saveStatus))
+		lines = append(lines, statusStyle.Render(terminal.Truncate("  "+email.SanitizeLine(m.saveStatus), max(1, m.width))))
 	} else {
 		lines = append(lines, "")
 	}
@@ -547,7 +499,7 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 
 	lines = append(lines, footer)
 	content := strings.Join(lines, "\n")
-	return lipgloss.NewStyle().Background(bg).Width(m.width).Height(m.height).Render(content)
+	return lipgloss.NewStyle().Background(bg).Width(m.width).Height(height).Render(content)
 }
 
 // attachmentListHints are the clickable hints of the attachment list and
@@ -555,6 +507,6 @@ func (m *tuiModel) renderAttachmentListMenu() string {
 var attachmentListHints = []hint{
 	{"[Enter] View", "enter"}, {"[o/x] Open ext", "o"}, {"[o] Open external", "o"},
 	{"[c] Add to calendar", "c"},
-	{"[s] Save to disk", "s"}, {"[S] Quick save", "S"}, {"[d] Delete", "d"}, {"[u] Undelete", "u"},
+	{"[s] Save to disk", "s"}, {"[S] Quick save", "S"}, {"[d] Hide", "d"}, {"[u] Keep", "u"},
 	{"[Esc/q] Back to list", "esc"}, {"[Esc/q] Back", "esc"},
 }

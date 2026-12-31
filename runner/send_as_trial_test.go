@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -288,14 +289,14 @@ func TestSendAsTrial_MissingAfterWaitWithFakeSleep(t *testing.T) {
 	seedTrialSent(f.senderMock, "tok0002", "Alias <alias@example.com>", "testbox@example.com")
 	seedTrialSent(f.senderMock, "tok0003", "Second <second@example.com>", "testbox@example.com")
 
-	err := f.svc.Test(f.config, cli.SendAsTestOptions{To: "testbox", Wait: 3 * time.Second})
+	err := f.svc.Test(f.config, cli.SendAsTestOptions{To: "testbox", Wait: 2500 * time.Millisecond})
 	if err == nil || !strings.Contains(err.Error(), "1 of 3 address(es) failed") {
 		t.Fatalf("err = %v, want a 1-of-3 failure", err)
 	}
-	trialWant(t, f.out.String(), "  missing   alias@example.com (not in testbox's inbox after 3s; check its spam folder)")
+	trialWant(t, f.out.String(), "  missing   alias@example.com (not in testbox's inbox after 2.5s; check its spam folder)")
 	trialWant(t, f.out.String(), "2 of 3 arrived with From intact.")
-	if len(f.sleeps) != 3 {
-		t.Errorf("sleeps = %v, want the fake sleep called 3 times for a 3s wait at a 1s poll", f.sleeps)
+	if want := []time.Duration{time.Second, time.Second, time.Second / 2}; !slices.Equal(f.sleeps, want) {
+		t.Errorf("sleeps = %v, want %v: polls a second apart that end with the 2.5s wait", f.sleeps, want)
 	}
 	got := f.recordedSendAs(t, "work")
 	if len(got) != 2 || got[0].Verified != "2026-01-01T00:00:00Z" || got[1].Verified != "2026-12-10T12:00:00Z" {

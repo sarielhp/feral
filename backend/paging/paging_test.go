@@ -86,3 +86,17 @@ func TestConvergeOnAnEmptyFolder(t *testing.T) {
 		t.Errorf("got (%d, %v), want (0, nil)", total, err)
 	}
 }
+
+func TestRepeatedPageStopsBeforeSecondMutation(t *testing.T) {
+	calls := 0
+	n, err := Converge(func() ([]string, error) { return []string{"id"}, nil }, func([]string) (int, error) {
+		calls++
+		if calls > 1 {
+			t.Fatal("same page processed twice")
+		}
+		return 1, nil
+	})
+	if err == nil || n != 1 {
+		t.Fatalf("got count %d, err %v", n, err)
+	}
+}

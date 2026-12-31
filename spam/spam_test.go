@@ -18,6 +18,14 @@ type mockSpamReporterClient struct {
 	err             error
 }
 
+// SystemFolder names the spam folder Spam, and no other.
+func (m *mockSpamReporterClient) SystemFolder(role label.Role) (label.Folder, error) {
+	if role == label.RoleSpam {
+		return label.FromServer("Spam"), nil
+	}
+	return label.Folder{}, label.NoSystemFolder(role)
+}
+
 func (m *mockSpamReporterClient) Config() *cfg_g.Config {
 	return m.cfg
 }

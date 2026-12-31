@@ -10,6 +10,7 @@ import (
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/contacts"
 	"github.com/sarielhp/feral/scan"
 
 	"github.com/sarielhp/clihelp"
@@ -55,6 +56,7 @@ func cliBeforeRun(session *Session) func(ctx *clihelp.Context) error {
 		if session.Bootstrap != nil {
 			config, err := session.Bootstrap(ctx.Context, StartupOptions{
 				NoConfigWrite: app.FlagReadOnly || app.FlagDryRun,
+				DryRun:        app.FlagDryRun,
 				AppendLogs:    app.FlagLogAppend,
 				FinishRename:  ctx != nil && ctx.Command != nil && ctx.Command.UsageLine == accountRenameUsage,
 			})
@@ -63,7 +65,6 @@ func cliBeforeRun(session *Session) func(ctx *clihelp.Context) error {
 			}
 			session.Config = config
 		}
-		restoreSetAsideTokens(session)
 		app.CmdExecutionStarted = true
 		if ctx != nil && ctx.Stdout != nil {
 			session.Out = ctx.Stdout
@@ -82,6 +83,12 @@ func cliBeforeRun(session *Session) func(ctx *clihelp.Context) error {
 		}
 		session.Config.DryRun = app.FlagDryRun
 		cfg_g.ForbidConfigWrites(app.FlagDryRun)
+		if !app.FlagDryRun {
+			restoreSetAsideTokens(session)
+		}
+		if session.Config != nil {
+			contacts.SetStampHost(session.Config.ThisMachineName())
+		}
 		if err := openDirManifests(session.Config); err != nil {
 			return err
 		}
@@ -308,8 +315,9 @@ func InitCLI(session *Session) *clihelp.App {
 // openDirManifests is the forward guard for the download directory and the
 // configuration directory (see cache/meta): a run refuses one a newer build
 // reshaped. The download directory is a cache, so its manifest is recorded
-// under --read-only too; the configuration directory is never written under
-// --read-only or --dry-run, as config.json is not.
+// under --read-only too; the configuration directory's manifest is only
+// written here when config.json may be, though contacts.Update raises it
+// itself when saving a book with stamps, even under --read-only.
 func openDirManifests(config *cfg_g.Config) error {
 	if config == nil {
 		return nil

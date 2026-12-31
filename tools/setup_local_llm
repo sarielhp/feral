@@ -3,7 +3,7 @@
 
 require 'open3'
 require 'pathname'
-require 'fileutils'
+require_relative 'settings'
 
 # ANSI color helper
 module Color
@@ -27,13 +27,15 @@ module Color
   end
 
   def self.error(msg)
-    warn "#{RED}[-] ERROR:#{RESET} #{msg}"
+    Kernel.warn "#{RED}[-] ERROR:#{RESET} #{msg}"
   end
 end
 
 def find_env_file(cli_arg)
   candidates = []
-  candidates << cli_arg if cli_arg
+  return Pathname.new(cli_arg) if cli_arg && File.file?(cli_arg)
+  return nil if cli_arg
+
   root = Pathname.new(__dir__).parent
   candidates << root.join('info_private', '.env')
   candidates << root.join('private_info', '.env')
@@ -65,41 +67,47 @@ def parse_env_file(file_path)
 end
 
 def find_feral_command
-  root = Pathname.new(__dir__).parent
-  binary = root.join('feral')
-  return binary.to_s if binary.executable?
+  binary = Pathname.new(__dir__).parent.join(ToolSettings::ARTIFACTS.key('.'))
+  return [binary.to_s] if binary.executable?
 
-  # Check PATH
-  path_bin = `which feral 2>/dev/null`.strip
-  return path_bin unless path_bin.empty?
-
-  # Fallback to `go run main.go`
-  "go run #{root.join('main.go')}"
+  %w[go run .]
 end
 
 def run_config_set(cmd_base, key, val)
-  cmd = "#{cmd_base} config set #{key} #{val.inspect}"
-  stdout, stderr, status = Open3.capture3(cmd)
-  if status.success?
-    Color.success("Set #{key} = #{val}")
-  else
-    Color.error("Failed setting #{key}: #{stderr.strip.empty? ? stdout.strip : stderr.strip}")
-    false
-  end
+  # Both stdout and stderr can echo arguments, including an API key.
+  _, _, status = Open3.capture3(*cmd_base, 'config', 'set', '--', key, val, chdir: File.expand_path('..', __dir__))
+  abort "Failed setting #{key} (#{status})" unless status.success?
+
+  Color.success("Set #{key}")
 end
+
+KEY_MAPPINGS = {
+  'LLM_ENDPOINT' => 'llm_endpoint',
+  'ENDPOINT' => 'llm_endpoint',
+  'LLM_API_KEY' => 'llm_api_key',
+  'API_KEY' => 'llm_api_key',
+  'LLM_MODEL' => 'llm_model',
+  'MODEL' => 'llm_model',
+  'LLM_TEMPERATURE' => 'llm_temperature',
+  'TEMPERATURE' => 'llm_temperature',
+  'LLM_MAX_TOKENS' => 'llm_max_tokens',
+  'MAX_TOKENS' => 'llm_max_tokens',
+  'LLM_SYSTEM_PROMPT' => 'llm_system_prompt',
+  'SYSTEM_PROMPT' => 'llm_system_prompt'
+}.freeze
 
 def main
   puts "#{Color::BOLD}=== feral Local LLM Setup ===#{Color::RESET}\n"
 
   env_file = find_env_file(ARGV[0])
   unless env_file
-    Color.error("Could not find .env file in info_private/.env, private_info/.env, or .env")
+    Color.error('Could not find .env file in info_private/.env, private_info/.env, or .env')
     puts "\nPlease create info_private/.env with the following keys:"
-    puts "  LLM_ENDPOINT=http://localhost:4000/v1/chat/completions"
-    puts "  LLM_API_KEY=sk-litellm-master-key"
-    puts "  LLM_MODEL=llama3.1"
-    puts "  LLM_TEMPERATURE=0.2"
-    puts "  LLM_MAX_TOKENS=350"
+    puts '  LLM_ENDPOINT=http://localhost:4000/v1/chat/completions'
+    puts '  LLM_API_KEY=sk-litellm-master-key'
+    puts '  LLM_MODEL=llama3.1'
+    puts '  LLM_TEMPERATURE=0.2'
+    puts '  LLM_MAX_TOKENS=350'
     exit 1
   end
 
@@ -109,25 +117,11 @@ def main
   feral_cmd = find_feral_command
   Color.info("Using feral runner: #{feral_cmd}")
 
-  key_mappings = {
-    'LLM_ENDPOINT'      => 'llm_endpoint',
-    'ENDPOINT'          => 'llm_endpoint',
-    'LLM_API_KEY'       => 'llm_api_key',
-    'API_KEY'           => 'llm_api_key',
-    'LLM_MODEL'         => 'llm_model',
-    'MODEL'             => 'llm_model',
-    'LLM_TEMPERATURE'   => 'llm_temperature',
-    'TEMPERATURE'       => 'llm_temperature',
-    'LLM_MAX_TOKENS'    => 'llm_max_tokens',
-    'MAX_TOKENS'        => 'llm_max_tokens',
-    'LLM_SYSTEM_PROMPT' => 'llm_system_prompt',
-    'SYSTEM_PROMPT'     => 'llm_system_prompt'
-  }
-
   applied_keys = {}
 
-  key_mappings.each do |env_key, config_key|
+  KEY_MAPPINGS.each do |env_key, config_key|
     next if applied_keys[config_key]
+
     val = env_vars[env_key]
     next unless val && !val.empty?
 
@@ -135,14 +129,9 @@ def main
     applied_keys[config_key] = true
   end
 
-  if applied_keys.empty?
-    Color.warn("No recognized LLM environment variables found in #{env_file}")
-  else
-    Color.success("Applied #{applied_keys.size} configuration setting(s).\n")
-  end
+  abort "No recognized LLM environment variables found in #{env_file}" if applied_keys.empty?
 
-  Color.info("Displaying updated configuration:\n")
-  system("#{feral_cmd} config show")
+  Color.success("Applied #{applied_keys.size} configuration setting(s).")
 end
 
 main if __FILE__ == $PROGRAM_NAME

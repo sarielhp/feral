@@ -24,7 +24,7 @@ func TestHelpConfirm_SnoozeRunsOnlyOnY(t *testing.T) {
 	}
 	view := m.View()
 	for _, want := range []string{
-		"H = Hide (snooze) until a time -- y to run on: one", "Esc to cancel",
+		"H = Hide (snooze) until a time -- y to run on: one", "y: yes · n/Esc: no",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("confirm lacks %q:\n%s", want, view)
@@ -59,8 +59,8 @@ func TestHelpConfirm_SnoozeRunsOnlyOnY(t *testing.T) {
 }
 
 // The confirm's subject is fitted: at 60 columns a long subject is
-// cut with an ellipsis ahead of the suffix, so the line itself and
-// the screen both fit and "Esc to cancel" always shows.
+// cut with an ellipsis ahead of the shared hint, so the line itself and
+// the screen both fit and the hint always shows.
 func TestHelpConfirm_SubjectFittedAt60(t *testing.T) {
 	m := twoMessageList(t)
 	m.width = 60
@@ -72,9 +72,9 @@ func TestHelpConfirm_SubjectFittedAt60(t *testing.T) {
 	view := m.View()
 	// At 60 columns the full description cannot fit beside a
 	// meaningful subject, so it shortens to its first word -- the
-	// key, the run phrase, a fitted subject and the way out all stay.
-	if !strings.Contains(view, "H = Hide -- y to run on: a subject") ||
-		!strings.Contains(view, "Esc to cancel") {
+	// key, the run phrase, a fitted subject and the shared hint all stay.
+	if !strings.Contains(view, "H = Hide -- y to run on: a subj") ||
+		!strings.Contains(view, "y: yes · n/Esc: no") {
 		t.Fatalf("confirm incomplete at 60 columns:\n%s", view)
 	}
 	if !strings.Contains(view, "…") {

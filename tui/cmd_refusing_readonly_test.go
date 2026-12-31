@@ -76,3 +76,20 @@ func TestCmdDeleteRefusingClientYieldsErr(t *testing.T) {
 	m, id, plan := refusingCmdModel(t)
 	assertRefusingCmdYieldsErr(t, m.cmdDelete(id, plan)())
 }
+
+// A message the cache does not hold is not marked, so the command must say
+// so rather than report it done: a done message drops the row as if it had
+// been moved to Spam.
+func TestCmdSpamCacheMissYieldsErr(t *testing.T) {
+	m, id, _ := refusingCmdModel(t)
+	backend := &mailclient.MockMailClient{Cfg: m.cfg, InboxFolderVal: "INBOX"}
+	m.client = backend
+	plan := actionPlan{active: backend, folder: "INBOX"}
+	em, ok := m.cmdSpam(id, plan)().(errMsg)
+	if !ok || em.id != id || !strings.Contains(em.err.Error(), "not in the local cache") {
+		t.Fatalf("a cache miss yielded %#v, want an errMsg naming the miss", em)
+	}
+	if backend.ReportSpamCalls != 0 {
+		t.Fatalf("a message not in the cache reached the server: %d report(s)", backend.ReportSpamCalls)
+	}
+}

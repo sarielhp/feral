@@ -4,16 +4,18 @@
 require_relative 'tooling'
 
 HELP = <<~TEXT
-  Usage: tools/lint
+  Usage: tools/lint [--no-cache]
 
   Static feedback only: go vet, staticcheck and go-audit --strict. No tests
   and no build.
 
   Options:
+    --no-cache  Run every check fresh instead of reusing cached results.
     -h, --help  Show this help; nothing is run.
 TEXT
 
 Tooling.entry(HELP) do
-  abort 'Usage: tools/lint' unless ARGV.empty?
+  abort 'Usage: tools/lint [--no-cache]' unless ARGV.empty? || ARGV == ['--no-cache']
+  ENV['TOOLING_NO_CACHE'] = '1' if ARGV == ['--no-cache']
   Tooling.lint
 end

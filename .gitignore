@@ -2,6 +2,7 @@
 mail_cli
 feral
 mail_cli_test
+*.test
 
 # Build output of tools/build
 bin/

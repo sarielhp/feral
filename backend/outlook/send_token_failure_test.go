@@ -26,7 +26,7 @@ import (
 // request reaches Graph, so the message certainly was not sent.
 // SendEmail nevertheless wraps every client.Do error as
 // mailclient.ErrSendOutcomeUnknown (messages.go), and
-// runner.sendOutcomeUnknown trusts that sentinel (its offline exemption
+// mailclient.OutcomeUnknown trusts that sentinel (its offline exemption
 // rescues dial failures, but nothing rescues a token failure), so the
 // flush holds the entry and no later flush attempts it -- the entry sits
 // in held/ until manually released even after the user re-authenticates.
@@ -45,11 +45,11 @@ func TestOutboxFlushTokenFailureStaysQueued(t *testing.T) {
 
 	dir := outbox.Dir(root)
 	raw := []byte("From: me@example.com\r\nTo: you@example.com\r\nSubject: hi\r\n\r\nbody\r\n")
-	if _, err := outbox.Enqueue(dir, acc.Name, []string{"you@example.com"}, "hi", raw); err != nil {
+	if _, err := outbox.EnqueueEntry(dir, outbox.Entry{Account: acc.Name, Sender: outbox.SenderFor(acc), To: []string{"you@example.com"}, Subject: "hi"}, raw); err != nil {
 		t.Fatal(err)
 	}
 
-	flushCfg := &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: root, ConfigDir: cfgDir}}
+	flushCfg := &cfg_g.Config{Accounts: []cfg_acc.AccountConfig{acc}, Paths: cfg_g.Paths{CacheRoot: root, ConfigDir: cfgDir}}
 	svc := runner.OutboxService{
 		Rep: report.Discard(),
 		SendClient: func(*cfg_g.Config, string, report.Reporter) (mailclient.MailClient, *cfg_acc.AccountConfig, error) {

@@ -33,8 +33,8 @@ func TestIsOfflineSendError(t *testing.T) {
 		{"nil", nil, false},
 	}
 	for _, tc := range tests {
-		if got := isOfflineSendError(tc.err); got != tc.want {
-			t.Errorf("%s: isOfflineSendError = %v, want %v", tc.name, got, tc.want)
+		if got := mailclient.ServerUnreached(tc.err); got != tc.want {
+			t.Errorf("%s: ServerUnreached = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

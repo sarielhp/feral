@@ -2,13 +2,9 @@ package tui
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/sarielhp/feral/calendar"
-	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/tui/render"
 
@@ -198,33 +194,7 @@ func (m *tuiModel) cmdAddICSCalendar(data []byte) tea.Cmd {
 }
 
 func (m *tuiModel) saveICSAttachment() {
-	att := email.Attachment{Filename: m.icsFilename, Data: m.icsData}
-	savePattern := ""
-	if m.Config() != nil {
-		savePattern = m.Config().AttachmentSaveDir
-	} else if m.cfg != nil {
-		savePattern = m.cfg.AttachmentSaveDir
-	}
-
-	destDir, err := cfg_g.ExpandSavePath(savePattern, time.Now())
-	if err != nil {
-		m.icsAddStatus = "Error resolving path: " + err.Error()
-		return
-	}
-	destPath := filepath.Join(destDir, att.Filename)
-	if m.isDryRun() {
-		m.icsAddStatus = "Dry-run: would save to " + destPath
-		return
-	}
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		m.icsAddStatus = "Error creating dir: " + err.Error()
-		return
-	}
-	if err := os.WriteFile(destPath, att.Data, 0644); err != nil {
-		m.icsAddStatus = "Error saving: " + err.Error()
-		return
-	}
-	m.icsAddStatus = "Saved to " + destPath
+	m.icsAddStatus = m.saveAttachment(email.Attachment{Filename: m.icsFilename, Data: m.icsData}, "Saved to")
 }
 
 func (m *tuiModel) handleICSModalKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -510,5 +480,5 @@ func renderICSModalOverlay(m *tuiModel) string {
 		Width(boxW).
 		Render(content)
 
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), box)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), box)
 }

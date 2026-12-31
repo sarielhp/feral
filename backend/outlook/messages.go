@@ -7,10 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sarielhp/feral/email"
-	"github.com/sarielhp/feral/label"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -19,6 +18,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/label"
 
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/cachedir"
@@ -130,8 +132,8 @@ func decodeGraphAnswer(resp *http.Response, what string, out any) error {
 		out = &struct{}{}
 	}
 	// A PATCH or copy answers with the whole message entity; bound it.
-	err := json.NewDecoder(io.LimitReader(resp.Body, maxMessageDownloadBytes)).Decode(out)
-	if err == nil || err == io.EOF {
+	err := decodeJSONBody(io.LimitReader(resp.Body, maxMessageDownloadBytes), out)
+	if err == nil || (err == io.EOF && (resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent)) {
 		return nil
 	}
 	return fmt.Errorf("%s: status %d, but the answer is not Graph's: %w", what, resp.StatusCode, err)
@@ -157,7 +159,12 @@ func (c *client) fetchFolderMessages(folderID string, limit int) ([]graphMessage
 	}
 	urlStr := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/%s/messages?$top=%d&$select=id,isRead,receivedDateTime,flag", url.PathEscape(folderID), pageTop)
 	var all []graphMessage
+	seenPages := map[string]bool{}
 	for urlStr != "" && len(all) < limit {
+		if seenPages[urlStr] {
+			return nil, fmt.Errorf("repeated Outlook messages page")
+		}
+		seenPages[urlStr] = true
 		page, nextLink, err := c.fetchFolderMessagePage(urlStr)
 		if err != nil {
 			return nil, err
@@ -176,6 +183,10 @@ func (c *client) fetchFolderMessagePage(urlStr string) ([]graphMessage, string, 
 }
 
 func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]email.ID, error) {
+	return c.fetchFolder(folder, max(c.config.Limit, 0))
+}
+
+func (c *client) fetchFolder(folder label.Folder, limit int) ([]email.ID, error) {
 	folderName := folder.String()
 	if err := c.init(); err != nil {
 		return nil, err
@@ -186,8 +197,10 @@ func (c *client) FetchAndDownloadEmails(folder label.Folder, _ string) ([]email.
 		return nil, err
 	}
 
-	limit := c.config.Limit
-	if limit <= 0 {
+	if limit < 0 {
+		limit = math.MaxInt
+	}
+	if limit == 0 {
 		limit = 100
 	}
 
@@ -299,7 +312,7 @@ func (c *client) moveSingleEmail(messageID email.ID, destFolderID string) (email
 	if res.ID != "" {
 		return email.ID(res.ID), nil
 	}
-	return messageID, nil
+	return "", fmt.Errorf("move returned no message ID")
 }
 
 // DeleteMessages permanently deletes messages with Graph's permanentDelete,
@@ -351,19 +364,12 @@ func graphActionAnswer(resp *http.Response, what string) error {
 }
 
 func (c *client) MoveEmail(messageIDs []email.ID, _ label.Folder, dest label.Folder) error {
-	destLabelName := dest.String()
 	if err := c.init(); err != nil {
 		return err
 	}
-	destFolderID, err := c.getFolderID(destLabelName)
+	destFolderID, err := c.folderIDCreating(dest)
 	if err != nil {
-		if ensureErr := c.EnsureLabelExists(dest); ensureErr != nil {
-			return ensureErr
-		}
-		destFolderID, err = c.getFolderID(destLabelName)
-		if err != nil {
-			return err
-		}
+		return err
 	}
 	var failed []email.ID
 	var firstErr error
@@ -405,6 +411,9 @@ func (c *client) copySingleEmail(messageID email.ID, destFolderID string) (email
 	if err := decodeGraphAnswer(resp, "copy", &res); err != nil {
 		return "", err
 	}
+	if res.ID == "" {
+		return "", fmt.Errorf("copy returned no message ID")
+	}
 	return email.ID(res.ID), nil
 }
 
@@ -417,15 +426,9 @@ func (c *client) CopyEmail(messageIDs []email.ID, _ label.Folder, dest label.Fol
 	if err := c.init(); err != nil {
 		return err
 	}
-	destFolderID, err := c.getFolderID(destLabelName)
+	destFolderID, err := c.folderIDCreating(dest)
 	if err != nil {
-		if ensureErr := c.EnsureLabelExists(dest); ensureErr != nil {
-			return ensureErr
-		}
-		destFolderID, err = c.getFolderID(destLabelName)
-		if err != nil {
-			return err
-		}
+		return err
 	}
 	var failed, copies []email.ID
 	var firstErr error
@@ -459,9 +462,9 @@ func (c *client) MoveAllSpam(dest label.Folder) error {
 	if err := c.init(); err != nil {
 		return err
 	}
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Junk Email"
+	spamFolder, err := c.spamFolder()
+	if err != nil {
+		return err
 	}
 	// Never escalate a move into a permanent purge. This was previously silent.
 	if strings.EqualFold(spamFolder, destLabel) {
@@ -469,8 +472,8 @@ func (c *client) MoveAllSpam(dest label.Folder) error {
 	}
 
 	moved, err := c.eachSpamBatch(spamFolder, func(ids []email.ID) (int, error) {
-		if err := c.MoveEmail(ids, label.FromServer(spamFolder), dest); err != nil {
-			return 0, err
+		if moveErr := c.MoveEmail(ids, label.FromServer(spamFolder), dest); moveErr != nil {
+			return 0, moveErr
 		}
 		return len(ids), nil
 	})
@@ -487,9 +490,9 @@ func (c *client) DeleteAllSpam() error {
 	if err := c.init(); err != nil {
 		return err
 	}
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Junk Email"
+	spamFolder, err := c.spamFolderToEmpty()
+	if err != nil {
+		return err
 	}
 	destroyedCount, err := c.eachSpamBatch(spamFolder, func(ids []email.ID) (int, error) {
 		return c.destroyBatch(ids), nil
@@ -604,15 +607,9 @@ func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID,
 		return "", err
 	}
 
-	targetFolderID, err := c.getFolderID(targetLabel)
+	targetFolderID, err := c.folderIDCreating(target)
 	if err != nil {
-		if ensureErr := c.EnsureLabelExists(target); ensureErr != nil {
-			return "", fmt.Errorf("ensure upload target folder %q: %w", targetLabel, ensureErr)
-		}
-		targetFolderID, err = c.getFolderID(targetLabel)
-		if err != nil {
-			return "", err
-		}
+		return "", fmt.Errorf("upload target folder %q: %w", targetLabel, err)
 	}
 
 	b64Content := base64.StdEncoding.EncodeToString(rawBytes)
@@ -636,10 +633,13 @@ func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID,
 	var res struct {
 		ID string `json:"id"`
 	}
-	if decodeErr := json.NewDecoder(resp.Body).Decode(&res); decodeErr != nil {
+	if decodeErr := decodeJSONBody(resp.Body, &res); decodeErr != nil {
 		return "", decodeErr
 	}
 
+	if res.ID == "" {
+		return "", fmt.Errorf("upload returned no draft ID")
+	}
 	id, err := c.moveSingleEmail(email.ID(res.ID), targetFolderID)
 	if refused(err) {
 		c.discardDraft(email.ID(res.ID))

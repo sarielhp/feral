@@ -143,10 +143,11 @@ func TestComposeScreenFitsTheTerminal(t *testing.T) {
 }
 
 // Whatever a screen draws, zones are recorded on what fits, so a view that
-// overflows cannot put them a row off.
-func TestClipToHeightKeepsTheBottom(t *testing.T) {
-	if got := clipToHeight("a\nb\nc\nd", 2); got != "c\nd" {
-		t.Errorf("clipToHeight = %q, want the last two lines", got)
+// overflows cannot put them a row off. Clipping keeps the top bar (line 0)
+// and drops the bottom of the body instead.
+func TestClipToHeightKeepsTheTop(t *testing.T) {
+	if got := clipToHeight("a\nb\nc\nd", 2); got != "a\nb" {
+		t.Errorf("clipToHeight = %q, want the first two lines", got)
 	}
 	if got := clipToHeight("a\nb", 5); got != "a\nb" {
 		t.Errorf("clipToHeight changed a view that fits: %q", got)

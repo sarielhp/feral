@@ -7,6 +7,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/sarielhp/feral/terminal"
 )
 
 // The help overlay is a tree: the screen opens the section that describes it,
@@ -223,8 +225,8 @@ func TestHelp_FuzzySearchSaysThisAccount(t *testing.T) {
 			continue
 		}
 		found = true
-		if e.desc != "Fuzzy search (every folder, this account)" {
-			t.Errorf("fuzzy_all entry on %s = %q, want this-account wording", e.screen, e.desc)
+		if e.desc != "Fuzzy search (every cached folder, this account)" {
+			t.Errorf("fuzzy_all entry on %s = %q, want cached-folder this-account wording", e.screen, e.desc)
 		}
 	}
 	if !found {
@@ -256,6 +258,36 @@ func TestHelp_FooterDropsWholeHintsAtNarrowWidths(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("width %d: no help footer line:\n%s", width, view)
+		}
+	}
+}
+
+// At narrow widths the help footer keeps its exit hint longest, dropping
+// the other whole hints before it.
+func TestHelp_ExitHintsSurviveNarrowWidths(t *testing.T) {
+	cases := []struct {
+		name  string
+		hints string
+		exit  string
+	}{
+		{"menu", helpMenuHints(), "Esc: close"},
+		{"page", helpPageHints(), "Esc: close"},
+		{"search typing", helpSearchHints(helpQuery{typing: true}), "Esc: clear"},
+		{"search results", helpSearchHints(helpQuery{}), "Esc: clear search"},
+	}
+	for _, tc := range cases {
+		for _, width := range []int{40, 80} {
+			inner := max(12, width-6)
+			got := fitHelpHints(tc.hints, inner)
+			if !strings.Contains(got, tc.exit) {
+				t.Errorf("%s at %d: exit hint %q lost: %q", tc.name, width, tc.exit, got)
+			}
+			if strings.Contains(got, "…") {
+				t.Errorf("%s at %d: a hint was cut: %q", tc.name, width, got)
+			}
+			if w := terminal.Cells(got); w > inner {
+				t.Errorf("%s at %d: hints are %d cells, want at most %d: %q", tc.name, width, w, inner, got)
+			}
 		}
 	}
 }

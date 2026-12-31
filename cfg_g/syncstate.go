@@ -169,22 +169,39 @@ func firstContactBase(local, remote syncFiles) (syncFiles, error) {
 	return syncFiles{"config.json": base}, nil
 }
 
-// mismatchedAccounts are the accounts both sides name, the base does not
-// (they meet for the first time), and that are not the same account:
-// another type, or another username. Neither is merged into the other; each
-// machine keeps its own, as `config pull` keeps it.
+// syncIdentityRecord mirrors loadAccountJSON: after a normal save the
+// root entry carries only the account name and backend. Its principal is
+// in the separate account file. Inline accounts have no such file.
+func (t syncFiles) syncIdentityRecord(entry map[string]any) map[string]any {
+	if child, ok := t[accountSyncDir(entryName(entry))+"/account.json"].(map[string]any); ok {
+		return child
+	}
+	return entry
+}
+
+// Never merge any of an account's files across principals. Recheck on
+// every sync because an account name can be reused after first contact.
 func mismatchedAccounts(base, local, remote syncFiles) ([]string, []string) {
-	inBase := byName(accountList(base))
 	here := byName(accountList(local))
+	previous := byName(accountList(base))
 	var names, reasons []string
 	for _, e := range accountList(remote) {
 		key := accountKey(entryName(e))
 		lm, both := here[key].(map[string]any)
-		if _, known := inBase[key]; known || !both {
+		if !both {
 			continue
 		}
 		rm, _ := e.(map[string]any)
-		if why := otherAccount(lm, rm); why != "" {
+		l, r := local.syncIdentityRecord(lm), remote.syncIdentityRecord(rm)
+		why := otherAccount(l, r)
+		if prior, ok := previous[key].(map[string]any); ok && why == "" {
+			why = otherAccount(base.syncIdentityRecord(prior), l)
+		}
+		if why == "" && (isUnset(lookup(l, "username")) || isUnset(lookup(r, "username")) ||
+			isUnset(lookup(l, "type")) || isUnset(lookup(r, "type"))) {
+			why = "missing account identity"
+		}
+		if why != "" {
 			// The spelling written out is this machine's.
 			name := entryName(lm)
 			names = append(names, name)

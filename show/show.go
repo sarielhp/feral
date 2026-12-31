@@ -226,8 +226,20 @@ func Render(opts Options, w io.Writer, config *cfg_g.Config, msgID email.ID, fol
 	}
 
 	processed := pgp.Process(context.Background(), rawBytes, pgp.Options{Verify: true, Decrypt: true})
+	return processedMessage{id: msgID, folder: folderName, entity: processed}.render(opts, w, config)
+}
+
+// Both formats describe the same verified or decrypted entity.
+type processedMessage struct {
+	id     email.ID
+	folder string
+	entity pgp.Result
+}
+
+func (m processedMessage) render(opts Options, w io.Writer, config *cfg_g.Config) error {
+	processed := m.entity
 	if opts.JSON {
-		return renderJSON(w, msgID, folderName, processed)
+		return renderJSON(w, m.id, m.folder, processed)
 	}
 
 	parsed, err := mail.ReadMessage(bytes.NewReader(processed.Raw))
@@ -235,7 +247,7 @@ func Render(opts Options, w io.Writer, config *cfg_g.Config, msgID email.ID, fol
 		return fmt.Errorf("failed to parse email: %w", err)
 	}
 
-	printMessageHeaders(w, parsed, msgID, folderName)
+	printMessageHeaders(w, parsed, m.id, m.folder, attachedNames(processed.Raw))
 	printSecurityLine(w, processed.Status)
 
 	if opts.Web {
@@ -316,7 +328,20 @@ func plainBodyOf(rawBytes []byte) string {
 	return email.EmbedOSC8Hyperlinks(body)
 }
 
-func printMessageHeaders(w io.Writer, parsed *mail.Message, msgID email.ID, folderName string) {
+// attachedNames is the name of every file attached to the message.
+func attachedNames(rawBytes []byte) []string {
+	atts, err := email.ExtractAttachments(rawBytes)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(atts))
+	for _, a := range atts {
+		names = append(names, a.Filename)
+	}
+	return names
+}
+
+func printMessageHeaders(w io.Writer, parsed *mail.Message, msgID email.ID, folderName string, attached []string) {
 	dec := new(mime.WordDecoder)
 	subject := email.DecodeHeader(dec, parsed.Header.Get("Subject"))
 	from := email.DecodeHeader(dec, parsed.Header.Get("From"))
@@ -352,6 +377,10 @@ func printMessageHeaders(w io.Writer, parsed *mail.Message, msgID email.ID, fold
 	fmt.Fprintln(w, app.ColorBold.Sprint(subject))
 	fmt.Fprint(w, app.ColorBoldYellow.Sprintf("Date:       "))
 	fmt.Fprintln(w, app.ColorWhite.Sprint(date))
+	if len(attached) > 0 {
+		fmt.Fprint(w, app.ColorBoldYellow.Sprintf("Attached:   "))
+		fmt.Fprintln(w, app.ColorWhite.Sprint(strings.Join(attached, "; ")))
+	}
 	fmt.Fprintln(w, app.ColorBoldCyan.Sprint("----------------------------------------------------------------------"))
 }
 

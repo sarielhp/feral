@@ -135,7 +135,7 @@ func (s ContactService) ImportMutt(config *cfg_g.Config, customPath string) erro
 		s.rep().Infof("[DRY-RUN] Would import %d contacts from %s into %s; nothing written\n", len(newContacts), targetPath, bookPath)
 		return nil
 	}
-	if _, err := contacts.Update(bookPath, func(book *contacts.Book) error {
+	if _, err := contacts.UpdateNoStamp(bookPath, func(book *contacts.Book) error {
 		contacts.UpdateSource(book, "mutt", newContacts)
 		return nil
 	}); err != nil {
@@ -179,10 +179,10 @@ func (s ContactService) SyncGoogle(config *cfg_g.Config, accountName string) err
 		return err
 	}
 
-	sourcePrefix := fmt.Sprintf("google:%s", acc.Name)
+	source := fmt.Sprintf("google:%s", acc.Name)
 	bookPath := contacts.DefaultPath(config)
-	if _, err := contacts.Update(bookPath, func(book *contacts.Book) error {
-		contacts.UpdateSource(book, sourcePrefix, newContacts)
+	if _, err := contacts.UpdateNoStamp(bookPath, func(book *contacts.Book) error {
+		contacts.UpdateSource(book, source, newContacts)
 		return nil
 	}); err != nil {
 		return err

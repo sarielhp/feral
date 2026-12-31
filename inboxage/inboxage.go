@@ -30,6 +30,10 @@ const MinMaxAge = time.Minute
 // loop that runs it.
 const CheckTimeout = 30 * time.Second
 
+// AlertGrace is how long a relay must stay stale or uncheckable before it is
+// announced, so a passing network failure or a late fetch says nothing.
+const AlertGrace = 30 * time.Minute
+
 // ErrBadMaxAge reports an inbox_max_age that is not a usable duration.
 var ErrBadMaxAge = errors.New("inbox_max_age must be a duration of at least 1m, such as 15m")
 

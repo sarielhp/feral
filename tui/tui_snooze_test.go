@@ -2,12 +2,15 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/snooze"
+	"github.com/sarielhp/feral/when"
 )
 
 // typeLine types text into whatever prompt is open, spaces included.
@@ -121,6 +124,37 @@ func TestSnoozeKeyInSnoozedKeepsRow(t *testing.T) {
 	if got := snoozeRecord(t, root); len(got) != 1 || got[0].ID != id {
 		t.Errorf("record = %+v", got)
 	}
+}
+
+// The snooze prompt's absolute example is tomorrow at 09:00 from the clock,
+// so it reads as a time package when accepts and is still in the future.
+func TestSnoozePromptExampleIsTomorrowFromTheClock(t *testing.T) {
+	m, _, _ := setupTestComposeModel(t, false)
+	m.emails = []email.Email{{ID: "snz-example", Subject: "Later"}}
+	m.eIdx, m.selectedID, m.mode = 0, "snz-example", modeIndex
+
+	before := time.Now()
+	press(m, "H")
+	after := time.Now()
+	prompt, ok := m.topBarPrompt()
+	if !ok {
+		t.Fatal("H did not open the snooze prompt")
+	}
+	want := func(now time.Time) string {
+		day := now.AddDate(0, 0, 1)
+		return time.Date(day.Year(), day.Month(), day.Day(), 9, 0, 0, 0, now.Location()).Format("2006-01-02 15:04")
+	}
+	if !strings.Contains(prompt.label, want(before)) && !strings.Contains(prompt.label, want(after)) {
+		t.Errorf("snooze prompt = %q, want tomorrow 09:00 from the clock", prompt.label)
+	}
+	example := want(before)
+	if !strings.Contains(prompt.label, example) {
+		example = want(after)
+	}
+	if _, err := when.Future(example, before); err != nil {
+		t.Errorf("snooze example %q is not a future time when parsed: %v", example, err)
+	}
+	press(m, "esc")
 }
 
 // Under --dry-run H says what it would do instead of asking.

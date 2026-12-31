@@ -13,6 +13,7 @@ import (
 
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cfg_g"
+	"github.com/sarielhp/feral/mute"
 
 	"github.com/sarielhp/clihelp"
 )
@@ -75,60 +76,71 @@ func resolveSSHTarget(target string) (string, error) {
 	return fmt.Sprintf("%s@%s", current.Username, host), nil
 }
 
-func collectMigrationFiles(configDir string) ([]string, error) {
-	var files []string
-	always := []string{"config.json", "contacts.json"}
-	for _, name := range always {
-		path := filepath.Join(configDir, name)
-		if _, err := os.Stat(path); err == nil {
-			files = append(files, path)
-		}
-	}
-
-	patterns := []string{"credentials.json", "token.json", "token_*.json", "outlook_token_*.json"}
-	for _, pattern := range patterns {
-		matches, err := filepath.Glob(filepath.Join(configDir, pattern))
-		if err != nil {
-			return nil, fmt.Errorf("migrate: failed to glob %s: %w", pattern, err)
-		}
-		files = append(files, matches...)
-	}
-
-	// Each account's settings, lists, rules and signature live in its own
-	// directory; without them the remote had the accounts and none of that.
-	accountFiles, err := regularFilesUnder(filepath.Join(configDir, "accounts"))
+// Enumerate the configured identities, never every file under accounts or
+// every token matching a glob. An inactive account can still have files.
+func collectMigrationFiles(configDir string, ops AccountOps) ([]string, error) {
+	configPath := filepath.Join(configDir, "config.json")
+	fc, err := cfg_g.LoadConfigFile(configPath)
 	if err != nil {
 		return nil, err
 	}
-	files = append(files, accountFiles...)
-
-	tokensDir := filepath.Join(configDir, "tokens")
-	if entries, readErr := os.ReadDir(tokensDir); readErr == nil {
-		for _, entry := range entries {
-			files = append(files, filepath.Join(tokensDir, entry.Name()))
+	if err := checkTokenOwners(ops, configDir, *fc.Accounts); err != nil {
+		return nil, err
+	}
+	candidates := []string{configPath, filepath.Join(configDir, "contacts.json")}
+	parts := slices.Concat(cfg_g.SharedFiles[1:], []string{cfg_g.SignatureFile, mute.FileName})
+	for _, acc := range *fc.Accounts {
+		dir, err := cfg_g.AccountDirOnDisk(configDir, acc.Name)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkMigrationDir(dir); err != nil {
+			return nil, err
+		}
+		for _, name := range parts {
+			candidates = append(candidates, filepath.Join(dir, name))
+		}
+		if strings.EqualFold(acc.Type, "gmail") {
+			candidates = append(candidates, filepath.Join(configDir, "credentials.json"))
+		}
+		for _, p := range ops.TokenFiles(configDir, acc) {
+			if !strings.HasSuffix(p, setAsideSuffix) {
+				candidates = append(candidates, p)
+			}
 		}
 	}
-	return files, nil
+	return regularMigrationFiles(candidates)
 }
 
-// regularFilesUnder is every regular file below dir; none when dir does not
-// exist.
-func regularFilesUnder(dir string) ([]string, error) {
+func checkMigrationDir(dir string) error {
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("migrate: cannot verify directory %s", path)
+		}
+	}
+	return nil
+}
+
+func regularMigrationFiles(candidates []string) ([]string, error) {
 	var files []string
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if errors.Is(err, os.ErrNotExist) && path == dir {
-			return filepath.SkipDir
+	for _, path := range candidates {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if d.Type().IsRegular() {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("migrate: %s is not a regular file", path)
+		}
+		if !slices.Contains(files, path) {
 			files = append(files, path)
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("migrate: listing %s: %w", dir, err)
 	}
 	return files, nil
 }
@@ -209,7 +221,7 @@ func migrateRun(session *Session, target string) error {
 	}
 
 	configDir := session.Config.ConfigDir
-	files, err := collectMigrationFiles(configDir)
+	files, err := collectMigrationFiles(configDir, session.accounts())
 	if err != nil {
 		return err
 	}
@@ -219,7 +231,7 @@ func migrateRun(session *Session, target string) error {
 
 	// Copying credentials to another machine is the opposite of read-only. It
 	// used to run under --read-only and --dry-run alike.
-	if session.Config.ReadOnly {
+	if session.Config.ReadOnly || session.Config.DryRun {
 		fmt.Fprintf(session.out(), "[DRY-RUN] would copy %d file(s) to %s:~/.config/%s (or ~/.config/%s where only that exists):\n",
 			len(files), sshTarget, app.AppName, cfg_g.LegacyAppName)
 		for _, src := range files {

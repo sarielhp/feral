@@ -14,6 +14,7 @@ import (
 	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/mailops"
 	"github.com/sarielhp/feral/organize"
+	"github.com/sarielhp/feral/outbox"
 	"github.com/sarielhp/feral/report"
 	"github.com/sarielhp/feral/screener"
 	"github.com/sarielhp/feral/watcher"
@@ -54,18 +55,34 @@ func (s WatchService) Watch(ctx context.Context, config *cfg_g.Config, opts watc
 	if config == nil {
 		return cfg_g.ErrNoAccounts
 	}
+	// The run's own copy: a reload replaces its accounts between polls.
+	running := *config
+	config = &running
+	disk := newAccountReload(config.ConfigDir)
 	waker := SnoozeService{Rep: rep}.waker(config, watchedName(config, opts.Account))
 	// One checker for the run, like the waker: a reminder surfaced (or
 	// one whose check fails) is reported once, not on every poll.
 	checker := FollowupService{Rep: rep}.checker(config, watchedName(config, opts.Account))
+	flushed := flushFailures{}
 	return watcher.Run(ctx, watcher.Deps{
 		Config:   config,
 		Reporter: rep,
+		Reload: func() (bool, error) {
+			accounts, changed, err := disk.changed()
+			if !changed {
+				return false, err
+			}
+			config.Accounts = accounts
+			waker.Accounts = accounts
+			checker.Accounts, checker.OwnAddresses = accounts, config.OwnAddresses()
+			return true, nil
+		},
 		ClientFor: func(acc cfg_acc.AccountConfig) (mailclient.Reader, error) {
 			return mailops.NewMailClient(acc, config, rep)
 		},
 		Flush: func() error {
-			_, err := OutboxService{Rep: rep}.Flush(config)
+			results, err := OutboxService{Rep: rep}.Flush(config)
+			flushed.report(rep, results)
 			return err
 		},
 		Wake: func(ctx context.Context, now time.Time) error {
@@ -105,6 +122,25 @@ func (s WatchService) Watch(ctx context.Context, config *cfg_g.Config, opts watc
 			return screenFromInbox(client, ids)
 		},
 	}, opts)
+}
+
+// flushFailures is the last failure reported for each queued message. A flush
+// runs on every poll, so each is said once, and again when its reason changes.
+type flushFailures map[string]string
+
+func (f flushFailures) report(rep report.Reporter, results []outbox.FlushResult) {
+	for _, r := range results {
+		if r.Err == "" {
+			delete(f, r.ID)
+			continue
+		}
+		// One held, or sent and not removed, was reported by the flush itself.
+		if r.Held || r.Success || f[r.ID] == r.Err {
+			continue
+		}
+		f[r.ID] = r.Err
+		rep.Warnf("watch: %s: queued message not sent: %s (%s): %s", r.Account, r.Subject, r.ID, r.Err)
+	}
 }
 
 // watchedName is the name of the one account a watch was limited to, as the

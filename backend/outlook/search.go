@@ -2,7 +2,6 @@ package outlook
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/report"
 )
 
 // graphSearchPageSize bounds one Graph request.
@@ -61,7 +61,11 @@ func (c *client) SearchEmails(query string, limit int) ([]email.ID, error) {
 	// for -- Graph reports the preference applied and ignores it (checked
 	// against a live account); folder listings and $filter honour it. The
 	// results are translated, or none of them would match the cache.
-	return (&IDTranslator{client: c.client}).toImmutable(context.Background(), ids)
+	immutable, err := (&IDTranslator{client: c.client}).toImmutable(context.Background(), ids)
+	if err == nil && len(immutable) < len(ids) {
+		report.Or(c.rep).Warnf("Omitted %d Outlook results with unresolved immutable IDs\n", len(ids)-len(immutable))
+	}
+	return immutable, err
 }
 
 func buildGraphSearchURL(query string, top int) string {
@@ -95,7 +99,7 @@ func (c *client) fetchSearchPage(urlStr string) (ids []email.ID, nextLink string
 		Value    []struct{ ID string } `json:"value"`
 		NextLink string                `json:"@odata.nextLink"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBody(resp.Body, &res); err != nil {
 		return nil, "", fmt.Errorf("outlook search: decoding response: %w", err)
 	}
 	for _, m := range res.Value {

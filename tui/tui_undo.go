@@ -15,6 +15,7 @@ import (
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/snooze"
 	"github.com/sarielhp/feral/spam"
 )
 
@@ -37,8 +38,7 @@ import (
 // a blocked sender (a rule change), a move into another account, an Outlook
 // account whose message IDs change on every move.
 
-// undoKey undoes the last move. u was taken -- it unspams, and within three
-// seconds of S undoes the spam mark -- and z is Gmail's undo key.
+// undoKey undoes the last move. u is unspam, and z is Gmail's undo key.
 const undoKey = "z"
 
 // undoStackDepth is how many actions the session can undo.
@@ -55,8 +55,8 @@ type undoBatch struct {
 	from    label.Folder
 	to      label.Folder
 	ids     []email.ID
-	// overrides is each message's spam override before an action that
-	// dropped the cached copy along with its record.
+	// overrides is each message's spam override, none included, before an
+	// action that set one or dropped the cached copy along with its record.
 	overrides map[email.ID]msg.Override
 	// training is what a spam mark taught bogofilter about each message,
 	// which undo takes back once the message is out of the spam folder.
@@ -76,6 +76,10 @@ type undoBatch struct {
 	// Screener folder and removes the approval only when it added it.
 	approvedSender string
 	approvedAdded  bool
+	// snoozeRoot, when non-empty, is the download directory whose snooze
+	// record this move wrote: undo moves the message back first and only
+	// then withdraws the record, since the record is what brings it back.
+	snoozeRoot string
 	// blocked says why this batch cannot be moved back, or is empty.
 	blocked string
 }
@@ -134,19 +138,15 @@ func newUndoBatch(cl mailclient.MailClient, from, to label.Folder, ids []email.I
 	return b
 }
 
-// priorOverrides reads the override of each message an action is about to
-// drop from the cache, keeping only those the user set.
+// priorOverrides reads the override of each cached message an action is about
+// to change or drop from the cache. No override is recorded as such: a spam
+// mark sets one, and undo has to take it away again.
 func priorOverrides(account cachedir.Account, ids []email.ID) map[email.ID]msg.Override {
-	var out map[email.ID]msg.Override
+	out := make(map[email.ID]msg.Override, len(ids))
 	for _, id := range ids {
-		info, err := msg.GetInfo(account, id)
-		if err != nil || info.Override == msg.OverrideNone {
-			continue
+		if info, err := msg.GetInfo(account, id); err == nil {
+			out[id] = info.Override
 		}
-		if out == nil {
-			out = make(map[email.ID]msg.Override)
-		}
-		out[id] = info.Override
 	}
 	return out
 }
@@ -166,7 +166,11 @@ func (m *tuiModel) recordUndo(e undoEntry) string {
 		return ""
 	}
 	for _, b := range e.batches {
-		m.forgetUndo(b.ids)
+		keys := make([]email.ID, len(b.ids))
+		for i, id := range b.ids {
+			keys[i] = scopedID(b.account, id)
+		}
+		m.forgetUndo(keys)
 	}
 	m.undoStack = append(m.undoStack, e)
 	if len(m.undoStack) > undoStackDepth {
@@ -251,7 +255,7 @@ func withoutIDs(batches []undoBatch, gone map[email.ID]bool) []undoBatch {
 	for _, b := range batches {
 		ids := make([]email.ID, 0, len(b.ids))
 		for _, id := range b.ids {
-			if !gone[id] {
+			if !gone[id] && !gone[scopedID(b.account, id)] {
 				ids = append(ids, id)
 			}
 		}
@@ -275,11 +279,18 @@ func (m *tuiModel) undoLast() (tea.Model, tea.Cmd) {
 		return m, m.undoStatus(fmt.Sprintf("Cannot undo %s: %s", top.title(), top.final))
 	}
 	if why := m.undoRefusal(top); why != "" {
+		if m.isAccountReadOnly() {
+			m.err, m.showError = nil, false
+			m.saveStatus = why
+			m.saveStatusTime = time.Now()
+			return m, nil
+		}
 		m.err = errors.New(why)
 		m.showError = true
 		return m, nil
 	}
 	m.undoStack = m.undoStack[:len(m.undoStack)-1]
+	m.undoSpamBanner = ""
 	m.saveStatus = "Undoing: " + top.title() + "..."
 	m.saveStatusTime = time.Now()
 	return m, func() tea.Msg {
@@ -370,12 +381,33 @@ func (m *tuiModel) reverseBatch(b undoBatch) error {
 		return errors.Join(
 			fmt.Errorf("moving back to %s: %w", b.to, err),
 			restoreOverrides(cl, subsetByID(b.overrides, accepted)),
-			untrainSpam(cl, subsetByID(b.training, accepted)))
+			untrainSpam(cl, subsetByID(b.training, accepted)),
+			withdrawSnooze(b, accepted))
 	}
 	if err := unapproveBatch(cl, b); err != nil {
 		return err
 	}
-	return errors.Join(restoreOverrides(cl, b.overrides), untrainSpam(cl, b.training))
+	return errors.Join(restoreOverrides(cl, b.overrides), untrainSpam(cl, b.training), withdrawSnooze(b, b.ids))
+}
+
+// withdrawSnooze removes each restored message's snooze record, after its
+// move back succeeded: a record kept for a message back in its folder would
+// be re-woken later, and a record removed before the move failed would strand
+// the message in Snoozed.
+func withdrawSnooze(b undoBatch, ids []email.ID) error {
+	if b.snoozeRoot == "" || len(ids) == 0 {
+		return nil
+	}
+	var errs []error
+	for _, id := range ids {
+		if err := snooze.Remove(b.snoozeRoot, b.account, id); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", id, err))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("moved back, but the snooze record was not withdrawn: %w", err)
+	}
+	return nil
 }
 
 // unapproveBatch takes back a screener approval undo is reversing, once
@@ -454,8 +486,9 @@ func subsetByID[V any](in map[email.ID]V, ids []email.ID) map[email.ID]V {
 	return out
 }
 
-// restoreOverrides downloads each message back into the cache -- the action
-// removed it -- and sets the override it had.
+// restoreOverrides sets the override each message had, first downloading one
+// the action removed from the cache. A message that had none is not worth a
+// download: a copy not in the cache has no override either.
 func restoreOverrides(cl mailclient.MailClient, overrides map[email.ID]msg.Override) error {
 	if len(overrides) == 0 || cl.Config() == nil {
 		return nil
@@ -463,6 +496,9 @@ func restoreOverrides(cl mailclient.MailClient, overrides map[email.ID]msg.Overr
 	account := cl.Config().AccountCache
 	var errs []error
 	for id, o := range overrides {
+		if cached, err := msg.Exists(account, id); o == msg.OverrideNone && err == nil && !cached {
+			continue
+		}
 		if _, err := cl.GetRawMessage(id); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 			continue
@@ -493,14 +529,18 @@ func (m *tuiModel) handleUndoDone(msg undoDoneMsg) (tea.Model, tea.Cmd) {
 			m.screener.groups = m.screenerGroupsFromCache(m.screener.folder)
 			m.screener.clampCursor()
 		}
-		return m, nil
+		return m, m.withFolderRefresh(nil)
 	}
 	if m.currentF == "" || isSearchView(m.currentF) || isVirtualView(m.currentF) {
-		return m, nil
+		return m, m.withFolderRefresh(nil)
 	}
 	if msg.err == nil {
 		// An undo with nothing restored here clears any earlier name.
 		m.triageRestoreID = m.triageRestoreAfterUndo(msg.batches)
+		if id := undoRestoredID(msg.batches, m.currentF); id != "" {
+			m.selectedID = id
+			m.folderJustChanged = false
+		}
 	}
-	return m, m.loadEmailsCmd(m.currentF)
+	return m, m.withFolderRefresh(m.loadEmailsCmd(m.currentF))
 }

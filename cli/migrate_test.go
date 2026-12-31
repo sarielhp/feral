@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sarielhp/feral/cfg_acc"
 )
 
 func TestResolveSshTarget_ValidTargets(t *testing.T) {
@@ -163,18 +165,26 @@ func TestRemoteConfigDirScript(t *testing.T) {
 func TestCollectMigrationFiles(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{
-		"config.json":                  `{}`,
+		"config.json":                  `{"accounts":[{"name":"gmail","type":"gmail"},{"name":"work","type":"outlook"}]}`,
 		"contacts.json":                `{}`,
 		"credentials.json":             `{}`,
 		"token_gmail.json":             `{}`,
 		"outlook_token_work_1a2b.json": `{}`,
-		"accounts/work/account.json":   `{}`,
+		"accounts/work/account.json":   `{"name":"work","type":"outlook"}`,
+		"accounts/gone/account.json":   `{"name":"gone","password":"never-copy"}`,
+		"token_gone.json":              `{}`,
+		"token_gmail.json.prev":        `{}`,
 		"accounts/work/rules.json":     `[]`,
 		"accounts/work/signature.txt":  "sig",
 		"logs/feral.log":               "not copied",
 		"trained_uids.json":            "not copied",
 	})
-	files, err := collectMigrationFiles(dir)
+	ops := stubAccounts{TokenFilesFn: func(dir string, acc cfg_acc.AccountConfig) []string {
+		name := map[string]string{"gmail": "token_gmail.json", "work": "outlook_token_work_1a2b.json"}[acc.Name]
+		path := filepath.Join(dir, name)
+		return []string{path, path + setAsideSuffix}
+	}}
+	files, err := collectMigrationFiles(dir, ops)
 	if err != nil {
 		t.Fatal(err)
 	}

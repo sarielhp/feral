@@ -69,7 +69,7 @@ func TestSendLaterPromptInvalidPastAndEsc(t *testing.T) {
 	if problems := m.stateProblems(); len(problems) != 0 {
 		t.Fatalf("state problems with the prompt open: %v", problems)
 	}
-	if view := m.View(); !strings.Contains(view, "Send when? (e.g. +2h, tomorrow 8am, 2026-12-20 08:00)") {
+	if view := m.View(); !strings.Contains(view, "Send when? (e.g. +2h, tomorrow 8am, 2026-12-21 08:00)") {
 		t.Fatalf("prompt text missing from the screen:\n%s", view)
 	}
 

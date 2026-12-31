@@ -48,12 +48,13 @@ func settleFlaggedRows(rows []email.Email, msg bulkFlagDoneMsg) {
 		accepted[id] = true
 	}
 	for i := range rows {
-		was, ok := msg.prev[rows[i].ID]
+		key := flagKey(rows[i].Account, rows[i].ID, msg.prev)
+		was, ok := msg.prev[key]
 		if !ok {
 			continue
 		}
 		rows[i].Flagged = was
-		if accepted[rows[i].ID] {
+		if accepted[key] {
 			rows[i].Flagged = msg.flagged
 		}
 	}
@@ -75,7 +76,7 @@ func (m *tuiModel) toggleFlagCurrentEmail() (tea.Model, tea.Cmd) {
 		if id == "" {
 			return m, nil
 		}
-		ids = []email.ID{id}
+		ids = []email.ID{m.scopedSelection(id)}
 	}
 	verb := "flag"
 	allFlagged := len(ids) > 0
@@ -106,12 +107,12 @@ func (m *tuiModel) toggleFlagCurrentEmail() (tea.Model, tea.Cmd) {
 	}
 	flagged := !allFlagged
 	for i := range m.emails {
-		if _, ok := prev[m.emails[i].ID]; ok {
+		if _, ok := prev[m.rowKey(m.emails[i])]; ok {
 			m.emails[i].Flagged = flagged
 		}
 	}
 	for i := range m.rawEmails {
-		if _, ok := prev[m.rawEmails[i].ID]; ok {
+		if _, ok := prev[m.rowKey(m.rawEmails[i])]; ok {
 			m.rawEmails[i].Flagged = flagged
 		}
 	}
@@ -140,7 +141,9 @@ func (m *tuiModel) dispatchBulkFlagged(p actionPlan, ids []email.ID, flagged boo
 		err := b.client.SetFlagged(b.ids, flagged)
 		accepted := mailclient.AcceptedIDs(b.ids, err)
 		if len(accepted) > 0 {
-			out.done = append(out.done, accepted...)
+			for _, id := range accepted {
+				out.done = append(out.done, flagKey(accountLabel(b.client), id, prev))
+			}
 			out.undo = append(out.undo, newFlagUndoBatch(b.client, accepted, prev, b.folder))
 		}
 		if err != nil {
@@ -151,6 +154,14 @@ func (m *tuiModel) dispatchBulkFlagged(p actionPlan, ids []email.ID, flagged boo
 	return out
 }
 
+func flagKey(account string, id email.ID, prev map[email.ID]bool) email.ID {
+	key := scopedID(account, id)
+	if _, ok := prev[key]; ok {
+		return key
+	}
+	return id
+}
+
 // newFlagUndoBatch records that cl set the flag on ids in folder, and
 // the state each had before, so undo restores it message by message. A
 // flag change moves nothing, so the batch carries no from/to folders
@@ -159,7 +170,7 @@ func (m *tuiModel) dispatchBulkFlagged(p actionPlan, ids []email.ID, flagged boo
 func newFlagUndoBatch(cl mailclient.MailClient, ids []email.ID, prev map[email.ID]bool, folder string) undoBatch {
 	b := undoBatch{client: cl, ids: ids, folder: folder, flagged: make(map[email.ID]bool, len(ids))}
 	for _, id := range ids {
-		b.flagged[id] = prev[id]
+		b.flagged[id] = prev[flagKey(accountLabel(cl), id, prev)]
 	}
 	if cl != nil && cl.Config() != nil {
 		b.account = string(cl.Config().SelectedAccount)

@@ -54,7 +54,7 @@ const liveEnvVar = "FERAL_LIVE"
 // explicitly requested and an account actually exists.
 func liveConfig(t *testing.T) *cfg_g.Config {
 	t.Helper()
-	if testenv.Getenv(t, liveEnvVar) == "" {
+	if testenv.Getenv(t, liveEnvVar) != "1" {
 		t.Skipf("live tests are opt-in; set %s=1 to run them", liveEnvVar)
 	}
 	// The loader that writes nothing: a test may not move or rewrite the

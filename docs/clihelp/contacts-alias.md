@@ -6,12 +6,12 @@ parent: 'feral contacts'
 
 # feral contacts alias
 
-Give a contact a nickname, rename one by naming it, or remove one, in the contacts book (contacts.json) the TUI's alias browser edits. `contacts alias set <who> <alias>` takes an address, or an existing alias, which it then renames. A nickname another contact already answers to is refused unless --rename-old renames theirs to <alias>_old. Under --read-only this is allowed, as in the TUI, because it records nothing about the server; under --dry-run it is refused and nothing is written.
+Give a contact a nickname, rename one by naming it, or remove one, in the contacts book (contacts.json) the TUI's alias browser edits. `contacts alias set <who> <alias>` takes an address, or an existing alias, which it then renames. A nickname another contact already answers to is refused unless --rename-old renames theirs to <alias>_old. `contacts alias export` and `import` move the stamps as one block, `sync` does that between the machines in config.json over ssh, and `log` lists the stamps newest first. Under --read-only setting, removing and importing are allowed, as in the TUI, because they record nothing about the server; under --dry-run they are refused and nothing is written.
 
 ## Usage
 
 ```
-feral contacts alias <set|rm> ...
+feral contacts alias <set|rm|export|import|sync|log> ...
 ```
 
 ## Subcommands
@@ -20,6 +20,10 @@ feral contacts alias <set|rm> ...
 |---------|-------------|
 | [set](contacts-alias-set.md) | Give a contact an alias. |
 | [rm (del)](contacts-alias-rm.md) | Remove a contact alias. |
+| [export](contacts-alias-export.md) | Print this machine's alias stamps. |
+| [import](contacts-alias-import.md) | Apply alias stamps from stdin. |
+| [sync](contacts-alias-sync.md) | Sync contact aliases with other machines. |
+| [log](contacts-alias-log.md) | List alias changes newest first. |
 
 ## Flags
 
@@ -39,6 +43,7 @@ feral contacts alias <set|rm> ...
 - `feral contacts alias set dror@example.com dror` — Give Dror the alias dror
 - `feral contacts alias set dror d.cohen --rename-old` — Rename another holder's dror to dror_old
 - `feral contacts alias rm dror` — Remove the alias dror
+- `feral contacts alias sync` — Sync aliases with your other machines
 
 ---
 

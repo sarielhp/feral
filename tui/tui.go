@@ -65,6 +65,9 @@ type errMsg struct {
 
 type foldersLoadedMsg struct {
 	folders []label.Item
+	err     error
+	client  mailclient.MailClient
+	gen     uint64
 }
 
 type emailsLoadedMsg struct {
@@ -88,6 +91,8 @@ type emailsLoadedMsg struct {
 }
 
 type detailMsg struct {
+	owner    email.ID
+	original [32]byte
 	// id is the message this load was asked for: a reply that lands
 	// after the cursor has moved on names another message and is dropped.
 	id          email.ID
@@ -177,16 +182,28 @@ func (m *tuiModel) clearPending(ids []email.ID) {
 }
 
 type tuiModel struct {
-	mode               int
-	folders            []label.Item
-	emails             []email.Email
-	rawEmails          []email.Email
-	expandedThreads    map[threadKey]bool
-	detachedIDs        map[email.ID]bool
-	attachedIDs        map[email.ID]bool
-	detachedThreadRoot map[email.ID]threadKey
-	lastSaveDir        string // where the last save dialog of this session saved, offered as a jump
-	eIdx               int
+	mode                    int
+	folders                 []label.Item
+	emails                  []email.Email
+	rawEmails               []email.Email
+	expandedThreads         map[threadKey]bool
+	pendingThreadExpansions map[email.ID]map[threadKey]bool
+	detachedIDs             map[email.ID]bool
+	attachedIDs             map[email.ID]bool
+	detachedThreadRoot      map[email.ID]threadKey
+	lastSaveDir             string // where the last save dialog of this session saved, offered as a jump
+	eIdx                    int
+	// openID is the message the reader or the preview shows, set when its
+	// load starts. selectedID is the list cursor, which a reload moves when
+	// that message leaves the folder; the keys must keep meaning the text on
+	// screen. detailID is the message whose body has landed. openGone is
+	// openID once a reload no longer lists it.
+	openID             email.ID
+	openAccount        string
+	attachmentOwner    email.ID
+	attachmentOriginal [32]byte
+	detailID           email.ID
+	openGone           email.ID
 	tree               []*label.TreeNode
 	entries            []label.TreeEntry
 	cursor             int
@@ -223,24 +240,25 @@ type tuiModel struct {
 	searchQuery    string
 	// rowsBeforeFilter is how many rows the list filter was applied to:
 	// the header's "X of Y shown" denominator while a filter is active.
-	rowsBeforeFilter   int
-	fuzzySearch        bool
-	fuzzyGlobal        bool
-	savedRawEmails     []email.Email
-	savedCurrentF      string
-	detailSearch       string
-	inDetailSearch     bool
-	inPipePrompt       bool
-	pipeCommand        string
-	taggedIDs          map[email.ID]bool
-	inTagPrefix        bool
-	inTagPatternPrompt bool
-	tagPatternQuery    string
-	bulkMovingToFolder bool
-	inRemoteSearch     bool
-	remoteSearchQuery  string
-	remoteSearchLimit  int  // limit the search view was fetched with
-	remoteSearchMore   bool // the search view filled its limit
+	rowsBeforeFilter     int
+	fuzzySearch          bool
+	fuzzyGlobal          bool
+	savedRawEmails       []email.Email
+	savedCurrentF        string
+	savedExpandedThreads map[threadKey]bool
+	detailSearch         string
+	inDetailSearch       bool
+	inPipePrompt         bool
+	pipeCommand          string
+	taggedIDs            map[email.ID]bool
+	inTagPrefix          bool
+	inTagPatternPrompt   bool
+	tagPatternQuery      string
+	bulkMovingToFolder   bool
+	inRemoteSearch       bool
+	remoteSearchQuery    string
+	remoteSearchLimit    int  // limit the search view was fetched with
+	remoteSearchMore     bool // the search view filled its limit
 	// convCancel cancels the conversation build in flight (V), and
 	// convGen counts builds so a reply landing after Esc -- which bumps
 	// the generation -- is told apart from the build on screen.
@@ -264,6 +282,7 @@ type tuiModel struct {
 	bk                *Backend
 	rep               report.Reporter
 	showError         bool
+	overlayBase       bool // drawing the screen beneath a dimmed overlay
 	showDiag          bool
 	diagVp            viewport.Model
 	attachments       []email.Attachment
@@ -352,11 +371,10 @@ type tuiModel struct {
 	folderPositions map[string]email.ID
 	// history and forward are the views Back and Forward reopen, oldest
 	// first. quitConfirmOpen is the dialog Esc opens with nothing to go back
-	// to, opened at quitConfirmAt; sentToastUntil ends "Message sent".
+	// to; sentToastUntil ends "Message sent".
 	history         []historyEntry
 	forward         []historyEntry
 	quitConfirmOpen bool
-	quitConfirmAt   time.Time
 	sentToastUntil  time.Time
 	// virtualBox is the saved set the view was opened from, kept because only
 	// it records the folder each of its rows came from, which is the source
@@ -422,19 +440,24 @@ type tuiModel struct {
 	// inSendLaterPrompt is compose's Ctrl+Y "send when?" prompt, its typed
 	// text and the error of the last unreadable time, shown in the prompt
 	// itself while it stays open.
-	inSendLaterPrompt         bool
-	sendLaterQuery            string
-	sendLaterErr              string
-	saveNameKind              saveNameKind
-	saveNameQuery             string
-	lastSpammedID             email.ID
-	lastSpammedTime           time.Time
-	undoSpamBanner            string
-	summaryQueue              []email.ID
-	summaryInFlight           bool
-	currentSummarizingID      email.ID
-	waitingUserSummaryID      email.ID
-	meetingWaitID             email.ID
+	inSendLaterPrompt    bool
+	sendLaterQuery       string
+	sendLaterErr         string
+	saveNameKind         saveNameKind
+	saveNameQuery        string
+	foldersFetching      bool
+	foldersFetchPending  bool
+	foldersFetchGen      uint64
+	lastSpammedTime      time.Time
+	undoSpamBanner       string
+	summaryQueue         []email.ID
+	summaryInFlight      bool
+	currentSummarizingID email.ID
+	waitingUserSummaryID email.ID
+	meetingWaitID        email.ID
+	// originalWait is the fetch a reply or forward is waiting for, by its
+	// originalSeq; zero when none is.
+	originalWait, originalSeq uint64
 	savingMessageToFolder     bool
 	savingMessageID           email.ID
 	savingMessageSourceFolder string
@@ -443,50 +466,55 @@ type tuiModel struct {
 	saveHelpOpen              bool
 	sortOption                SortOption
 	sortReverse               bool
-	sortMenuOpen              bool
-	sortMenuReverse           bool // the menu was opened with O: its choice sorts descending
-	sortMenuCursor            int
-	summaryParsedCache        map[email.ID]llm.ParsedSummary
-	showDeadlinesAgenda       bool
-	deadlinesVp               viewport.Model
-	deadlinesCursor           int
-	deadlinesList             []deadlineEntry
-	icsModalOpen              bool
-	icsFilename               string
-	icsData                   []byte
-	icsEvent                  *calendar.ICSEvent
-	icsEvents                 []*calendar.ICSEvent
-	icsEventIdx               int
-	icsCheckStatus            icsCheckStatus
-	blockModalOpen            bool
-	removeConfirm             *removeConfirmation // d or S asking first
-	blockSenderName           string
-	blockSenderEmail          string
-	blockMessageID            email.ID
-	unsubDialog               *unsubPrompt // the unsubscribe confirmation (X), open while set
-	icsInCalendar             bool
-	icsDiscrepancy            string
-	icsCheckErr               string
-	icsAddStatus              string
-	icsVp                     viewport.Model
-	attModalOpen              bool
-	attPreviewAtt             email.Attachment
-	attPreviewVp              viewport.Model
-	attPreviewStatus          string
-	attPreviewStatusTime      time.Time
-	attachmentLineOffset      int
-	detailSplitOpen           bool
-	rightPaneFocus            bool
-	hideRightPane             bool
-	rightVp                   viewport.Model
-	rightVpAttFilename        string
-	attachmentListOpen        bool
-	attachmentViewerOpen      bool
-	attachmentViewerVp        viewport.Model
-	attachmentDeleted         map[int]bool
-	attachmentListCursor      int
-	compose                   *composeState
-	standaloneCompose         bool
+	// sortBeforeConversation is the sort a conversation view (V) replaced
+	// with date order, put back when conversationFolder is left.
+	sortBeforeConversation *sortState
+	conversationFolder     string
+	sortMenuOpen           bool
+	sortMenuReverse        bool // the menu was opened with O: its choice sorts descending
+	sortMenuCursor         int
+	summaryParsedCache     map[email.ID]llm.ParsedSummary
+	showDeadlinesAgenda    bool
+	deadlinesVp            viewport.Model
+	deadlinesCursor        int
+	deadlinesList          []deadlineEntry
+	icsModalOpen           bool
+	icsFilename            string
+	icsData                []byte
+	icsEvent               *calendar.ICSEvent
+	icsEvents              []*calendar.ICSEvent
+	icsEventIdx            int
+	icsCheckStatus         icsCheckStatus
+	blockModalOpen         bool
+	removeConfirm          *removeConfirmation // d or S asking first
+	blockSenderName        string
+	blockSenderEmail       string
+	blockMessageID         email.ID
+	unsubDialog            *unsubPrompt // the unsubscribe confirmation (X), open while set
+	icsInCalendar          bool
+	icsDiscrepancy         string
+	icsCheckErr            string
+	icsAddStatus           string
+	icsVp                  viewport.Model
+	attModalOpen           bool
+	attPreviewAtt          email.Attachment
+	attPreviewVp           viewport.Model
+	attPreviewStatus       string
+	attPreviewStatusTime   time.Time
+	attachmentLineOffset   int
+	detailSplitOpen        bool
+	rightPaneFocus         bool
+	hideRightPane          bool
+	rightVp                viewport.Model
+	rightVpAttFilename     string
+	attachmentListOpen     bool
+	attachmentViewerOpen   bool
+	attachmentViewerVp     viewport.Model
+	attachmentDeleted      map[int]bool
+	attachmentKeys         []string
+	attachmentListCursor   int
+	compose                *composeState
+	standaloneCompose      bool
 	// mouseOff is set while F9 has handed the mouse back to the terminal.
 	mouseOff bool
 	// lastFrame is the screen as last drawn, and frameKind what it was -- the
@@ -623,10 +651,10 @@ func newTuiModel(cl mailclient.MailClient, lp string, bk *Backend) *tuiModel {
 		m.buildEntries()
 		resolved := label.ResolveFolder(cachedFolders, targetFolder, "INBOX")
 		slog.Info("newTuiModel resolved target folder from cache", slog.String("resolvedFolder", resolved), slog.Bool("found", resolved != ""))
-		m.currentF = resolved
+		m.setCurrentFolder(resolved)
 	} else {
 		slog.Warn("newTuiModel found no cached folders; defaulting directly to INBOX")
-		m.currentF = targetFolder
+		m.setCurrentFolder(targetFolder)
 	}
 	m.loadCachedEmailsForFolder(m.currentF)
 	return m

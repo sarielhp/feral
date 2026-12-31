@@ -26,6 +26,11 @@ func runCacheRepair(session *Session) error {
 		return fmt.Errorf("%w: no account selected", app.ErrUsage)
 	}
 	fix := !session.Config.DryRun && !session.Config.ReadOnly
+	if fix {
+		if err := cachedir.CheckOwned(session.Config.CacheRoot, account); err != nil {
+			return err
+		}
+	}
 	rep, err := msg.Repair(account, fix)
 	if err != nil {
 		return fmt.Errorf("repairing %s: %w", account, err)

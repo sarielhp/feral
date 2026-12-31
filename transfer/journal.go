@@ -23,8 +23,9 @@ const JournalFile = "splice_journal.json"
 // folder for the whole file and keyed entries by message ID alone, so a run
 // over another folder of the same account recovered the first run's entries
 // against the wrong folder. Format 2 records the source folder in each entry
-// and keys by (folder, ID).
-const JournalFormat = 2
+// and keys by (folder, ID). Format 3 records proof of delivery. Entries
+// from earlier builds require a fresh verification before removal.
+const JournalFormat = 3
 
 // Entry is a message confirmed on the destination and not yet removed from
 // its source.
@@ -38,6 +39,8 @@ type Entry struct {
 	// suffix depends on what precedes it -- removes a message only if it still
 	// hashes to this, so recovery never deletes a copy that was not uploaded.
 	Hash string `json:"hash,omitempty"`
+	// Older writers accepted ambiguous header matches. Never replay those removals.
+	Verified bool `json:"verified,omitempty"`
 }
 
 func entryKey(folder, id string) string { return folder + "\n" + id }
@@ -53,7 +56,7 @@ type Journal struct {
 	Entries map[string]Entry `json:"entries"`
 }
 
-// journalFile is the shape on disk, both formats: format 1 kept the source
+// journalFile is the shape on disk across formats: format 1 kept the source
 // folder once, at the top.
 type journalFile struct {
 	Format       int              `json:"format,omitempty"`
@@ -102,6 +105,9 @@ func readJournalEntries(fp string) (map[string]Entry, error) {
 		return nil, err
 	}
 	for key, e := range onDisk.Entries {
+		if onDisk.Format < 3 {
+			e.Verified = false
+		}
 		if onDisk.Format < 2 {
 			// Format 1: keyed by source ID, one folder for all.
 			e.SourceFolder = onDisk.SourceFolder
@@ -133,6 +139,7 @@ func (j *Journal) RecordUpload(e Entry) error {
 	if err != nil {
 		return err
 	}
+	e.Verified = true
 	entries[entryKey(e.SourceFolder, e.SourceID)] = e
 	j.Entries = entries
 	return j.save()

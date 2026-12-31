@@ -489,3 +489,19 @@ func TestSecurityLineSeparatesAnUnverifiedKeyFromAVerifiedOne(t *testing.T) {
 		}
 	}
 }
+
+// The files attached to a message are named in its header: their text is no
+// longer part of the body, so nothing else says they are there.
+func TestRenderNamesAttachedFiles(t *testing.T) {
+	raw := "From: a@example.com\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: text/plain\r\n\r\nHello\r\n" +
+		"--b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"log.txt\"\r\n\r\nLOGFILE\r\n" +
+		"--b\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\n\r\nPDF\r\n--b--\r\n"
+	var buf bytes.Buffer
+	if err := Render(Options{}, &buf, &cfg_g.Config{}, "m1", "Inbox", []byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); !strings.Contains(out, "log.txt; r.pdf") || strings.Contains(out, "LOGFILE") {
+		t.Errorf("want both names and no attached text:\n%s", out)
+	}
+}

@@ -65,7 +65,7 @@ func TestUndoFilterSorting(t *testing.T) {
 				body, _ := io.ReadAll(r.Body)
 				modify = &gmailapi.ModifyMessageRequest{}
 				_ = json.Unmarshal(body, modify)
-				_ = json.NewEncoder(w).Encode(gmailapi.Message{Id: "m1"})
+				_ = json.NewEncoder(w).Encode(gmailapi.Message{Id: "m1", LabelIds: []string{"INBOX"}})
 			default:
 				http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
 			}

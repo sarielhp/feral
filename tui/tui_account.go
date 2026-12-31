@@ -58,6 +58,15 @@ func (m *tuiModel) currentAccountLabel() string {
 	return "This account"
 }
 
+// activeAccountName is the name of the account on screen, which a reply that
+// may land after a switch carries so that it is not shown under another one.
+func (m *tuiModel) activeAccountName() string {
+	if cfg := m.Config(); cfg != nil {
+		return string(cfg.SelectedAccount)
+	}
+	return ""
+}
+
 func (m *tuiModel) openAccountOverlay() {
 	accounts := m.getAccounts()
 	if len(accounts) == 0 {
@@ -135,6 +144,7 @@ func (m *tuiModel) resetStateForAccountSwitch() {
 	m.emails = nil
 	m.eIdx = 0
 	m.selectedID = ""
+	m.taggedIDs = nil // the next account may have a folder of the same name
 	m.indexStart = 0
 	m.showList()
 	m.detail = ""
@@ -191,7 +201,7 @@ func (m *tuiModel) loadAccountFolderCache() {
 		m.folders = nil
 		m.tree = nil
 		m.entries = nil
-		m.currentF = targetFolder
+		m.setCurrentFolder(targetFolder)
 		return
 	}
 
@@ -200,7 +210,7 @@ func (m *tuiModel) loadAccountFolderCache() {
 	m.folders = cachedFolders
 	m.tree = label.BuildLabelTree(cachedFolders)
 	m.buildEntries()
-	m.currentF = label.ResolveFolder(cachedFolders, targetFolder, "INBOX")
+	m.setCurrentFolder(label.ResolveFolder(cachedFolders, targetFolder, "INBOX"))
 }
 
 func (m *tuiModel) switchAccount(acc cfg_acc.AccountConfig) (tea.Model, tea.Cmd) {
@@ -227,6 +237,9 @@ func (m *tuiModel) switchAccount(acc cfg_acc.AccountConfig) (tea.Model, tea.Cmd)
 
 	m.initReadStateForAccount()
 	m.resetStateForAccountSwitch()
+	m.foldersFetching = false
+	m.foldersFetchPending = false
+	m.foldersFetchGen++
 	m.loadAccountFolderCache()
 	m.loadCachedEmailsForFolder(m.currentF)
 
@@ -430,7 +443,7 @@ func renderAccountOverlay(m *tuiModel) string {
 
 	return lipgloss.NewStyle().
 		Width(m.width).
-		Height(max(10, m.height)).
+		Height(max(10, m.height-m.errorBannerRows())).
 		Align(lipgloss.Center, lipgloss.Center).
 		Render(dialog)
 }

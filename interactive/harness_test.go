@@ -77,10 +77,32 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// lookAtSources stats every Go file of the program. Go reuses a test's last
+// pass while nothing the test looked at has changed, and it cannot see that
+// this one runs a program built from the whole module.
+func lookAtSources(root string) error {
+	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && path != root && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if ext := filepath.Ext(path); ext != ".go" && ext != ".mod" {
+			return nil
+		}
+		_, err = os.Stat(path)
+		return err
+	})
+}
+
 // binary builds feral once per run, from the module root.
 func binary(t *testing.T) string {
 	t.Helper()
 	buildOnce.Do(func() {
+		if errBuild = lookAtSources(".."); errBuild != nil {
+			return
+		}
 		dir, err := os.MkdirTemp(testTempRoot(), "feral-interactive-bin")
 		if err != nil {
 			errBuild = err

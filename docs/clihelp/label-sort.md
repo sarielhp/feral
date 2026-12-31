@@ -25,7 +25,7 @@ feral label sort examples
 
 | Parameter | Description |
 |-----------|-------------|
-| `<folder>` | Source folder (e.g. "GMail:receipts"), or an mbox file path. |
+| `<folder>` | Source folder (e.g. "%GMail:receipts"), or an mbox file path. |
 
 ## Flags
 

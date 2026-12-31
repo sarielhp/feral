@@ -10,6 +10,7 @@ import (
 
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/dirlock"
+	"github.com/sarielhp/feral/cache/folderindex"
 )
 
 // RecentFoldersLimit is how many folders an account's recent list keeps.
@@ -39,7 +40,26 @@ func LoadRecentFolders(account cachedir.Account) ([]string, error) {
 	if err := json.Unmarshal(data, &folders); err != nil {
 		return nil, fmt.Errorf("decode recent folders: %w", err)
 	}
-	return folders, nil
+	return foldRecentFolders(folders), nil
+}
+
+// foldRecentFolders keeps the first spelling of each folder, folding two
+// spellings of one folder by the folder index's key comparison.
+func foldRecentFolders(folders []string) []string {
+	if len(folders) == 0 {
+		return folders
+	}
+	out := make([]string, 0, len(folders))
+	seen := make(map[string]bool, len(folders))
+	for _, folder := range folders {
+		key := folderindex.Key(folder)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, folder)
+	}
+	return out
 }
 
 // RecordRecentFolders moves each of folders, in order, to the front of the
@@ -63,7 +83,7 @@ func RecordRecentFolders(account cachedir.Account, folders ...string) ([]string,
 		if folder == "" {
 			continue
 		}
-		rest := slices.DeleteFunc(list, func(f string) bool { return f == folder })
+		rest := slices.DeleteFunc(list, func(f string) bool { return folderindex.SameFolder(f, folder) })
 		list = append([]string{folder}, rest...)
 	}
 	if len(list) > RecentFoldersLimit {

@@ -449,17 +449,15 @@ func whitelistOrBlacklist(session *Session, listType string, args []string) erro
 			AddToList(session.out(), resolved.Account, field, emailAddr)
 		}
 	case "blacklistadd":
+		trash, err := blockTrashFolder(session)
+		if err != nil {
+			return err
+		}
 		for _, emailAddr := range args {
 			if !email.IsValidEmailOrDomain(emailAddr) {
 				return fmt.Errorf("%q is not a valid email address or domain pattern (must contain '@' and valid domain)", emailAddr)
 			}
-			if flagBlockTrash {
-				ensureRuleForTrash(session.out(), resolved.Account, emailAddr)
-				RemoveFromList(session.out(), resolved.Account, field, emailAddr)
-			} else {
-				AddToList(session.out(), resolved.Account, field, emailAddr)
-				ensureRuleForBlacklist(session.out(), resolved.Account, emailAddr)
-			}
+			blockSender(session.out(), resolved.Account, emailAddr, trash)
 		}
 	case "whitelistdel":
 		for _, emailAddr := range args {
@@ -505,32 +503,34 @@ func purgeBlacklistedContacts(session *Session, listType string, args []string) 
 	}
 }
 
-func ensureRuleForTrash(w io.Writer, targetAcc *cfg_acc.AccountConfig, emailAddr string) {
-	trashTarget := "Trash"
-	for i, r := range targetAcc.Rules {
-		if r.Sender != "" && strings.EqualFold(r.Sender, emailAddr) {
-			targetAcc.Rules[i].Label = trashTarget
-			targetAcc.Rules[i].Exported = false
-			fmt.Fprintf(w, "%s Updated rule: %q -> %q for account %s.\n", app.PrefixSuccess, emailAddr, trashTarget, targetAcc.Name)
-			return
-		}
+// blockTrashFolder is the trash folder under --trash, and empty without it. A
+// rule naming a made-up Trash would have the server create one.
+func blockTrashFolder(session *Session) (string, error) {
+	if !flagBlockTrash {
+		return "", nil
 	}
-	targetAcc.Rules = append(targetAcc.Rules, cfg_acc.Rule{Sender: emailAddr, Label: trashTarget})
-	fmt.Fprintf(w, "%s Created rule: %q -> %q for account %s.\n", app.PrefixSuccess, emailAddr, trashTarget, targetAcc.Name)
+	client, err := session.clients().ForSelected(session.Config)
+	if err != nil {
+		return "", err
+	}
+	trash, err := session.organize().ResolveTrashTarget(client)
+	return trash.String(), err
 }
 
-func ensureRuleForBlacklist(w io.Writer, targetAcc *cfg_acc.AccountConfig, emailAddr string) {
-	if targetAcc.SpamLearn == "" {
-		fmt.Fprintf(w, "%s Warning: no SpamLearn folder configured for account %s; skipping rule creation.\n", app.PrefixWarn, targetAcc.Name)
-		return
+// blockSender blocks emailAddr on the account as the TUI's block does, and
+// says what changed. trash names the trash folder to file its mail in; empty
+// blocks it as spam.
+func blockSender(w io.Writer, targetAcc *cfg_acc.AccountConfig, emailAddr, trash string) {
+	folder := trash
+	if trash == "" {
+		folder = targetAcc.BlockSpamFolder()
+		AddToList(w, targetAcc, "blacklist", emailAddr)
+		targetAcc.BlockToSpam(emailAddr)
+	} else {
+		RemoveFromList(w, targetAcc, "blacklist", emailAddr)
+		targetAcc.BlockToFolder(emailAddr, trash)
 	}
-	for _, r := range targetAcc.Rules {
-		if r.Sender != "" && strings.EqualFold(r.Sender, emailAddr) {
-			return
-		}
-	}
-	targetAcc.Rules = append(targetAcc.Rules, cfg_acc.Rule{Sender: emailAddr, Label: targetAcc.SpamLearn})
-	fmt.Fprintf(w, "%s Created rule: %q -> %q for account %s.\n", app.PrefixSuccess, emailAddr, targetAcc.SpamLearn, targetAcc.Name)
+	fmt.Fprintf(w, "%s Rule: %q -> %q for account %s.\n", app.PrefixSuccess, emailAddr, folder, targetAcc.Name)
 }
 
 func removeRuleForBlacklist(w io.Writer, targetAcc *cfg_acc.AccountConfig, emailAddr string) {

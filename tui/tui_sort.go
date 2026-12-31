@@ -76,6 +76,25 @@ func sortMenuItems() []sortMenuItem {
 	}
 }
 
+// sortState is the list sort a conversation view (V) temporarily replaced
+// with date order.
+type sortState struct {
+	option  SortOption
+	reverse bool
+}
+
+// restoreSortOnLeavingConversation puts back the sort in effect before a
+// conversation view opened, unless nextView is still that conversation.
+func (m *tuiModel) restoreSortOnLeavingConversation(nextView string) {
+	if m.sortBeforeConversation == nil || nextView == m.conversationFolder {
+		return
+	}
+	m.sortOption = m.sortBeforeConversation.option
+	m.sortReverse = m.sortBeforeConversation.reverse
+	m.sortBeforeConversation = nil
+	m.conversationFolder = ""
+}
+
 // openSortMenu opens the sort menu; reverse says the choice made in it sorts
 // descending, as mutt's O does.
 func (m *tuiModel) openSortMenu(reverse bool) (tea.Model, tea.Cmd) {
@@ -173,48 +192,74 @@ func renderSortMenu(m *tuiModel) string {
 	}
 	inner := max(10, dialogWidth-4)
 
-	var content strings.Builder
-	content.WriteString("\n")
 	title := "SORT MESSAGES"
 	if m.sortMenuReverse {
 		title = "REVERSE SORT MESSAGES"
 	}
-	content.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#55ffff")).
-		Width(inner).Align(lipgloss.Center).Render(title))
-	content.WriteString("\n\n")
+	titleLine := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#55ffff")).
+		Width(inner).Align(lipgloss.Center).Render(title)
+	footerText := markHints(fitHints(inner, "   ", []string{"Enter: choose", "↑/↓: navigate", "Esc: close"}),
+		hint{"Enter: choose", "enter"}, hint{"Esc: close", "esc"})
+	footerLines := strings.Split(footerText, "\n")
 
+	padV := 1
+	if m.height > 0 && m.height-4 < 1+len(items)+len(footerLines) {
+		padV = 0
+	}
+	budget := max(1, m.height-2-2*padV)
+	items, cursor := fitSortMenuItems(items, m.sortMenuCursor, budget-1-len(footerLines))
+	extra := budget - (1 + len(items) + len(footerLines))
+
+	lines := []string{titleLine}
+	if extra >= 1 {
+		lines = append(lines, "")
+	}
 	for i, item := range items {
 		activeMark := "  "
 		if item.option == m.sortOption {
 			activeMark = "● "
 		}
 		lineText := fmt.Sprintf(" %s%-26s", activeMark, item.label)
-		if i == m.sortMenuCursor {
-			content.WriteString(lipgloss.NewStyle().
+		if i == cursor {
+			lines = append(lines, lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#55ff55")).Bold(true).
-				Render(" ▶" + lineText))
-			content.WriteString("\n")
-		} else {
-			content.WriteString(lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#cccccc")).
-				Render("  " + lineText))
-			content.WriteString("\n")
+				Render(" ▶"+lineText))
+			continue
 		}
+		lines = append(lines, lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#cccccc")).
+			Render("  "+lineText))
 	}
+	if extra >= 2 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, footerLines...)
 
-	content.WriteString("\n")
-	content.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).
-		Render(markHints("  Enter: choose    ↑/↓: navigate    Esc: close", hint{"Enter: choose", "enter"}, hint{"Esc: close", "esc"})))
-
-	dialogBox := lipgloss.NewStyle().
+	style := lipgloss.NewStyle().
 		Background(lipgloss.Color("#16162a")).
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("#55ffff")).
-		Padding(1, 2).
-		Width(dialogWidth).
-		Render(content.String())
+		Width(dialogWidth)
+	if padV > 0 {
+		style = style.Padding(1, 2)
+	} else {
+		style = style.Padding(0, 2)
+	}
+	dialogBox := style.Render(strings.Join(lines, "\n"))
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), dialogBox)
+}
 
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), dialogBox)
+// fitSortMenuItems keeps a window of sort rows around the cursor when the
+// dialog has room for fewer items than sortMenuItems returns.
+func fitSortMenuItems(items []sortMenuItem, cursor, room int) ([]sortMenuItem, int) {
+	if room >= len(items) {
+		return items, cursor
+	}
+	if room <= 0 {
+		return nil, -1
+	}
+	start := max(0, min(cursor-room/2, len(items)-room))
+	return items[start : start+room], cursor - start
 }
 
 func sortEmailsFlat(emails []email.Email, opt SortOption, reverse bool) {
@@ -235,10 +280,27 @@ func sortEmailsFlat(emails []email.Email, opt SortOption, reverse bool) {
 	})
 }
 
+// sortEmailsByDateThenID gives rows the one date order every load and
+// rebuild starts from, breaking equal dates by backend ID so a shuffled input
+// cannot reorder them.
+func sortEmailsByDateThenID(emails []email.Email) {
+	sort.SliceStable(emails, func(i, j int) bool {
+		if cmp := compareDates(emails[i].EmailDate, emails[j].EmailDate); cmp != 0 {
+			return cmp < 0
+		}
+		return emails[i].ID < emails[j].ID
+	})
+}
+
+func compareEmailIDs(a, b email.ID) int {
+	return strings.Compare(string(a), string(b))
+}
+
 func compareEmails(a, b email.Email, opt SortOption) int {
+	var cmp int
 	switch opt {
 	case SortDate:
-		return compareDates(a.EmailDate, b.EmailDate)
+		cmp = compareDates(a.EmailDate, b.EmailDate)
 	case SortDateReceived:
 		d1, d2 := a.DateReceived, b.DateReceived
 		if d1.IsZero() {
@@ -247,40 +309,42 @@ func compareEmails(a, b email.Email, opt SortOption) int {
 		if d2.IsZero() {
 			d2 = b.EmailDate
 		}
-		return compareDates(d1, d2)
+		cmp = compareDates(d1, d2)
 	case SortFrom:
 		fA := strings.ToLower(email.FormatSender(a.FromRaw))
 		fB := strings.ToLower(email.FormatSender(b.FromRaw))
-		return strings.Compare(fA, fB)
+		cmp = strings.Compare(fA, fB)
 	case SortTo:
 		tA := strings.ToLower(email.FormatRecipient(a.ToRaw))
 		tB := strings.ToLower(email.FormatRecipient(b.ToRaw))
-		return strings.Compare(tA, tB)
+		cmp = strings.Compare(tA, tB)
 	case SortSubject:
 		sA := strings.ToLower(email.StripSubjectPrefix(a.Subject))
 		sB := strings.ToLower(email.StripSubjectPrefix(b.Subject))
-		return strings.Compare(sA, sB)
+		cmp = strings.Compare(sA, sB)
 	case SortSize:
-		if a.Size == b.Size {
-			return 0
+		switch {
+		case a.Size < b.Size:
+			cmp = -1 // smallest first, as mutt does
+		case a.Size > b.Size:
+			cmp = 1
 		}
-		if a.Size < b.Size {
-			return -1 // smallest first, as mutt does
-		}
-		return 1
 	case SortScore:
 		badA := a.IsSpam || a.IsPolitical || a.IsBlacklisted
 		badB := b.IsSpam || b.IsPolitical || b.IsBlacklisted
-		if badA != badB {
-			if badA {
-				return 1 // bad mail goes after good mail
-			}
-			return -1
+		switch {
+		case badA && !badB:
+			cmp = 1 // bad mail goes after good mail
+		case badB && !badA:
+			cmp = -1
+		default:
+			cmp = compareDates(a.EmailDate, b.EmailDate)
 		}
-		return compareDates(a.EmailDate, b.EmailDate)
-	default:
-		return 0
 	}
+	if cmp != 0 {
+		return cmp
+	}
+	return compareEmailIDs(a.ID, b.ID)
 }
 
 func compareDates(d1, d2 time.Time) int {

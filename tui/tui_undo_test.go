@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -107,14 +109,20 @@ func (b *undoBox) selectID(t *testing.T, id email.ID) {
 	t.Fatalf("%s is not in the list", id)
 }
 
-// settle runs cmd and every command its messages produce, leaving behind one
-// that is still running after a moment -- a tick.
+// isTick reports whether c waits on a timer (tea.Tick), rather than works.
+func isTick(c tea.Cmd) bool {
+	return strings.Contains(runtime.FuncForPC(reflect.ValueOf(c).Pointer()).Name(), "bubbletea.Tick")
+}
+
+// settle runs cmd and every command its messages produce, skipping timer ticks
+// (tea.Tick) immediately. Any other command must finish: settle used to drop
+// whatever took over 300ms, so the test of an unspam checked nothing.
 func settle(m *tuiModel, cmd tea.Cmd) {
 	queue := []tea.Cmd{cmd}
 	for i := 0; len(queue) > 0 && i < 60; i++ {
 		c := queue[0]
 		queue = queue[1:]
-		if c == nil {
+		if c == nil || isTick(c) {
 			continue
 		}
 		out := make(chan tea.Msg, 1)
@@ -122,8 +130,8 @@ func settle(m *tuiModel, cmd tea.Cmd) {
 		var got tea.Msg
 		select {
 		case got = <-out:
-		case <-time.After(300 * time.Millisecond):
-			continue
+		case <-time.After(20 * time.Second):
+			panic("settle: a command did not finish")
 		}
 		switch got := got.(type) {
 		case nil:
@@ -387,9 +395,12 @@ func TestUndo_ReadOnly(t *testing.T) {
 	b.keys("E")
 	b.m.cfg.ReadOnly = true
 	b.keys("z")
-	if len(b.mock.MovedEmails) != 1 || len(b.m.undoStack) != 1 || !b.m.showError {
-		t.Errorf("z under read-only: %d moves, %d entries, error shown %v; want refused and kept",
-			len(b.mock.MovedEmails), len(b.m.undoStack), b.m.showError)
+	if len(b.mock.MovedEmails) != 1 || len(b.m.undoStack) != 1 || b.m.showError || b.m.err != nil {
+		t.Errorf("z under read-only: %d moves, %d entries, err %v; want refused and kept as a notice",
+			len(b.mock.MovedEmails), len(b.m.undoStack), b.m.err)
+	}
+	if screen := screenText(b.m); !strings.Contains(screen, "Read-Only Mode") || strings.Contains(screen, "Press R to retry") {
+		t.Errorf("z under read-only view:\n%s", screen)
 	}
 }
 
@@ -415,7 +426,13 @@ func TestUndo_StackBounds(t *testing.T) {
 	}
 	m.undoStack = nil
 	m.recordUndo(undoEntry{verb: "Archived", batches: batch("m1")})
-	m.unspamEmailByID("m1")
+	if _, cmd := m.unspamEmailByID("m1"); cmd == nil {
+		t.Fatal("unspam dispatched no command")
+	}
+	if len(m.undoStack) != 1 {
+		t.Errorf("the unspam key forgot m1 before the server answered: %d entries", len(m.undoStack))
+	}
+	m.Update(unspamDoneMsg{id: "m1"})
 	if len(m.undoStack) != 0 {
 		t.Errorf("unspam moved m1 to the inbox, but %d entries still hold it", len(m.undoStack))
 	}
@@ -451,5 +468,16 @@ func TestUndo_SpamMarkUntrains(t *testing.T) {
 	}
 	if !strings.HasPrefix(b.m.saveStatus, "Undone:") {
 		t.Errorf("status = %q, want the undo reported", b.m.saveStatus)
+	}
+}
+
+// settle tells a timer from work by the command's function; if bubbletea
+// renames Tick, every settle would wait on ticks, so say so here.
+func TestIsTick(t *testing.T) {
+	if !isTick(tea.Tick(time.Hour, func(time.Time) tea.Msg { return nil })) {
+		t.Error("a tea.Tick is not recognised")
+	}
+	if isTick(func() tea.Msg { return nil }) {
+		t.Error("an ordinary command is taken for a tick")
 	}
 }

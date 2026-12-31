@@ -41,14 +41,11 @@ func TestOutlookCapabilities(t *testing.T) {
 		c := NewClient(cfg_acc.AccountConfig{Name: "o", Type: "outlook"},
 			&cfg_g.Config{AccountCache: acctDir}, report.Discard())
 		caps := c.Capabilities()
-		if caps.WellKnownFolders.Spam != "Junk Email" {
-			t.Errorf("%s: spam = %q, want Junk Email", tc.name, caps.WellKnownFolders.Spam)
-		}
 		if caps.IDsChangeOnMove != tc.want {
 			t.Errorf("%s: IDsChangeOnMove = %v, want %v", tc.name, caps.IDsChangeOnMove, tc.want)
 		}
 		if caps.SingleFolder || caps.FoldersHaveRoles || caps.RemoveByDelete || len(caps.AuthoredFolderNames) != 0 {
-			t.Errorf("%s: Capabilities() = %+v; want only the spam name and ID stability set", tc.name, caps)
+			t.Errorf("%s: Capabilities() = %+v; want only ID stability set", tc.name, caps)
 		}
 	}
 }

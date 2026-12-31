@@ -122,6 +122,7 @@ func (f *fakeJMAP) answer(name string, raw json.RawMessage) (string, string) {
 		IDs      []string                   `json:"ids"`
 		Update   map[string]json.RawMessage `json:"update"`
 		Destroy  []string                   `json:"destroy"`
+		Create   map[string]json.RawMessage `json:"create"`
 		Filter   map[string]json.RawMessage `json:"filter"`
 		Limit    int                        `json:"limit"`
 		Position int                        `json:"position"`
@@ -164,6 +165,13 @@ func (f *fakeJMAP) answer(name string, raw json.RawMessage) (string, string) {
 		f.imports++
 		return name, fmt.Sprintf(`{"accountId":"acc-1","created":{"import1":{"id":"imported-%d"}}}`, f.imports)
 	case "Email/set":
+		if len(args.Create) > 0 && f.methodError == "" {
+			var made []string
+			for key := range args.Create {
+				made = append(made, fmt.Sprintf(`%q:{"id":"made-%s"}`, key, key))
+			}
+			return name, `{"accountId":"acc-1","created":{` + strings.Join(made, ",") + `}}`
+		}
 		return f.applySet(name, args.Update, args.Destroy)
 	case "EmailSubmission/set":
 		if f.submitError != "" {

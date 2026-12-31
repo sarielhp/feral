@@ -64,6 +64,14 @@ func (m *tuiModel) clickBase(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.menuOpen = false
 		return m, nil
 	}
+	// A prompt on the status line leaves the rows on screen but takes the
+	// keys, so a click standing for Enter would submit it: a half-typed
+	// shell command ran that way.
+	switch m.keyScreen() {
+	case scrList, scrListSearch, scrMessage, scrMessageSearch, scrRightPane:
+	default:
+		return m, nil
+	}
 	for i := range m.emails {
 		if zone.Get("idx:" + strconv.Itoa(i)).InBounds(msg) {
 			return m.clickMessage(i)

@@ -77,7 +77,7 @@ func (t *IDTranslator) translateBatch(ctx context.Context, ids []email.ID, out m
 			TargetID string `json:"targetId"`
 		} `json:"value"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := decodeJSONBody(resp.Body, &result); err != nil {
 		return fmt.Errorf("translateExchangeIds: decoding the answer: %w", err)
 	}
 	for _, v := range result.Value {
@@ -88,18 +88,16 @@ func (t *IDTranslator) translateBatch(ctx context.Context, ids []email.ID, out m
 	return nil
 }
 
-// toImmutable translates ids, keeping any Graph could not translate as it
-// was: it may already be immutable, and dropping it would lose a result.
+// toImmutable omits untranslated IDs to preserve the cache's ID scheme.
 func (t *IDTranslator) toImmutable(ctx context.Context, ids []email.ID) ([]email.ID, error) {
 	translated, err := t.Translate(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]email.ID, len(ids))
-	for i, id := range ids {
-		out[i] = id
+	out := make([]email.ID, 0, len(ids))
+	for _, id := range ids {
 		if newID, ok := translated[id]; ok {
-			out[i] = newID
+			out = append(out, newID)
 		}
 	}
 	return out, nil
@@ -169,7 +167,7 @@ func (t *IDTranslator) listIDs(ctx context.Context, url string, immutable bool) 
 			ID string `json:"id"`
 		} `json:"value"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBody(resp.Body, &res); err != nil {
 		return nil, err
 	}
 	ids := make([]email.ID, len(res.Value))

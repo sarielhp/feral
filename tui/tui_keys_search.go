@@ -23,8 +23,6 @@ func (m *tuiModel) kSearch(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.endListFilter()
 	case k.Type == tea.KeyTab || s == "tab" || k.Type == tea.KeyEnter:
 		m.inSearch = false
-		m.eIdx = 0
-		m.selectedID = ""
 		m.clampSelection()
 	case k.Type == tea.KeyBackspace || s == "backspace" || s == "ctrl+h":
 		if m.searchQuery != "" {
@@ -57,11 +55,15 @@ func (m *tuiModel) endListFilter() {
 	m.fuzzySearch = false
 	if m.fuzzyGlobal && m.savedRawEmails != nil {
 		m.rawEmails = m.savedRawEmails
-		m.currentF = m.savedCurrentF
+		m.setCurrentFolder(m.savedCurrentF)
+		if m.savedExpandedThreads != nil {
+			m.expandedThreads = m.savedExpandedThreads
+		}
 	}
 	m.fuzzyGlobal = false
 	m.savedRawEmails = nil
 	m.savedCurrentF = ""
+	m.savedExpandedThreads = nil
 	if !active {
 		return
 	}

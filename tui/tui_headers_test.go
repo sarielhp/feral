@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattn/go-runewidth"
 
@@ -731,5 +732,37 @@ func TestHeaderLevelNote_RemappedKeyShownInline(t *testing.T) {
 	_, line := headerNoteLine(lines, note)
 	if !strings.HasPrefix(line, "From: ") || !strings.HasSuffix(line, note) {
 		t.Errorf("the inline note does not show the remapped key: %q", line)
+	}
+}
+
+// TestWrapHeaderValue_LongValueIsLinear: wrapping measured the whole rest
+// of a value on every cut, so a 160 KB header of accented or wide letters
+// took 9-14 s -- on every redraw of a message a sender crafted. 400 KB of
+// each kind now wraps in well under the deadline (the quadratic version
+// would take minutes), and every piece still fits.
+func TestWrapHeaderValue_LongValueIsLinear(t *testing.T) {
+	t.Parallel()
+	values := map[string]string{
+		"combining": strings.Repeat("é", 130_000),
+		"wide":      strings.Repeat("日", 130_000),
+		"no space":  strings.Repeat("x", 400_000),
+		"zwj":       strings.Repeat("👩\u200d💻", 35_000),
+		"zero":      strings.Repeat("\u200b", 130_000) + "tail",
+	}
+	for name, v := range values {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			pieces := wrapWords(v, 20)
+			pieces = append(pieces, wrapHeaderValue(v, 20)...)
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("%s: wrapping took %v", name, d)
+			}
+			for _, p := range pieces {
+				if w := runewidth.StringWidth(p); w > 20 {
+					t.Fatalf("%s: a piece is %d cells, over 20", name, w)
+				}
+			}
+		})
 	}
 }

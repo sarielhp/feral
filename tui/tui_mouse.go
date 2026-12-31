@@ -94,7 +94,7 @@ func (m *tuiModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.mouseOff {
 		return m, nil
 	}
-	if m.fileBrowserOpen && !m.showHelp {
+	if m.drawnScreen() == scrFileBrowser {
 		newFb, cmd := m.fileBrowser.Mouse(msg)
 		return m.afterFileBrowser(newFb, cmd)
 	}
@@ -199,7 +199,8 @@ func (m *tuiModel) clickAttachment(i int) (tea.Model, tea.Cmd) {
 // own dialogs, is what is on screen: nothing drawn over it, so a click lands
 // on what the user sees.
 func (m *tuiModel) composeScreenShowing() bool {
-	return m.mode == modeCompose && m.compose != nil && !m.inSendLaterPrompt && !m.compose.sending && !m.compose.suggestingSubject &&
+	return m.mode == modeCompose && m.compose != nil && !m.inSendLaterPrompt && !m.compose.sending &&
+		!m.inReplyDraftPrompt && !m.compose.draftingReply &&
 		!m.showHelp && !m.fileBrowserOpen && !m.attModalOpen &&
 		m.contactPick == nil && m.aliasView == nil && !m.accountOverlayOpen
 }

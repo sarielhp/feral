@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 )
 
@@ -24,13 +25,16 @@ func TestMigrateRefusesUnderReadOnly(t *testing.T) {
 	}
 	t.Setenv("PATH", bin)
 	cfgDir := t.TempDir()
-	for _, f := range []string{"config.json", "token_x.json"} {
-		if err := os.WriteFile(filepath.Join(cfgDir, f), []byte("{}"), 0o600); err != nil {
+	for f, body := range map[string]string{"config.json": `{"accounts":[{"name":"x","type":"gmail"}]}`, "token_x.json": "{}", "token_other.json": "{}"} {
+		if err := os.WriteFile(filepath.Join(cfgDir, f), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var out bytes.Buffer
 	session := &Session{Out: &out, Config: &cfg_g.Config{ReadOnly: true, Paths: cfg_g.Paths{ConfigDir: cfgDir}}}
+	session.Deps.Accounts = stubAccounts{TokenFilesFn: func(dir string, acc cfg_acc.AccountConfig) []string {
+		return []string{filepath.Join(dir, "token_"+acc.Name+".json")}
+	}}
 
 	if err := migrateRun(session, "someone@elsewhere"); err != nil {
 		t.Fatal(err)

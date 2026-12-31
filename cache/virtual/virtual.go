@@ -57,16 +57,31 @@ func virtualPath(downloadDir, name string) string {
 // fsyncs it before rename; the directory guard also covers the label-index
 // mirror, so a reader never observes the two out of step.
 func Save(account cachedir.Account, vm *Mailbox) error {
+	return persist(account, vm, false)
+}
+
+// Create reserves a new set name without replacing an existing user's work.
+func Create(account cachedir.Account, vm *Mailbox) error {
+	return persist(account, vm, true)
+}
+
+func persist(account cachedir.Account, vm *Mailbox, exclusive bool) error {
 	downloadDir := account.Path()
 	if downloadDir == "" {
 		return errors.New("cache directory is empty")
 	}
 	release, err := dirlock.Guard(downloadDir)
-	if err != nil {
-		slog.Debug("cache lock unavailable, continuing with in-process lock only",
-			slog.String("dir", downloadDir), slog.Any("error", err))
-	}
 	defer release()
+	if err != nil {
+		return err
+	}
+	_, readErr := Load(account, vm.Name)
+	if readErr == nil && exclusive {
+		return os.ErrExist
+	}
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return readErr
+	}
 
 	stamped := *vm
 	stamped.Format = fileformat.Current
@@ -220,7 +235,7 @@ func FindMessageFolder(account cachedir.Account, msgID email.ID) string {
 				continue
 			}
 			var vm Mailbox
-			if json.Unmarshal(data, &vm) == nil {
+			if json.Unmarshal(data, &vm) == nil && fileformat.Check(filepath.Join(vDir, e.Name()), vm.Format) == nil {
 				if f, ok := vm.FolderMap[msgID]; ok && f != "" {
 					return f
 				}

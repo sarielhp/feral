@@ -5,21 +5,21 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/sarielhp/feral/email"
-	"github.com/sarielhp/feral/terminal"
 )
 
 // removeConfirmation is the dialog that d and S (and ;d and ;S on the tagged
 // messages) open before a message goes to Trash or Spam: one stray key used
 // to file it away at once. The dialog names what it will act on when it
-// opens; y or Enter does it, any other key keeps the message.
+// opens; y/Y does it, n/N/Esc/Enter keeps the message, and any other key
+// leaves the question open.
 type removeConfirmation struct {
 	pending pendingOpType // pendingDelete or pendingSpam
 	target  email.ID      // the message; empty for the tagged messages
 	count   int           // how many messages the dialog names
 	subject string        // the message's subject, as the dialog shows it
+	sender  string        // the message's sender, above the subject
 }
 
 // confirmDeleteCurrent is d: it asks before deleting the current message.
@@ -45,12 +45,26 @@ func (m *tuiModel) openRemoveConfirm(pending pendingOpType) (tea.Model, tea.Cmd)
 	if !ok {
 		return m, cmd
 	}
-	subject := "(no subject)"
-	if em := m.findEmailByID(targetID); em != nil && strings.TrimSpace(em.Subject) != "" {
-		subject = em.Subject
+	subject, sender := "(no subject)", "(unknown sender)"
+	if em := m.findEmailByID(targetID); em != nil {
+		if strings.TrimSpace(em.Subject) != "" {
+			subject = em.Subject
+		}
+		if s := confirmSenderText(em); s != "" {
+			sender = s
+		}
 	}
-	m.removeConfirm = &removeConfirmation{pending: pending, target: targetID, count: 1, subject: subject}
+	m.removeConfirm = &removeConfirmation{pending: pending, target: targetID, count: 1, subject: subject, sender: sender}
 	return m, nil
+}
+
+// confirmSenderText is a message's From header as a dialog shows it, or "".
+func confirmSenderText(em *email.Email) string {
+	sender := email.FormatSenderVerbose(em.FromRaw)
+	if strings.TrimSpace(sender) == "" {
+		sender = em.FromEmail
+	}
+	return strings.TrimSpace(sender)
 }
 
 // confirmBulkTagged opens the dialog for the tagged messages. With nothing
@@ -72,13 +86,21 @@ func (m *tuiModel) runBulkRemoval(pending pendingOpType) (tea.Model, tea.Cmd) {
 	return m.bulkDeleteTagged()
 }
 
-// kRemoveConfirm owns the keys while the dialog is open.
+// kRemoveConfirm owns the keys while the dialog is open: y/Y acts, n/N/Esc/
+// Enter cancels, and every other key is swallowed so the question stays.
 func (m *tuiModel) kRemoveConfirm(s string) (tea.Model, tea.Cmd) {
 	c := m.removeConfirm
-	m.removeConfirm = nil
-	if c == nil || (s != "y" && s != "Y" && s != "enter") {
+	if c == nil {
 		return m, nil
 	}
+	switch confirmAnswerString(s) {
+	case confirmKeyNone:
+		return m, nil
+	case confirmKeyNo:
+		m.removeConfirm = nil
+		return m, nil
+	}
+	m.removeConfirm = nil
 	if c.target == "" {
 		return m.runBulkRemoval(c.pending)
 	}
@@ -102,30 +124,36 @@ func removeConfirmBox(m *tuiModel) string {
 	if c == nil {
 		return ""
 	}
-	// format names the messages: "this message" or "2 tagged messages".
-	format, color := "Delete %s?", "#ff5555"
+	format, verb, severity := "Delete %s?", "Delete", confirmDestructive
 	if c.pending == pendingSpam {
-		format, color = "Mark %s as spam?", "#ffaa00"
+		format, verb, severity = "Mark %s as spam?", "Mark spam", confirmWarning
 	}
-	width := min(60, max(24, m.width-8))
-	var what string
+	d := confirmDialog{title: fmt.Sprintf(format, confirmTargetName(c)), verb: verb, severity: severity}
+	if c.target != "" {
+		d.body = []confirmBodyLine{
+			{text: "From: " + confirmCleanLine(c.sender), bidi: true},
+			{text: confirmCleanLine(c.subject), bidi: true},
+		}
+	}
+	return d.render(m.width, m.height)
+}
+
+// confirmTargetName is what the dialog calls its target: "this message", or
+// the tagged count.
+func confirmTargetName(c *removeConfirmation) string {
 	switch {
-	case c.target == "" && c.count == 1:
-		what = fmt.Sprintf(format, "1 tagged message")
-	case c.target == "":
-		what = fmt.Sprintf(format, fmt.Sprintf("%d tagged messages", c.count))
+	case c.target != "":
+		return "this message"
+	case c.count == 1:
+		return "1 tagged message"
 	default:
-		subject := terminal.Truncate(strings.Join(strings.Fields(email.StripEscapeSequences(c.subject)), " "), width-6)
-		what = fmt.Sprintf(format, "this message") + "\n\n" + email.BidiDisplay(subject)
+		return fmt.Sprintf("%d tagged messages", c.count)
 	}
-	hints := markHints("[y/Enter] Yes     [any other key] No",
-		hint{"[y/Enter] Yes", "y"}, hint{"[any other key] No", "esc"})
-	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color(color)).Padding(1, 3).
-		Background(lipgloss.Color("#2b2b2b")).
-		Render(strings.Join([]string{
-			lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(color)).Render(what),
-			"",
-			hints,
-		}, "\n"))
+}
+
+// confirmCleanLine collapses a sender-controlled line to one safe line:
+// terminal escapes removed and whitespace folded, ready for BidiDisplay and
+// wrapping by the shared dialog.
+func confirmCleanLine(s string) string {
+	return strings.Join(strings.Fields(email.StripEscapeSequences(s)), " ")
 }

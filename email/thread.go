@@ -57,8 +57,8 @@ func groupRootsBySubject(orphanRoots []*ThreadNode) []*ThreadNode {
 			finalRoots = append(finalRoots, group[0])
 			continue
 		}
-		sort.Slice(group, func(i, j int) bool {
-			return group[i].Email.EmailDate.Before(group[j].Email.EmailDate)
+		sort.SliceStable(group, func(i, j int) bool {
+			return compareThreadNodeOrder(group[i], group[j])
 		})
 		root := group[0]
 		for i := 1; i < len(group); i++ {
@@ -71,9 +71,16 @@ func groupRootsBySubject(orphanRoots []*ThreadNode) []*ThreadNode {
 	return finalRoots
 }
 
+func compareThreadNodeOrder(a, b *ThreadNode) bool {
+	if !a.Email.EmailDate.Equal(b.Email.EmailDate) {
+		return a.Email.EmailDate.Before(b.Email.EmailDate)
+	}
+	return a.Email.ID < b.Email.ID
+}
+
 func sortThreadChildren(n *ThreadNode) {
-	sort.Slice(n.Children, func(i, j int) bool {
-		return n.Children[i].Email.EmailDate.Before(n.Children[j].Email.EmailDate)
+	sort.SliceStable(n.Children, func(i, j int) bool {
+		return compareThreadNodeOrder(n.Children[i], n.Children[j])
 	})
 	for _, child := range n.Children {
 		sortThreadChildren(child)
@@ -107,6 +114,9 @@ func BuildThreadTree(emails []Email) []*ThreadNode {
 	}
 
 	finalRoots := groupRootsBySubject(orphanRoots)
+	sort.SliceStable(finalRoots, func(i, j int) bool {
+		return compareThreadNodeOrder(finalRoots[i], finalRoots[j])
+	})
 	for _, root := range finalRoots {
 		sortThreadChildren(root)
 	}

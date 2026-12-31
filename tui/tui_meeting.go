@@ -64,9 +64,9 @@ func (m *tuiModel) meetingToICS() (tea.Model, tea.Cmd) {
 	m.showLoad = loadReadingMeeting
 	m.showError = false
 	m.err = nil
-	llmCfg := cfg.LLM
+	llmCfg, client := cfg.LLM, m.client
 	return m, func() tea.Msg {
-		lm, err := m.readMessageForLLM(targetID)
+		lm, err := readMessageForLLMFrom(client, targetID)
 		if err != nil {
 			return meetingFoundMsg{id: targetID, err: err}
 		}

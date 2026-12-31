@@ -40,8 +40,12 @@ func cfgSaveConfig(configPath string, fc *cfg_g.FileConfig) error {
 
 func updateRuleLabels(w io.Writer, targetAcc *cfg_acc.AccountConfig, oldName, newName string) {
 	for i, rule := range targetAcc.Rules {
-		if strings.EqualFold(rule.Label, oldName) {
-			targetAcc.Rules[i].Label = newName
+		head := rule.Label
+		if len(head) > len(oldName) && head[len(oldName)] == '/' {
+			head = head[:len(oldName)]
+		}
+		if head == oldName || (targetAcc.Type != "jmap" && strings.EqualFold(head, oldName)) {
+			targetAcc.Rules[i].Label = newName + rule.Label[len(head):]
 			fmt.Fprintf(w, "%s Updated routing rule '%s' to reference renamed label %q\n", app.PrefixSuccess, cfg_g.RuleDesc(rule), newName)
 		}
 	}

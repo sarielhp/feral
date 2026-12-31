@@ -461,8 +461,8 @@ func TestDownloadRecursive_RejectsPathTraversal(t *testing.T) {
 	flagDownloadOverwrite = false
 	flagDownloadRecursive = true
 	err := cliApp.Execute([]string{"label", "download", "-r", "%archive", outDir})
-	if err != nil {
-		t.Fatalf("recursive download failed: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "escaped_target") {
+		t.Fatalf("err = %v, want the folder that was skipped named", err)
 	}
 
 	escapedFile := filepath.Join(tempDir, "escaped_target")

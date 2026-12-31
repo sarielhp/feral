@@ -13,6 +13,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/sarielhp/feral/cfg_acc"
+	"github.com/sarielhp/feral/label"
 )
 
 // folderInfo is one mailbox as LIST reported it.
@@ -51,9 +52,19 @@ func (f folderInfo) leafName() string {
 // listFolders asks the server for its mailboxes, the plain LIST "*"
 // every IMAP4rev1 server answers. Counts are left unset rather than
 // asked for with LIST-STATUS, which a rev1 server may refuse; a folder
-// sync fills the index the listing screens read.
+// sync fills the index the listing screens read. A server that can mark its
+// system folders need not do so unasked (RFC 6154), so it is asked; the
+// capabilities are read as announced, since IMAP4rev2 implies the marks but not
+// the option.
 func listFolders(conn *imapclient.Client) ([]folderInfo, error) {
-	listed, err := conn.List("", "*", nil).Collect()
+	var options *goimap.ListOptions
+	caps := conn.Caps()
+	_, marks := caps[goimap.CapSpecialUse]
+	_, extended := caps[goimap.CapListExtended]
+	if marks && extended {
+		options = &goimap.ListOptions{ReturnSpecialUse: true}
+	}
+	listed, err := conn.List("", "*", options).Collect()
 	if err != nil {
 		return nil, err
 	}
@@ -143,4 +154,44 @@ func (c *client) GetMatchingLabels(prefix string) ([]string, error) {
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// specialUse are the attributes by which a server marks its system folders
+// (RFC 6154).
+var specialUse = map[goimap.MailboxAttr]label.Role{
+	goimap.MailboxAttrArchive: label.RoleArchive,
+	goimap.MailboxAttrDrafts:  label.RoleDrafts,
+	goimap.MailboxAttrJunk:    label.RoleSpam,
+	goimap.MailboxAttrSent:    label.RoleSent,
+	goimap.MailboxAttrTrash:   label.RoleTrash,
+}
+
+// SystemFolder is the folder the server marks for role, else the one with a
+// conventional name.
+func (c *client) SystemFolder(role label.Role) (label.Folder, error) {
+	if role == label.RoleInbox {
+		return c.InboxFolder(), nil
+	}
+	folders, err := c.listedFolders(context.Background())
+	if err != nil {
+		return label.Folder{}, err
+	}
+	var items []label.Item
+	for _, folder := range folders {
+		if !folder.selectable() || folder.nonexistent() {
+			continue
+		}
+		item := label.Item{Name: folder.leafName(), FullName: folder.name}
+		for _, attr := range folder.attrs {
+			if use, ok := specialUse[attr]; ok {
+				item.Role = string(use)
+			}
+		}
+		items = append(items, item)
+	}
+	configured := ""
+	if role == label.RoleSpam {
+		configured = c.account.SpamFolder
+	}
+	return label.FindSystemFolder(role, items, configured)
 }

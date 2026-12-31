@@ -1,18 +1,19 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/app"
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/outbox"
 
 	"github.com/sarielhp/clihelp"
 )
@@ -146,7 +147,11 @@ func runAccountCalendar(session *Session, args []string) error {
 	accountName := args[0]
 	for i := range *fc.Accounts {
 		if strings.EqualFold((*fc.Accounts)[i].Name, accountName) {
-			(*fc.Accounts)[i].CalendarManager = true
+			// One account manages the calendar. A flag left on an earlier one
+			// won over this at the next load, which keeps the first.
+			for j := range *fc.Accounts {
+				(*fc.Accounts)[j].CalendarManager = j == i
+			}
 			if err := cfg_g.SaveConfigFile(configPath, fc); err != nil {
 				return err
 			}
@@ -157,77 +162,10 @@ func runAccountCalendar(session *Session, args []string) error {
 	return ErrAccountNotFound(accountName)
 }
 
-func cleanupAccountToken(session *Session, configPath string, targetAcc *cfg_acc.AccountConfig) {
-	tokenPath, err := session.accounts().TokenPath(filepath.Dir(configPath), *targetAcc)
-	if err != nil || tokenPath == "" {
-		return
-	}
-
-	if err := os.Remove(tokenPath); err != nil {
-		if !os.IsNotExist(err) {
-			fmt.Fprintf(session.errOut(), "%s Failed to delete old token file %s: %v\n", app.PrefixWarn, tokenPath, err)
-		}
-		return
-	}
-	fmt.Fprintf(session.errOut(), "%s Deleted old token file: %s\n", app.PrefixInfo, tokenPath)
-}
-
-// setAsideSuffix names a token moved out of the way while a login runs.
-const setAsideSuffix = ".prev"
-
-// setAsideAccountToken moves the account's token aside so the login after it
-// signs in afresh, and returns what to do once the login has ended: drop the
-// old token if a new one was written, put it back otherwise.
-//
-// Login used to delete the token first. Abandoning the sign-in -- Esc,
-// Ctrl-C, closing the window, or a stray "l" in the TUI's account list --
-// then left a working account with no credentials at all. A process killed
-// mid-login cannot run the returned function; restoreSetAsideTokens, which
-// every command runs at start, puts the token back then.
-func setAsideAccountToken(session *Session, configPath string, acc *cfg_acc.AccountConfig) func() {
-	tokenPath, err := session.accounts().TokenPath(filepath.Dir(configPath), *acc)
-	if err != nil || tokenPath == "" {
-		return func() {}
-	}
-	prev := tokenPath + setAsideSuffix
-	if err := os.Rename(tokenPath, prev); err != nil {
-		if !os.IsNotExist(err) {
-			fmt.Fprintf(session.errOut(), "%s Could not set the old token aside: %v\n", app.PrefixWarn, err)
-		}
-		return func() {}
-	}
-	return func() { settleSetAsideToken(tokenPath) }
-}
-
-// settleSetAsideToken resolves a set-aside token: a new token at tokenPath
-// wins and the old one goes; with none, the old one comes back.
-func settleSetAsideToken(tokenPath string) {
-	prev := tokenPath + setAsideSuffix
-	if _, err := os.Stat(prev); err != nil {
-		return
-	}
-	if _, err := os.Stat(tokenPath); err == nil {
-		_ = os.Remove(prev)
-		return
-	}
-	_ = os.Rename(prev, tokenPath)
-}
-
-// restoreSetAsideTokens settles any token a killed login left aside.
-func restoreSetAsideTokens(session *Session) {
-	if session.Config == nil || session.Config.ConfigDir == "" {
-		return
-	}
-	for _, acc := range session.Config.Accounts {
-		tokenPath, err := session.accounts().TokenPath(session.Config.ConfigDir, acc)
-		if err != nil || tokenPath == "" {
-			continue
-		}
-		settleSetAsideToken(tokenPath)
-	}
-}
-
 func runAccountLogin(session *Session, args []string) error {
+	if session.Config.DryRun {
+		return errors.New("account login refused under --dry-run: it replaces the account's saved credential")
+	}
 	_, configPath, err := cfg_g.ResolveConfigPath(session.Config)
 	if err != nil {
 		return err
@@ -383,28 +321,45 @@ func runAccountUserEmail(session *Session, accountName, userEmail string) error 
 }
 
 func runAccountDelete(session *Session, name string) error {
-	_, configPath, err := cfg_g.ResolveConfigPath(session.Config)
+	if session.Config.DryRun || cfg_g.LocalWritesForbidden() {
+		return cfg_g.ErrConfigWriteForbidden
+	}
+	configDir, configPath, err := cfg_g.ResolveConfigPath(session.Config)
 	if err != nil {
 		return err
+	}
+	release, err := dirlock.GuardFile(configPath)
+	defer release()
+	if err != nil {
+		return err
+	}
+	pending, err := cfg_g.PendingRename(configDir)
+	if err != nil {
+		return err
+	}
+	if pending != nil {
+		return &cfg_g.RenameInProgressError{From: pending.From, To: pending.To}
 	}
 	fc, err := cfg_g.LoadConfigFile(configPath)
 	if err != nil {
 		return err
 	}
 
-	foundIdx := -1
-	for i, acc := range *fc.Accounts {
-		if strings.EqualFold(acc.Name, name) || (acc.DisplayName != "" && strings.EqualFold(acc.DisplayName, name)) {
-			foundIdx = i
-			break
-		}
-	}
-
-	if foundIdx == -1 {
+	found, err := cfg_g.Lookup(*fc.Accounts, name)
+	if err != nil || name == "" || (!strings.EqualFold(found.Name, name) && !strings.EqualFold(found.DisplayName, name)) {
 		return ErrAccountNotFound(name)
 	}
-
+	if err := checkTokenOwners(session.accounts(), configDir, *fc.Accounts); err != nil {
+		return err
+	}
+	foundIdx := slices.IndexFunc(*fc.Accounts, func(acc cfg_acc.AccountConfig) bool { return acc.Name == found.Name })
 	targetAcc := (*fc.Accounts)[foundIdx]
+	if err := holdRemovedSender(session, fc, targetAcc.Name); err != nil {
+		return err
+	}
+	if fc.Username != "" && strings.EqualFold(fc.Username, targetAcc.Username) {
+		fc.Username, fc.Password = "", ""
+	}
 	*fc.Accounts = append((*fc.Accounts)[:foundIdx], (*fc.Accounts)[foundIdx+1:]...)
 	// Neither may go on naming an account that is gone.
 	for _, ref := range []*string{&fc.DefaultAccount, &fc.DefaultSendAccount} {
@@ -417,16 +372,40 @@ func runAccountDelete(session *Session, name string) error {
 		return err
 	}
 
-	cleanupAccountToken(session, configPath, &targetAcc)
+	tokenErr := cleanupAccountToken(session, configPath, &targetAcc)
+	retained, settingsErr := cfg_g.RetireAccount(configDir, targetAcc.Name)
+	if err := errors.Join(tokenErr, settingsErr); err != nil {
+		return fmt.Errorf("removed account %q but credential cleanup is incomplete: %w", targetAcc.Name, err)
+	}
+	fmt.Fprintf(session.errOut(), "%s Deleted account %q and its credentials.\n", app.PrefixSuccess, targetAcc.Name)
+	if retained != "" {
+		fmt.Fprintf(session.errOut(), "%s Retained settings in %s.\n", app.PrefixInfo, retained)
+	}
+	return nil
+}
 
-	fmt.Fprintf(session.errOut(), "%s Successfully deleted account %q and cleaned up associated token files.\n", app.PrefixSuccess, targetAcc.Name)
-	// Its links are kept -- an account given the name again makes them work
-	// again -- so the user hears about them now, not when one fails.
-	if fc.Links != nil {
-		if names := cfg_g.LinksNaming(*fc.Links, targetAcc.Name); len(names) > 0 {
-			fmt.Fprintf(session.errOut(), "%s Links still naming it: %s; remove them with `feral link rm`.\n",
-				app.PrefixWarn, strings.Join(names, ", "))
+func holdRemovedSender(session *Session, fc *cfg_g.FileConfig, name string) error {
+	if root := session.Config.CacheRoot; root != "" {
+		n, err := outbox.HoldAccount(outbox.Dir(root), name)
+		if err != nil {
+			return fmt.Errorf("checking queued mail for %q (%d held): %w", name, n, err)
 		}
+		if n > 0 {
+			fmt.Fprintf(session.errOut(), "%s Held %d queued message(s) for %q. Check the sender before retrying.\n", app.PrefixWarn, n, name)
+		}
+	}
+	if fc.Links == nil {
+		return nil
+	}
+	names := cfg_g.LinksNaming(*fc.Links, name)
+	for _, n := range names {
+		link := (*fc.Links)[n]
+		link.Disabled = true
+		(*fc.Links)[n] = link
+	}
+	if len(names) > 0 {
+		fmt.Fprintf(session.errOut(), "%s Links still naming it: %s; disabled until recreated with `feral link add --force`.\n",
+			app.PrefixWarn, strings.Join(names, ", "))
 	}
 	return nil
 }

@@ -8,7 +8,8 @@ import (
 )
 
 // d and S ask before a message goes to Trash or Spam: the dialog names the
-// message, any key but y or Enter keeps it, and y files it away.
+// message and its sender, y files it away, n/Esc/Enter cancels, and an
+// unrelated key leaves the question open.
 func TestRemoveConfirm_AsksFirst(t *testing.T) {
 	for _, tt := range []struct {
 		key, verb, dest string
@@ -24,12 +25,19 @@ func TestRemoveConfirm_AsksFirst(t *testing.T) {
 				t.Fatalf("%s opened no dialog (screen %s)", tt.key, b.m.drawnScreen())
 			}
 			view := b.m.View()
-			if !strings.Contains(view, tt.verb) || !strings.Contains(view, "Note 0") {
-				t.Errorf("the dialog does not name the action and the message:\n%s", view)
+			if !strings.Contains(view, tt.verb) || !strings.Contains(view, "Note 0") ||
+				!strings.Contains(view, "From: S <s@undo.example>") {
+				t.Errorf("the dialog does not name the action, sender and the message:\n%s", view)
 			}
-			b.keys(tt.key) // a second press is a no, not a yes
+			b.keys(tt.key) // a second press is unrelated: the dialog stays open
+			if b.m.removeConfirm == nil || len(b.mock.MovedEmails) != moves || len(b.m.emails) != 3 {
+				t.Fatalf("a second %s acted or closed the dialog: dialog %v, moves %d, rows %d",
+					tt.key, b.m.removeConfirm != nil, len(b.mock.MovedEmails)-moves, len(b.m.emails))
+			}
+			b.keys("n")
 			if b.m.removeConfirm != nil || len(b.mock.MovedEmails) != moves || len(b.m.emails) != 3 {
-				t.Fatalf("a no still acted: dialog %v, moves %d, rows %d", b.m.removeConfirm != nil, len(b.mock.MovedEmails)-moves, len(b.m.emails))
+				t.Fatalf("n did not cancel: dialog %v, moves %d, rows %d",
+					b.m.removeConfirm != nil, len(b.mock.MovedEmails)-moves, len(b.m.emails))
 			}
 			b.keys(tt.key, "y")
 			if b.m.removeConfirm != nil || len(b.m.emails) != 2 || b.m.findEmailByID("m1") != nil {
@@ -45,9 +53,9 @@ func TestRemoveConfirm_ActsOnTheNamedMessage(t *testing.T) {
 	b := undoFixture(t, "jmap")
 	b.keys("d")
 	b.selectID(t, "m2")
-	b.keys("enter")
+	b.keys("y")
 	if b.m.findEmailByID("m1") != nil || b.m.findEmailByID("m2") == nil {
-		t.Fatalf("Enter deleted the row under the cursor, not the named message")
+		t.Fatalf("y deleted the row under the cursor, not the named message")
 	}
 
 	b.selectID(t, "m2")

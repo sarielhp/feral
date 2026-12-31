@@ -218,17 +218,6 @@ func (s *Store) missing(msgIDs []email.ID) []email.ID {
 	return out
 }
 
-func (s *Store) openStoreBatch() (*msg.StoreBatch, error) {
-	if s.Dir.IsZero() {
-		return nil, nil
-	}
-	batch, err := msg.NewStoreBatch(s.Dir)
-	if err != nil {
-		return nil, fmt.Errorf("open store batch: %w", err)
-	}
-	return batch, nil
-}
-
 func (s *Store) prefetchBatched(ctx context.Context, batcher BatchRawFetcher, missing []email.ID) (map[email.ID]error, error) {
 	var errs []error
 	failed := make(map[email.ID]error)
@@ -237,10 +226,9 @@ func (s *Store) prefetchBatched(ctx context.Context, batcher BatchRawFetcher, mi
 			errs = append(errs, err)
 			break
 		}
-		batch, openErr := s.openStoreBatch()
 		var yieldMu sync.Mutex
+		writer := s.newCacheWriter()
 		seen := make(map[email.ID]bool, len(chunk))
-		var stored []email.ID
 		err := batcher.FetchRawBatch(ctx, chunk, func(id email.ID, raw []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -249,30 +237,14 @@ func (s *Store) prefetchBatched(ctx context.Context, batcher BatchRawFetcher, mi
 				return fmt.Errorf("fetch message %s: backend returned no data", id)
 			}
 			yieldMu.Lock()
-			defer yieldMu.Unlock()
 			seen[id] = true
-			storeErr := openErr
-			if storeErr == nil && batch != nil {
-				if stErr := batch.Store(id, raw, email.ExtractDateOrNow(raw)); stErr != nil {
-					storeErr = fmt.Errorf("cache message %s: %w", id, stErr)
-				} else {
-					stored = append(stored, id)
-				}
-			}
-			if storeErr != nil {
-				errs = append(errs, storeErr)
-				failed[id] = storeErr
-			}
+			yieldMu.Unlock()
+			writer.add(id, raw)
 			return nil
 		})
-		if batch != nil {
-			if closeErr := batch.Close(); closeErr != nil {
-				wrapped := fmt.Errorf("close store batch: %w", closeErr)
-				errs = append(errs, wrapped)
-				for _, id := range stored {
-					failed[id] = wrapped
-				}
-			}
+		for _, item := range writer.finish() {
+			errs = append(errs, item.err)
+			failed[item.id] = item.err
 		}
 		if err != nil {
 			chunkErr := fmt.Errorf("fetch batch of %d: %w", len(chunk), err)
@@ -305,38 +277,82 @@ type fetchErrItem struct {
 	err error
 }
 
-func (s *Store) startBatchWriter() (chan<- fetchedItem, <-chan []fetchErrItem) {
-	ch := make(chan fetchedItem, s.workers())
-	done := make(chan []fetchErrItem, 1)
-	go func() {
-		defer close(done)
-		batch, openErr := s.openStoreBatch()
-		var failures []fetchErrItem
-		var stored []email.ID
-		for item := range ch {
-			if batch == nil {
-				if openErr != nil {
-					failures = append(failures, fetchErrItem{id: item.id, err: openErr})
-				}
-				continue
-			}
-			if err := batch.Store(item.id, item.raw, email.ExtractDateOrNow(item.raw)); err != nil {
-				failures = append(failures, fetchErrItem{id: item.id, err: fmt.Errorf("cache message %s: %w", item.id, err)})
-				continue
-			}
-			stored = append(stored, item.id)
+// cacheWriter holds downloaded messages and writes them to the cache a group
+// at a time. The account's cache lock is taken only for the writing: held over
+// the downloads, as it was, it stopped everything else that reads or changes
+// the cache -- the TUI opening a folder among them -- until the server had
+// answered for every message.
+type cacheWriter struct {
+	store    *Store
+	mu       sync.Mutex
+	held     []fetchedItem
+	bytes    int
+	failures []fetchErrItem
+}
+
+// How much a cacheWriter holds before it writes.
+const (
+	maxHeldMessages = 32
+	maxHeldBytes    = 16 << 20
+)
+
+func (s *Store) newCacheWriter() *cacheWriter {
+	return &cacheWriter{store: s}
+}
+
+// add takes a downloaded message, writing out the group it completes. It is
+// safe for concurrent use; with no cache directory it keeps nothing.
+func (w *cacheWriter) add(id email.ID, raw []byte) {
+	if w.store.Dir.IsZero() {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.held = append(w.held, fetchedItem{id: id, raw: raw})
+	w.bytes += len(raw)
+	if len(w.held) >= maxHeldMessages || w.bytes >= maxHeldBytes {
+		w.writeLocked()
+	}
+}
+
+// finish writes what is still held and returns every message that did not
+// reach the cache.
+func (w *cacheWriter) finish() []fetchErrItem {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writeLocked()
+	return w.failures
+}
+
+// writeLocked requires the caller to hold w.mu.
+func (w *cacheWriter) writeLocked() {
+	items := w.held
+	w.held, w.bytes = nil, 0
+	if len(items) == 0 {
+		return
+	}
+	batch, err := msg.NewStoreBatch(w.store.Dir)
+	if err != nil {
+		w.fail(items, fmt.Errorf("open store batch: %w", err))
+		return
+	}
+	stored := make([]fetchedItem, 0, len(items))
+	for _, item := range items {
+		if err := batch.Store(item.id, item.raw, email.ExtractDateOrNow(item.raw)); err != nil {
+			w.fail([]fetchedItem{item}, fmt.Errorf("cache message %s: %w", item.id, err))
+			continue
 		}
-		if batch != nil {
-			if err := batch.Close(); err != nil {
-				wrapped := fmt.Errorf("close store batch: %w", err)
-				for _, id := range stored {
-					failures = append(failures, fetchErrItem{id: id, err: wrapped})
-				}
-			}
-		}
-		done <- failures
-	}()
-	return ch, done
+		stored = append(stored, item)
+	}
+	if err := batch.Close(); err != nil {
+		w.fail(stored, fmt.Errorf("close store batch: %w", err))
+	}
+}
+
+func (w *cacheWriter) fail(items []fetchedItem, err error) {
+	for _, item := range items {
+		w.failures = append(w.failures, fetchErrItem{id: item.id, err: err})
+	}
 }
 
 func (s *Store) prefetchPooled(ctx context.Context, missing []email.ID) (map[email.ID]error, error) {
@@ -349,11 +365,7 @@ func (s *Store) prefetchPooled(ctx context.Context, missing []email.ID) (map[ema
 	}
 	close(tasks)
 
-	var writeCh chan<- fetchedItem
-	var writerDone <-chan []fetchErrItem
-	if !s.Dir.IsZero() {
-		writeCh, writerDone = s.startBatchWriter()
-	}
+	writer := s.newCacheWriter()
 
 	var wg sync.WaitGroup
 	for range workers {
@@ -369,19 +381,13 @@ func (s *Store) prefetchPooled(ctx context.Context, missing []email.ID) (map[ema
 					errCh <- fetchErrItem{id: id, err: err}
 					continue
 				}
-				if writeCh != nil {
-					writeCh <- fetchedItem{id: id, raw: raw}
-				}
+				writer.add(id, raw)
 			}
 		}()
 	}
 
 	wg.Wait()
-	var storeFailures []fetchErrItem
-	if writeCh != nil {
-		close(writeCh)
-		storeFailures = <-writerDone
-	}
+	storeFailures := writer.finish()
 	close(errCh)
 
 	if err := ctx.Err(); err != nil {

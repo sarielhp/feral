@@ -136,6 +136,7 @@ func TestConfigSyncEndToEnd(t *testing.T) {
 
 	a := newSyncHost(t, "a", bare, `{"format":1,"download_dir":"/a/cache","password":"`+syncSecret+`","limit":50,
 		"llm":{"model":"m1","api_key":"`+syncSecret+`"},
+		"machines":{"tvalis":{"ssh":"tvalis"}},"this_machine":"a",
 		"accounts":[{"name":"work","type":"jmap","username":"u@example.com","password":"`+syncSecret+`"}]}`)
 	writeTree(t, a.configDir, map[string]string{"contacts.json": `{"contacts":[{"id":"manual:noa@haifa.example",
 		"name":"Noa","emails":["noa@haifa.example"],"aliases":["noa"],"source":"manual"}]}`})
@@ -143,8 +144,12 @@ func TestConfigSyncEndToEnd(t *testing.T) {
 	if got := a.config()["sync_dir"]; got != "~/sync-a" {
 		t.Fatalf("A's sync_dir = %v; want it home-relative", got)
 	}
+	if _, err := os.Stat(filepath.Join(a.clone, cfg_g.SyncAliasesFile)); err == nil {
+		t.Error("config sync wrote aliases.json; contact aliases no longer travel there")
+	}
 
 	b := newSyncHost(t, "b", bare, `{"format":1,"download_dir":"/b/cache","limit":1000,
+		"machines":{"laptop":{}},"this_machine":"b",
 		"accounts":[{"name":"home","type":"gmail","username":"h@example.com"}]}`)
 	out := b.sync(true, "")
 	if !strings.Contains(out, "Account work arrived: sign in here with feral account login work") {
@@ -157,11 +162,20 @@ func TestConfigSyncEndToEnd(t *testing.T) {
 		t.Errorf("B's limit = %v; B held the seed's 1000, so A's 50 should arrive", got)
 	}
 	if book, err := contacts.LoadBook(filepath.Join(b.configDir, "contacts.json")); err != nil ||
-		contacts.FindByAddress(book, "noa@haifa.example") == nil {
-		t.Errorf("A's alias did not reach B: %v", err)
+		contacts.FindByAddress(book, "noa@haifa.example") != nil {
+		t.Errorf("A's contact alias must not reach B through config sync: %v, %+v", err, book)
+	}
+	if _, err := os.Stat(filepath.Join(b.clone, cfg_g.SyncAliasesFile)); err == nil {
+		t.Error("B's sync wrote aliases.json; contact aliases no longer travel there")
 	}
 	if got := b.config()["download_dir"]; got != "/b/cache" {
 		t.Errorf("B's download_dir = %v; a machine path never travels", got)
+	}
+	if got := b.config()["this_machine"]; got != "b" {
+		t.Errorf("B's this_machine = %v; A's registry must not travel", got)
+	}
+	if machines, _ := b.config()["machines"].(map[string]any); len(machines) != 1 || machines["laptop"] == nil {
+		t.Errorf("B's machines = %v; only its own laptop must remain", machines)
 	}
 
 	a.sync(false, "")
@@ -189,7 +203,7 @@ func TestConfigSyncEndToEnd(t *testing.T) {
 	}
 
 	history := git(t, a.clone, "log", "-p", "--all")
-	for _, leak := range []string{syncSecret, "/a/cache", "/b/cache"} {
+	for _, leak := range []string{syncSecret, "/a/cache", "/b/cache", "tvalis", "this_machine"} {
 		if strings.Contains(history, leak) {
 			t.Errorf("the shared repository's history holds %q", leak)
 		}

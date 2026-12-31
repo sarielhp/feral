@@ -271,11 +271,13 @@ func TestPullConfigSavesAndLoads(t *testing.T) {
 	}
 }
 
-// read_only and tui_watch are this machine's choices: a machine that runs
-// the watcher, or is kept read-only, does not make another one do the same.
+// read_only, tui_watch, machines and this_machine are this machine's own: a
+// machine that runs the watcher, is kept read-only or lists the machines does
+// not make another one do the same.
 func TestPullConfigLeavesThisMachinesChoices(t *testing.T) {
 	local := pullFixture(t, `{"accounts": []}`)
-	remote := pullFixture(t, `{"read_only": true, "tui_watch": false, "accounts": []}`)
+	remote := pullFixture(t, `{"read_only": true, "tui_watch": false,
+		"machines": {"tvalis": {"ssh": "tvalis"}}, "this_machine": "tvalis", "accounts": []}`)
 
 	rep, err := PullConfig(local, remote)
 	if err != nil {
@@ -284,7 +286,12 @@ func TestPullConfigLeavesThisMachinesChoices(t *testing.T) {
 	if local.ReadOnly != nil || local.TuiWatch != nil {
 		t.Errorf("pulled read_only %v, tui_watch %v; want neither", local.ReadOnly, local.TuiWatch)
 	}
-	if hasLine(rep.Added, "read_only") || hasLine(rep.Added, "tui_watch") {
-		t.Errorf("report %q lists a machine-local key", rep.Added)
+	if len(local.Machines) != 0 || local.ThisMachine != "" {
+		t.Errorf("pulled machines %v, this_machine %q; want neither", local.Machines, local.ThisMachine)
+	}
+	for _, key := range []string{"read_only", "tui_watch", "machines", "this_machine"} {
+		if hasLine(rep.Added, key) {
+			t.Errorf("report %q lists a machine-local key %s", rep.Added, key)
+		}
 	}
 }

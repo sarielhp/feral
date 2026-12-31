@@ -5,6 +5,7 @@ require 'etc'
 require 'fileutils'
 require 'json'
 require 'open3'
+require_relative 'cache'
 require_relative 'settings'
 
 # Copied beside the entry points; no runtime dependency on the standards checkout.
@@ -176,14 +177,41 @@ module Tooling
     { File.join('bin', File.basename(Dir.pwd)) => '.' }
   end
 
-  def build(env: {})
+  def cache_context(digest = nil)
+    resolved = digest || input_digest
+    [resolved, ToolingCache.read(state_path('cache'), resolved)]
+  end
+
+  def cached_step(steps, digest, name, ttl: nil)
+    return false if ToolingCache.fresh?(steps, name, ttl: ttl)
+
+    yield
+    ToolingCache.record(state_path('cache'), digest, name)
+    true
+  end
+
+  def artifact_paths
+    artifacts.each_key.to_h { |rel| [rel, contained_path(rel)] }
+  end
+
+  def build(env: {}, digest: nil, steps: nil)
+    digest, steps = cache_context(digest) if digest.nil? || steps.nil?
+    paths = artifact_paths
+    if ToolingCache.build_fresh?(steps, paths)
+      puts 'Build passed (cached)'
+      return false
+    end
+
     outputs = artifacts.transform_keys { |path| contained_path(path) }
     run(executable('go'), 'build', *ToolSettings::BUILD_PACKAGES, env: env)
     outputs.each do |path, package|
       FileUtils.mkdir_p(File.dirname(path))
       run(executable('go'), 'build', '-o', path, package, env: env)
     end
+    hashes = paths.transform_values { |abs| Digest::SHA256.file(abs).hexdigest }
+    ToolingCache.record(state_path('cache'), digest, :build, artifacts: hashes)
     puts 'Build passed'
+    true
   end
 
   def findings(lines)
@@ -223,25 +251,40 @@ module Tooling
     baseline_check('go-audit', findings(issues))
   end
 
-  def lint(env: {})
+  def lint(env: {}, digest: nil, steps: nil)
     %w[go staticcheck go-audit].each { |name| executable(name) }
-    run_parallel([
-                   -> { run(executable('go'), 'vet', './...', env: env) },
-                   -> { staticcheck(env: env) },
-                   -> { audit }
-                 ])
+    digest, steps = cache_context(digest) if digest.nil? || steps.nil?
+    specs = {
+      vet: -> { run(executable('go'), 'vet', './...', env: env) },
+      staticcheck: -> { staticcheck(env: env) },
+      audit: -> { audit }
+    }
+    pending = specs.reject { |name, _| ToolingCache.fresh?(steps, name) }
+    if pending.empty?
+      puts 'Lint passed (cached)'
+      return false
+    end
+
+    run_parallel(pending.map { |name, fn| -> { cached_step(steps, digest, name, &fn) } })
     puts 'Lint passed'
+    true
   end
 
-  def deep_review(env: analyzer_env)
+  def deep_review(env: analyzer_env, digest: nil, steps: nil)
+    digest, steps = cache_context(digest) if digest.nil? || steps.nil?
+    specs = [
+      [:govulncheck, ToolingCache::VULNCHECK_TTL, -> { run(executable('govulncheck'), './...', env: env) }],
+      [:gocritic, nil, -> { check_gocritic(env: env) }],
+      [:shadow, nil, -> { run(executable('go'), 'vet', "-vettool=#{executable('shadow')}", './...', env: env) }],
+      [:revive, nil, -> { run(executable('revive'), '-set_exit_status', '-exclude', 'vendor/...', './...', env: env) }],
+      [:dupl, nil, -> { check_dupl }]
+    ]
+    pending = specs.reject { |name, ttl, _| ToolingCache.fresh?(steps, name, ttl: ttl) }
+    return false if pending.empty?
+
     check_analyzer_toolchains
-    run_parallel([
-                   -> { run(executable('govulncheck'), './...', env: env) },
-                   -> { check_gocritic(env: env) },
-                   -> { run(executable('go'), 'vet', "-vettool=#{executable('shadow')}", './...', env: env) },
-                   -> { run(executable('revive'), '-set_exit_status', '-exclude', 'vendor/...', './...', env: env) },
-                   -> { check_dupl }
-                 ])
+    run_parallel(pending.map { |name, ttl, fn| -> { cached_step(steps, digest, name, ttl: ttl, &fn) } })
+    true
   end
 
   def check_gocritic(env: {})
@@ -275,24 +318,65 @@ module Tooling
     return ['./...'] unless status.success?
 
     pkgs = out.lines(chomp: true).reject(&:empty?)
-    slow, rest = pkgs.partition { |p| p.end_with?('/tui', '/cli') || p == pkgs.first }
+    slow, rest = pkgs.partition { |p| p.end_with?('/tui', '/cli', '/interactive') || p == pkgs.first }
     slow + rest
   end
 
-  def gate_tasks(full)
+  def offline_test_env
+    ENV.keys.grep(/\A(?:FERAL|MAIL_CLI)_(?:LIVE|MUTATE|INTERACTIVE|MONKEY)/).to_h { |name| [name, nil] }
+  end
+
+  def static_gate_tasks(env, digest, steps)
+    tasks = []
+    tasks << -> { cached_step(steps, digest, :format) { check_format } } unless ToolingCache.fresh?(steps, :format)
+    unless ToolingCache.fresh?(steps, :tidy)
+      tasks << -> { cached_step(steps, digest, :tidy) { run(executable('go'), 'mod', 'tidy', '-diff', env: env) } }
+    end
+    tasks << -> { lint(env: env, digest: digest, steps: steps) }
+    unless ToolSettings::FAST_CHECKS.empty? || ToolingCache.fresh?(steps, :fast_checks)
+      tasks << -> { cached_step(steps, digest, :fast_checks) { ToolSettings::FAST_CHECKS.each { |args| run(*args) } } }
+    end
+    tasks
+  end
+
+  def run_gate_with_cache(tasks)
+    ran = false
+    mu = Mutex.new
+    run_parallel(tasks.map { |fn| -> { ran_task = fn.call; mu.synchronize { ran ||= ran_task } } })
+    ran
+  end
+
+  def static_gate
+    %w[go gofmt staticcheck go-audit].each { |name| executable(name) }
+    tree = tree_digest
+    digest = Digest::SHA256.hexdigest("#{tree}\0#{run_environment}")
+    steps = ToolingCache.read(state_path('cache'), digest)
+    ran = run_gate_with_cache(static_gate_tasks(analyzer_env, digest, steps))
+    raise 'gate changed source or verification inputs; inspect changes and rerun' if ran && tree != tree_digest
+
+    puts ran ? 'Static pre-check passed (full gate runs in bump)' : 'Static pre-check passed (cached)'
+  end
+
+  def test_task(full, digest, steps)
+    key = full ? :test_race : :test_fast
+    hit = ToolingCache.fresh?(steps, key) || (!full && ToolingCache.fresh?(steps, :test_race))
+    return nil if hit
+
     test_args = ['go', 'test', *(full ? ['-race'] : []), '-timeout', ToolSettings::TEST_TIMEOUT, *ordered_test_packages]
+    -> { cached_step(steps, digest, key) { run(executable(test_args.first), *test_args.drop(1), env: offline_test_env) } }
+  end
+
+  def gate_tasks(full, digest, steps)
     env = analyzer_env
-    tasks = [
-      -> { check_format },
-      -> { run(executable('go'), 'mod', 'tidy', '-diff', env: env) },
-      -> { lint(env: env) },
-      -> { run(executable(test_args.first), *test_args.drop(1)) },
-      -> { build(env: env) }
-    ]
-    ToolSettings::FAST_CHECKS.each { |args| tasks << -> { run(*args) } }
+    tasks = static_gate_tasks(env, digest, steps)
+    test_fn = test_task(full, digest, steps)
+    tasks << test_fn if test_fn
+    tasks << -> { build(env: env, digest: digest, steps: steps) }
     if full
-      tasks << -> { deep_review(env: env) }
-      ToolSettings::FULL_CHECKS.each { |args| tasks << -> { run(*args) } }
+      tasks << -> { deep_review(env: env, digest: digest, steps: steps) }
+      unless ToolSettings::FULL_CHECKS.empty? || ToolingCache.fresh?(steps, :full_checks)
+        tasks << -> { cached_step(steps, digest, :full_checks) { ToolSettings::FULL_CHECKS.each { |args| run(*args) } } }
+      end
     end
     tasks
   end
@@ -300,15 +384,18 @@ module Tooling
   def gate(full)
     %w[go gofmt staticcheck go-audit].each { |name| executable(name) }
     DEEP_TOOLS.each { |name| executable(name) } if full
-    checked = input_digest(include_env: false)
+    tree = tree_digest
+    digest = Digest::SHA256.hexdigest("#{tree}\0#{run_environment}")
+    steps = ToolingCache.read(state_path('cache'), digest)
     # Tests and tools keep their scratch files under /tmp/<user>/feral, never in /tmp itself.
     scratch = File.join('/tmp', ENV.fetch('USER', 'user'), 'feral')
     FileUtils.mkdir_p(scratch)
     ENV['TMPDIR'] = scratch
-    run_parallel(gate_tasks(full))
-    raise 'gate changed source or verification inputs; inspect changes and rerun' unless checked == input_digest(include_env: false)
+    ran = run_gate_with_cache(gate_tasks(full, digest, steps))
+    raise 'gate changed source or verification inputs; inspect changes and rerun' if ran && tree != tree_digest
 
-    puts "#{full ? 'Full' : 'Fast'} gate passed"
+    label = full ? 'Full' : 'Fast'
+    puts ran ? "#{label} gate passed" : "#{label} gate passed (cached)"
   end
 
   def state_path(name)
@@ -319,7 +406,7 @@ module Tooling
     git('rev-parse', 'HEAD').strip
   end
 
-  def input_digest(exclude_version: false, include_env: true)
+  def tree_digest(exclude_version: false)
     files = git('ls-files', '-c', '-o', '--exclude-standard', '-z').split("\0")
     files.select! { |path| File.exist?(path) || File.symlink?(path) }
     files.concat(Dir.glob('tools/**/*', File::FNM_DOTMATCH).select { |path| File.file?(path) })
@@ -327,11 +414,15 @@ module Tooling
     files.concat(ToolSettings::VERIFICATION_INPUTS.flat_map { |pattern| Dir.glob(pattern, File::FNM_DOTMATCH) })
     files -= [ToolSettings::VERSION_FILE] if exclude_version
     digest = Digest::SHA256.new
-    files.uniq.sort.each do |path|
-      digest << file_input(path)
-    end
-    digest << run_environment if include_env
+    files.uniq.sort.each { |path| digest << file_input(path) }
     digest.hexdigest
+  end
+
+  def input_digest(exclude_version: false, include_env: true)
+    tree = tree_digest(exclude_version: exclude_version)
+    return tree unless include_env
+
+    Digest::SHA256.hexdigest("#{tree}\0#{run_environment}")
   end
 
   def file_input(path)
@@ -388,13 +479,22 @@ module Tooling
   end
 
   def commit(message, full)
-    script('gate', *('--full' if full))
+    gate(full)
+    stage_and_commit(message, full ? 'full' : 'fast')
+  end
+
+  def commit_for_release(message)
+    static_gate
+    stage_and_commit(message, 'static')
+  end
+
+  def stage_and_commit(message, level)
     checked = input_digest
     git('add', '-A')
     git('commit', '-m', message)
     raise 'commit hook changed checked inputs; run the gate again before releasing' unless checked == input_digest
 
-    record(full ? 'full' : 'fast')
+    record(level)
     puts "Committed: #{message}"
   end
 
@@ -526,19 +626,50 @@ module Tooling
 
     sources = artifacts
     targets.each_key { |source| raise "installation source is not a declared artifact: #{source}" unless sources.key?(source) }
-    script('build')
-    targets.each do |source, destination|
-      built = contained_path(source)
-      raise "installation target must be absolute: #{destination}" unless destination.start_with?('/')
-      raise "installation target cannot be a symlink: #{destination}" if File.symlink?(destination)
-      raise "installation target cannot be a directory: #{destination}" if File.directory?(destination)
-
-      replace_file(built, destination)
-      raise "installed artifact mismatch: #{destination}" unless Digest::SHA256.file(built) == Digest::SHA256.file(destination)
-      raise "installed permissions mismatch: #{destination}" unless File.stat(built).mode == File.stat(destination).mode
-    end
+    build
+    targets.each { |source, destination| install_target(contained_path(source), destination) }
     install_links
     puts 'Installation verified'
+  end
+
+  def install_target(built, destination)
+    raise "installation target must be absolute: #{destination}" unless destination.start_with?('/')
+    raise "installation target cannot be a directory: #{destination}" if File.directory?(destination)
+
+    installer = bin_installer_for(destination)
+    arch_link = installer && File.symlink?(destination) && File.readlink(destination) == '_arch_exec'
+    raise "installation target cannot be a symlink: #{destination}" if File.symlink?(destination) && !arch_link
+
+    return install_via_bin_installer(installer, built, destination) if installer
+
+    replace_file(built, destination)
+    raise "installed artifact mismatch: #{destination}" unless Digest::SHA256.file(built) == Digest::SHA256.file(destination)
+    raise "installed permissions mismatch: #{destination}" unless File.stat(built).mode == File.stat(destination).mode
+  end
+
+  def install_via_bin_installer(installer, built, destination)
+    ok = system(installer, '--dir', File.dirname(destination), '--name', File.basename(destination), built)
+    raise "install_bin failed: #{destination}" unless ok
+
+    actual = arch_installed_path(destination)
+    raise "installed artifact mismatch: #{destination}" unless Digest::SHA256.file(built) == Digest::SHA256.file(actual)
+    raise "installed binary not executable: #{actual}" unless File.executable?(actual)
+  end
+
+  def bin_installer_for(destination)
+    installer = File.expand_path('~/bin/install_bin')
+    dispatcher = File.join(File.dirname(destination), '_arch_exec')
+    return installer if File.executable?(installer) && File.exist?(dispatcher)
+
+    nil
+  end
+
+  def arch_installed_path(destination)
+    return destination unless File.symlink?(destination) && File.readlink(destination) == '_arch_exec'
+
+    uname = Etc.uname
+    platform = "#{uname[:sysname].downcase}-#{uname[:machine]}"
+    File.join(File.dirname(destination), 'arch', platform, File.basename(destination))
   end
 
   # Each declared link replaces whatever is at its path -- an old binary, or a
@@ -579,7 +710,7 @@ module Tooling
     published = false
     upstream
     version
-    script('commit', message)
+    commit_for_release(message)
     script('bump')
     published = true
     return unless install_requested

@@ -4,14 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/sarielhp/feral/calendar"
-	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/tui/render"
 
@@ -240,29 +238,7 @@ func (m *tuiModel) kAttachmentModal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.attPreviewStatusTime = time.Now()
 		return m, nil
 	case "s":
-		att := m.attPreviewAtt
-		savePattern := ""
-		if m.Config() != nil {
-			savePattern = m.Config().AttachmentSaveDir
-		} else if m.cfg != nil {
-			savePattern = m.cfg.AttachmentSaveDir
-		}
-
-		destDir, err := cfg_g.ExpandSavePath(savePattern, time.Now())
-		if err != nil {
-			m.attPreviewStatus = "Error resolving path: " + err.Error()
-		} else {
-			if err := os.MkdirAll(destDir, 0755); err != nil {
-				m.attPreviewStatus = "Error creating dir: " + err.Error()
-			} else {
-				destPath := filepath.Join(destDir, att.Filename)
-				if err := os.WriteFile(destPath, att.Data, 0644); err == nil {
-					m.attPreviewStatus = "Saved to " + destPath
-				} else {
-					m.attPreviewStatus = "Error saving: " + err.Error()
-				}
-			}
-		}
+		m.attPreviewStatus = m.saveAttachment(m.attPreviewAtt, "Saved to")
 		m.attPreviewStatusTime = time.Now()
 		return m, nil
 	case "S", "b", "B":
@@ -351,7 +327,7 @@ func renderAttachmentModalOverlay(m *tuiModel) string {
 		Width(boxW).
 		Render(content)
 
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), box)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), box)
 }
 
 func renderSelectedAttachmentPreview(m *tuiModel, width int) string {

@@ -43,7 +43,7 @@ module ToolSettings
     AGENTS.md opencode.json .bwrc .bws .agents
     reviews todo plans prompts docs/instructions
     tools/REVIEW_CYCLE.md tools/review_cycle.json tools/mcp_github_setup
-    tools/publish tools/publish-allowed-addresses.txt
+    tools/publish tools/publish-allowed-addresses.txt tools/one_off
   ].freeze
   # A bump moves the go.mod toolchain line to the latest patch of the Go in
   # use (go get toolchain@patch) before the full gate, so a release builds with

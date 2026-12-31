@@ -21,6 +21,7 @@ import (
 // needs, without making the composition root read parser globals.
 type StartupOptions struct {
 	NoConfigWrite bool
+	DryRun        bool
 	AppendLogs    bool
 	// FinishRename loads a configuration whose account rename is
 	// unfinished, which only `account rename` may do (cfg_g.LoadConfigForRename).

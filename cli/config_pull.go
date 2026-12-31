@@ -22,10 +22,9 @@ import (
 
 // `config pull` takes from another machine's configuration, over ssh,
 // whatever this one lacks: settings, accounts with their lists and rules,
-// account aliases, links (and their symlinks here), contact aliases and the
-// contacts made by hand, signatures, and -- for an account with none here --
-// its OAuth token. It only adds; see cfg_g.PullConfig for what it takes and
-// what it leaves.
+// account aliases, links (and their symlinks here), the contacts made by
+// hand, signatures, and -- for an account with none here -- its OAuth token.
+// It only adds; see cfg_g.PullConfig for what it takes and what it leaves.
 
 // pullFiles are the entries of the other machine's configuration directory
 // a pull reads.
@@ -53,8 +52,7 @@ func newConfigPullCmd(session *Session) clihelp.Command {
 		Description: "Add settings missing here from another host.",
 		LongDescription: "Read another machine's feral configuration over ssh and add to this one whatever it " +
 			"lacks: settings, accounts with their rules, white and black lists, account aliases, links -- " +
-			"making their symlinks beside this feral -- contact aliases and the contacts made by hand (not " +
-			"groups), signatures, " +
+			"making their symlinks beside this feral -- the contacts made by hand (not groups), signatures, " +
 			"and the OAuth token of an account that has none here. Nothing is removed or replaced: a setting " +
 			"both machines have, set differently, keeps this machine's value and is listed. So a deletion does " +
 			"not travel, and something deleted here comes back from a machine that still has it. The settings " +
@@ -180,8 +178,8 @@ func pullConfigFiles(session *Session, configPath string, local, remote *cfg_g.F
 	return res, nil
 }
 
-// pullContacts adds the other machine's contact aliases and hand-made
-// contacts to this machine's book.
+// pullContacts adds the other machine's hand-made contacts to this
+// machine's book; contact aliases do not travel through pull.
 func (r *pullResult) pullContacts(session *Session, remotePath string) error {
 	remote, err := contacts.LoadBook(remotePath)
 	if err != nil {

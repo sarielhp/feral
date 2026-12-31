@@ -17,7 +17,7 @@ func TestFailedSpamMarkIsReported(t *testing.T) {
 	b.mock.FailOn = map[string]error{"ReportSpam": errors.New("move refused")}
 
 	press(b.m, "S")
-	drain(t, b.m, press(b.m, "y"))
+	settle(b.m, press(b.m, "y"))
 
 	if !b.m.showError || b.m.err == nil || !strings.Contains(b.m.err.Error(), "refused") {
 		t.Errorf("failed spam move: showError=%v err=%v, want the refusal reported (as a failed archive is)", b.m.showError, b.m.err)

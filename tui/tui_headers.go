@@ -173,8 +173,12 @@ func wrapItems(items []string, room int) []string {
 			line = ""
 		}
 		line += item
-		for runewidth.StringWidth(line) > room {
-			head := runewidth.Truncate(line, room, "")
+		for !fitsCells(line, room) {
+			// Measure a bounded window, never the whole rest: the rest
+			// measured on every cut made a 160 KB header take seconds on
+			// every redraw. A window that fits whole is still a valid
+			// piece, so only text of mostly zero-width marks breaks early.
+			head := runewidth.Truncate(terminal.ClusterPrefix(line, room*terminal.MaxCellBytes), room, "")
 			if head == "" {
 				break
 			}
@@ -195,6 +199,12 @@ func wrapItems(items []string, room int) []string {
 
 // splitAfter is s cut after each sep, the separators kept, so the pieces
 // joined are s again.
+// fitsCells reports whether s is at most room cells, measuring it only when
+// it is short enough in bytes that it might be.
+func fitsCells(s string, room int) bool {
+	return len(s) <= room*terminal.MaxCellBytes && runewidth.StringWidth(s) <= room
+}
+
 func splitAfter(s, sep string) []string {
 	var parts []string
 	for {
@@ -457,20 +467,21 @@ func attachmentBadgeNames(joined string, room int) string {
 	}
 	cut := fitMiddle(joined, room)
 	ext := fileExtension(joined)
-	if ext == "" {
-		if cut == terminal.Ellipsis {
-			return ""
-		}
-		return cut
-	}
-	if !strings.HasSuffix(cut, ext) {
+	if ext != "" && !strings.HasSuffix(cut, ext) {
 		return ""
 	}
-	if strings.TrimSuffix(strings.TrimSuffix(cut, ext), terminal.Ellipsis) == "" {
+	// A stub such as "Quar….pdf" or "i….ics" names nothing; below
+	// minNameStem cells of the name the count alone says more.
+	stem := strings.ReplaceAll(strings.TrimSuffix(cut, ext), terminal.Ellipsis, "")
+	if terminal.Cells(stem) < minNameStem {
 		return ""
 	}
 	return cut
 }
+
+// minNameStem is the fewest cells of a cut attachment name, its extension
+// and the ellipsis aside, worth showing on a header line.
+const minNameStem = 8
 
 // place is the row the badge rides and the badge cut to that row's room:
 // the Date row when its first line has room for the count alone beside two

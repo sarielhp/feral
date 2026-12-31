@@ -5,9 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Check if feral binary exists, compile if missing
-if [ ! -f "./feral" ]; then
+if [ ! -x "./bin/feral" ]; then
     make
 fi
 
 echo "Cleaning local email cache using built-in cache command..."
-./feral cache prune --wipe
+exec ./bin/feral utils cache prune --wipe

@@ -1,7 +1,9 @@
 package meta
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -253,5 +255,59 @@ func TestOpenDir(t *testing.T) {
 	}
 	if err := OpenDir(filepath.Join(dir, "missing"), DownloadDirFile, "1.0", true); err != nil {
 		t.Errorf("a missing directory: %v", err)
+	}
+}
+
+// The configuration directory's manifest is version 2: a version-1 manifest
+// is raised by OpenDir(write=true) and by RaiseDir, while a newer one is
+// refused.
+func TestOpenDirRaisesConfigManifest(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, ConfigDirFile)
+	write := func(version int) {
+		t.Helper()
+		data := fmt.Sprintf(`{"version":%d,"written_by":"0.1"}`, version)
+		if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readVersion := func() DirManifest {
+		t.Helper()
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m DirManifest
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	write(1)
+	if err := OpenDir(dir, ConfigDirFile, "2.0", false); err != nil {
+		t.Fatalf("OpenDir write=false: %v", err)
+	}
+	if got := readVersion(); got.Version != 1 {
+		t.Errorf("write=false raised version to %d", got.Version)
+	}
+	if err := OpenDir(dir, ConfigDirFile, "2.0", true); err != nil {
+		t.Fatalf("OpenDir write=true: %v", err)
+	}
+	if got := readVersion(); got.Version != ConfigDirVersion || got.WrittenBy != "2.0" {
+		t.Errorf("OpenDir raised manifest = %+v", got)
+	}
+	write(1)
+	if err := RaiseDir(dir, ConfigDirFile, "3.0"); err != nil {
+		t.Fatalf("RaiseDir: %v", err)
+	}
+	if got := readVersion(); got.Version != ConfigDirVersion || got.WrittenBy != "3.0" {
+		t.Errorf("RaiseDir manifest = %+v", got)
+	}
+	write(3)
+	if err := OpenDir(dir, ConfigDirFile, "3.0", true); err == nil || !strings.Contains(err.Error(), "version 3") {
+		t.Errorf("OpenDir on version 3 = %v", err)
+	}
+	if err := RaiseDir(dir, ConfigDirFile, "3.0"); err == nil || !strings.Contains(err.Error(), "version 3") {
+		t.Errorf("RaiseDir on version 3 = %v", err)
 	}
 }

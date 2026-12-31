@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sarielhp/feral/backend/spamlearn"
+
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/label"
@@ -25,6 +27,7 @@ func readErrorBody(r io.Reader) string {
 }
 
 type client struct {
+	spamlearn.Snapshot
 	config  *cfg_g.Config
 	account cfg_acc.AccountConfig
 	client  *http.Client
@@ -40,6 +43,8 @@ type client struct {
 	initMu        sync.Mutex
 	folderMu      sync.Mutex
 	cachedFolders map[string]string
+	systemFolders map[label.Role]label.Folder
+	spamWarning   sync.Once
 }
 
 // NewClient builds a client that reports progress through rep. A nil rep
@@ -71,6 +76,7 @@ func (c *client) init() error {
 func (c *client) invalidateFolderCache() {
 	c.folderMu.Lock()
 	c.cachedFolders = nil
+	c.systemFolders = nil
 	c.folderMu.Unlock()
 }
 
@@ -132,11 +138,9 @@ func (c *client) RewriteRuleLabelCasing(label string) string {
 
 func (c *client) BackendType() string { return "outlook" }
 
-// Capabilities declares Outlook's fixed spam destination -- ReportSpam
-// moves to "Junk Email" whatever folder is configured -- and whether this
-// account's IDs change on a move. That last fact is the cache's, not the
-// backend's: Graph's default IDs change whenever a message moves, its
-// immutable ones do not, and the manifest says which scheme the cache is
+// Capabilities declares whether this account's IDs change on a move, which is
+// the cache's doing, not the backend's: Graph's default IDs change whenever a
+// message moves, its immutable ones do not, and the manifest says which scheme the cache is
 // keyed by. It is settled once, at construction -- mailops builds the
 // client only after meta.Open has run -- and stored, so this method
 // never touches the disk. A cache with no manifest recorded yet (a dry
@@ -145,8 +149,7 @@ func (c *client) BackendType() string { return "outlook" }
 // record could undo by an ID that names nothing.
 func (c *client) Capabilities() mailclient.Capabilities {
 	return mailclient.Capabilities{
-		WellKnownFolders: mailclient.WellKnownFolders{Spam: "Junk Email"},
-		IDsChangeOnMove:  c.idsChangeOnMove,
+		IDsChangeOnMove: c.idsChangeOnMove,
 	}
 }
 

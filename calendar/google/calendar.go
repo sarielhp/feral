@@ -16,6 +16,7 @@ import (
 	"github.com/sarielhp/feral/report"
 	"net/http"
 	"net/mail"
+	"sort"
 	"time"
 
 	"google.golang.org/api/calendar/v3"
@@ -125,13 +126,14 @@ func (s *Service) getCalendarService(config *cfg_g.Config) (*calendar.Service, e
 
 // checkAndAddEvent verifies if event exists, adds or updates it, and returns status.
 func checkAndAddEvent(srv *calendar.Service, event *ICSEvent) (*calendar.Event, bool, error) {
-	existing, _ := findExistingGoogleCalendarEvent(srv, event)
+	existing, err := findExistingGoogleCalendarEvent(srv, event)
+	if err != nil {
+		return nil, false, err
+	}
 	if existing != nil {
-		updated := buildGoogleCalendarEvent(event)
-		updated.Id = existing.Id
-		res, err := srv.Events.Update("primary", existing.Id, updated).Do()
-		if err != nil {
-			return nil, true, fmt.Errorf("failed to update existing event %q: %w", event.Summary, err)
+		res, patchErr := patchEvent(srv, event, existing)
+		if patchErr != nil {
+			return nil, true, fmt.Errorf("failed to update existing event %q: %w", event.Summary, patchErr)
 		}
 		return res, true, nil
 	}
@@ -360,102 +362,100 @@ func (s *Service) AddICSDataToCalendar(config *cfg_g.Config, icsData []byte) (st
 	return summary, existed, nil
 }
 
-// processCalendarMessage processes a single cached message for calendar events.
-func processCalendarMessage(rep report.Reporter, srv *calendar.Service, _ *cfg_g.Config, localCfg *cfg_g.Config, id email.ID) (processed bool, added bool, updated bool) {
-	rawBytes, rErr := msg.Read(localCfg.AccountCache, id)
-	if rErr != nil {
-		return false, false, false
-	}
-	m, rErr := mail.ReadMessage(bytes.NewReader(rawBytes))
-	if rErr != nil {
-		return false, false, false
-	}
-	icsData, err := extractICSAttachmentFromMsg(m.Header, m.Body)
-	if err != nil || len(icsData) == 0 {
-		rep.Errorf("[Message %s] Failed to extract ICS: %v\n", email.ComputeShortID(id), err)
-		return false, false, false
-	}
-
-	event, err := cal.ParseFirstICSEvent(string(icsData))
+// inboxEvents reads the exact inbox once. Collapse revisions before
+// issuing any writes, independently of the backend's listing order.
+func inboxEvents(client mailclient.Reader) ([]*ICSEvent, error) {
+	inbox := client.InboxFolder()
+	ids, err := client.FetchAndDownloadEmails(inbox, cfg_g.SanitizeLabelForCache(inbox.String()))
 	if err != nil {
-		rep.Errorf("[Message %s] Failed to parse ICS: %v\n", email.ComputeShortID(id), err)
-		return false, false, false
+		return nil, err
 	}
-
-	rep.Infof("Found calendar event in message %s:\n", email.ComputeShortID(id))
-	printEventSummary(rep, event)
-
-	calEvent, existed, err := checkAndAddEvent(srv, event)
-	if err != nil {
-		rep.Errorf("[Message %s] Failed to process calendar: %v\n", email.ComputeShortID(id), err)
-		return true, false, false
+	latest := make(map[string]*ICSEvent)
+	for _, id := range ids {
+		events, err := messageEvents(client.Config(), id)
+		if err != nil {
+			return nil, fmt.Errorf("message %s: %w", id, err)
+		}
+		for _, ev := range events {
+			key := ev.UID + "\x00" + ev.RecurrenceID
+			prior := latest[key]
+			if prior == nil || ev.Sequence > prior.Sequence || (ev.Sequence == prior.Sequence && ev.Stamp.After(prior.Stamp)) {
+				latest[key] = ev
+			}
+		}
 	}
-
-	if existed {
-		rep.Successf("Successfully updated event in your calendar!\n")
-	} else {
-		rep.Successf("Successfully added event to your calendar!\n")
+	keys := make([]string, 0, len(latest))
+	for k := range latest {
+		keys = append(keys, k)
 	}
-
-	dayEvents, err := listEventsForDay(srv, event.StartParsed)
-	if err == nil {
-		printDayEvents(rep, dayEvents, event.StartParsed, calEvent)
-	} else {
-		rep.Errorf("Failed to fetch daily schedule: %v\n", err)
+	sort.Strings(keys)
+	out := make([]*ICSEvent, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, latest[k])
 	}
-
-	return true, !existed, existed
+	return out, nil
 }
 
-// PerformCalAddAll scans the inbox for messages with .ics attachments and adds them if not already present.
+func messageEvents(cfg *cfg_g.Config, id email.ID) ([]*ICSEvent, error) {
+	raw, err := msg.Read(cfg.AccountCache, id)
+	if err != nil {
+		return nil, err
+	}
+	m, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	data, err := extractICSAttachmentFromMsg(m.Header, m.Body)
+	if err != nil || len(data) == 0 {
+		return nil, err
+	}
+	events, err := cal.ParseAllICSEvents(string(data))
+	if err != nil {
+		return nil, err
+	}
+	sent, _ := mail.ParseDate(m.Header.Get("Date"))
+	for _, ev := range events {
+		if ev.Stamp.IsZero() {
+			ev.Stamp = sent
+		}
+	}
+	return events, nil
+}
+
+// PerformCalAddAll imports the latest invitation for each UID. A bulk scan
+// never replaces an event the user already has on their calendar.
 func (s *Service) PerformCalAddAll(config *cfg_g.Config, client mailclient.Reader) error {
 	if err := calendarWriteAllowed(config); err != nil {
 		return err
 	}
-	localCfg := client.Config()
-
-	matchedLabels, err := client.GetMatchingLabels(client.InboxFolder().String())
-	if err != nil {
-		return err
-	}
-	if len(matchedLabels) == 0 {
-		return fmt.Errorf("no inbox label found")
-	}
-
 	srv, err := s.getWritableCalendarService(config)
 	if err != nil {
 		return fmt.Errorf("failed to load calendar service: %w", err)
 	}
-
-	processedCount := 0
-	addedCount := 0
-	updatedCount := 0
-
-	for _, matchedLabel := range matchedLabels {
-		cacheDirName := cfg_g.SanitizeLabelForCache(matchedLabel)
-
-		downloadedIDs, err := client.FetchAndDownloadEmails(label.FromServer(matchedLabel), cacheDirName)
+	events, err := inboxEvents(client)
+	if err != nil {
+		return err
+	}
+	var pending []*ICSEvent
+	for _, event := range events {
+		existing, err := findExistingGoogleCalendarEvent(srv, event)
 		if err != nil {
-			return fmt.Errorf("error downloading emails for label %s: %w", matchedLabel, err)
+			return err
 		}
-
-		s.rep.Infof("Scanning label %q (%d messages)...\n", matchedLabel, len(downloadedIDs))
-
-		for _, id := range downloadedIDs {
-			processed, added, updated := processCalendarMessage(s.rep, srv, config, localCfg, id)
-			if !processed {
-				continue
-			}
-			processedCount++
-			if added {
-				addedCount++
-			}
-			if updated {
-				updatedCount++
-			}
+		if existing == nil {
+			pending = append(pending, event)
 		}
 	}
-
-	s.rep.Successf("Scan complete. Processed %d event(s). Added: %d, Updated: %d.\n", processedCount, addedCount, updatedCount)
+	for i, event := range pending {
+		printEventSummary(s.rep, event)
+		if err := insertNewICSEvent(srv, event); err != nil {
+			return fmt.Errorf("calendar import stopped after %d additions: %w", i, err)
+		}
+		day, err := listEventsForDay(srv, event.StartParsed)
+		if err == nil {
+			printDayEvents(s.rep, day, event.StartParsed, nil)
+		}
+	}
+	s.rep.Successf("Scan complete. Processed %d event(s). Added: %d, already present: %d.\n", len(events), len(pending), len(events)-len(pending))
 	return nil
 }

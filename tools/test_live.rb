@@ -20,52 +20,81 @@ module Colors
   def self.info(str)    = "#{CYAN}ℹ #{str}#{RESET}"
 end
 
-def load_config
-  # feral's directory; mail_cli's until the first run of feral moves it.
-  config_path = %w[feral mail_cli].map { |d| File.expand_path("~/.config/#{d}/config.json") }.find { |p| File.exist?(p) }
-  return nil unless config_path
+# The Go harness loads account.json through cfg_g and verifies account_type
+# before any live operation. Do not guess a test account from a name suffix
+# or from config.json, whose account entries only contain name and type.
+def suite_account(options)
+  return if options[:readonly] && !options[:all] && !options[:mutate] && !options[:cli] && !options[:fuzz]
 
-  JSON.parse(File.read(config_path))
-rescue StandardError => e
-  warn Colors.warn("Failed to parse config: #{e.message}")
-  nil
+  account = options[:account] || ENV.fetch('FERAL_MUTATE_ACCOUNT', nil)
+  abort 'Choose a configured test account with --account NAME or FERAL_MUTATE_ACCOUNT.' if account.to_s.strip.empty?
+
+  account
 end
 
-def find_test_accounts(config)
-  return [] unless config && config['accounts'].is_a?(Array)
-
-  config['accounts'].select do |acc|
-    acc['account_type'] == 'test' || acc['name'].to_s.end_with?('_test')
+def passed_leaf_tests(events)
+  parents = events.filter_map { |event| event['Test']&.rpartition('/')&.first }.to_h { |name| [name, true] }
+  events.count do |event|
+    test = event['Test']
+    test && event['Action'] == 'pass' && !parents.key?(test)
   end
 end
 
 def run_suite(name, env, test_pattern, verbose)
   puts "\n#{Colors::BOLD}=== Running #{name} ===#{Colors::RESET}"
-  cmd = ['go', 'test', '-count=1', './integration/', '-run', test_pattern]
-  cmd << '-v' if verbose
+  cmd = ['go', 'test', '-count=1', '-json', '-run', test_pattern, './integration/']
+  # An inherited opt-in cannot widen a selected suite.
+  flags = {
+    'FERAL_LIVE' => nil, 'FERAL_LIVE_MUTATE' => nil, 'FERAL_MUTATE_ACCOUNT' => nil,
+    'FERAL_LIVE_FUZZ' => nil, 'FERAL_LIVE_FUZZ_SEED' => nil
+  }
+  stdout, stderr, status = Open3.capture3(flags.merge(env), *cmd, chdir: File.expand_path('..', __dir__))
+  events = stdout.each_line.map { |line| JSON.parse(line) }
+  count = passed_leaf_tests(events)
+  events.each { |event| print event['Output'] if event['Output'] } if verbose || !status.success?
+  warn stderr unless stderr.empty?
+  if !status.success? || count.zero?
+    warn Colors.fail("#{name} failed (#{status}, #{count} tests passed)")
+    return false
+  end
 
-  start_time = Time.now
-  stdout, stderr, status = Open3.capture3(env, *cmd)
-  elapsed = (Time.now - start_time).round(2)
+  puts Colors.success("#{name} passed (#{count} tests)")
+  true
+rescue JSON::ParserError
+  warn Colors.fail("#{name} emitted invalid test results")
+  false
+end
 
-  if status.success?
-    puts stdout if verbose
-    puts Colors.success("#{name} passed in #{elapsed}s")
-    true
-  else
-    puts stderr unless stderr.empty?
-    puts stdout
-    puts Colors.fail("#{name} failed with exit code #{status.exitstatus} (#{elapsed}s)")
-    false
+def parse_positive_int!(flag, value)
+  abort "#{flag} must be a positive integer (got #{value.inspect})." unless value.match?(/\A[1-9]\d*\z/)
+  value.to_i
+end
+
+def parse_non_negative_int!(flag, value)
+  abort "#{flag} must be a non-negative integer (got #{value.inspect})." unless value.match?(/\A\d+\z/)
+  value.to_i
+end
+
+def register_fuzz_options(opts, options)
+  opts.on('-f', '--fuzz [STEPS]', 'Run the live fuzz suite (default 20 steps)') do |v|
+    options[:fuzz] = true
+    options[:fuzz_steps] = parse_positive_int!('--fuzz', v) if v
+  end
+
+  opts.on('--seed SEED', 'Seed for the live fuzz suite') do |v|
+    options[:fuzz_seed] = parse_non_negative_int!('--seed', v)
   end
 end
 
-def main
+def parse_options
   options = {
     readonly: false,
     mutate: false,
     cli: false,
     all: false,
+    fuzz: false,
+    fuzz_steps: 20,
+    fuzz_seed: nil,
     account: nil,
     verbose: true
   }
@@ -89,7 +118,9 @@ def main
       options[:all] = true
     end
 
-    opts.on('-A', '--account NAME', 'Specify target test account name') do |v|
+    register_fuzz_options(opts, options)
+
+    opts.on('-A', '--account NAME', 'Required for mutation and CLI suites unless FERAL_MUTATE_ACCOUNT is set') do |v|
       options[:account] = v
     end
 
@@ -104,68 +135,27 @@ def main
   end.parse!
 
   # Default to running all suites if no specific suite selected
-  options[:all] = true unless options[:readonly] || options[:mutate] || options[:cli]
+  options[:all] = true unless options[:readonly] || options[:mutate] || options[:cli] || options[:fuzz]
 
-  config = load_config
-  test_accounts = find_test_accounts(config)
+  options
+end
 
-  target_account = options[:account]
-  if target_account.nil?
-    if test_accounts.empty?
-      puts Colors.warn('No test account configured with account_type "test".')
-      puts "To configure one, run: feral account new <type> <name> --test\n"
-    else
-      target_account = test_accounts.first['name']
-    end
-  end
-
-  puts "#{Colors::BOLD}feral Live Test Suite Runner#{Colors::RESET}"
-  puts "Test Account: #{target_account ? "#{Colors::CYAN}#{target_account}#{Colors::RESET}" : "#{Colors::YELLOW}[none]#{Colors::RESET}"}"
-
-  failures = 0
-  passes = 0
-
-  # 1. Read-Only Suite
-  if options[:all] || options[:readonly]
-    env = { 'FERAL_LIVE' => '1' }
-    if run_suite('Read-Only Live Suite', env, 'Live', options[:verbose])
-      passes += 1
-    else
-      failures += 1
-    end
-  end
-
-  # 2. Mutating Suite
-  if (options[:all] || options[:mutate]) && target_account
-    env = {
-      'FERAL_LIVE_MUTATE' => '1',
-      'FERAL_MUTATE_ACCOUNT' => target_account
-    }
-    if run_suite("Mutating Live Suite (#{target_account})", env, 'Mutation', options[:verbose])
-      passes += 1
-    else
-      failures += 1
-    end
-  end
-
-  # 3. CLI Black-Box Suite
-  if (options[:all] || options[:cli]) && target_account
-    env = {
-      'FERAL_LIVE_MUTATE' => '1',
-      'FERAL_MUTATE_ACCOUNT' => target_account
-    }
-    if run_suite("CLI Black-Box Live Suite (#{target_account})", env, 'TestCLI', options[:verbose])
-      passes += 1
-    else
-      failures += 1
-    end
-  end
-
-  puts "\n#{Colors::BOLD}=== Live Test Summary ===#{Colors::RESET}"
-  puts "Suites Passed: #{Colors::GREEN}#{passes}#{Colors::RESET}"
-  puts "Suites Failed: #{failures.zero? ? '0' : "#{Colors::RED}#{failures}#{Colors::RESET}"}"
-
-  exit(failures.zero? ? 0 : 1)
+def main
+  options = parse_options
+  account = suite_account(options)
+  mutation = { 'FERAL_LIVE_MUTATE' => '1', 'FERAL_MUTATE_ACCOUNT' => account }
+  fuzz_env = mutation.merge('FERAL_LIVE_FUZZ' => options[:fuzz_steps].to_s)
+  fuzz_env['FERAL_LIVE_FUZZ_SEED'] = options[:fuzz_seed].to_s unless options[:fuzz_seed].nil?
+  suites = {
+    readonly: ['Read-Only Live Suite', { 'FERAL_LIVE' => '1' }, '^TestLive'],
+    mutate: ["Mutating Live Suite (#{account})", mutation, '^TestMutation'],
+    cli: ["CLI Black-Box Live Suite (#{account})", mutation, '^TestCLI'],
+    fuzz: ["Live Fuzz Suite (#{account}, budget=#{options[:fuzz_steps]})", fuzz_env, '^TestMutationLiveFuzz']
+  }
+  selected = suites.select { |key, _| (options[:all] && key != :fuzz) || options[key] }
+  passed = selected.values.count { |suite| run_suite(*suite, options[:verbose]) }
+  puts "Live suites passed: #{passed} of #{selected.length}"
+  exit 1 if passed.zero? || passed != selected.length
 end
 
 main if __FILE__ == $PROGRAM_NAME

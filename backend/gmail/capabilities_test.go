@@ -4,7 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/backend/backendtest"
+	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/report"
 )
 
@@ -14,12 +15,12 @@ import (
 func TestGmailCapabilities(t *testing.T) {
 	c := NewClient(AccountConfig{Name: "g", Type: "gmail"}, &Config{}, report.Discard())
 	caps := c.Capabilities()
-	want := mailclient.WellKnownFolders{Archive: "Archive", Drafts: "DRAFTS", Sent: "SENT", Spam: "SPAM"}
-	if caps.WellKnownFolders != want {
-		t.Errorf("WellKnownFolders = %+v, want %+v", caps.WellKnownFolders, want)
-	}
+	backendtest.SystemFolders(t, c, map[label.Role]string{
+		label.RoleArchive: "Archive", label.RoleDrafts: "DRAFT", label.RoleSent: "SENT",
+		label.RoleSpam: "SPAM", label.RoleTrash: "TRASH",
+	})
 	if caps.SingleFolder || caps.FoldersHaveRoles || caps.RemoveByDelete || caps.IDsChangeOnMove {
-		t.Errorf("Capabilities() = %+v; want only well-known folders and authored names set", caps)
+		t.Errorf("Capabilities() = %+v; want only authored names set", caps)
 	}
 	for _, name := range []string{"SENT", "sent mail", "DRAFT", "[Gmail]/Sent Mail", "[Google Mail]/Drafts"} {
 		if !caps.IsAuthoredFolderName(name) {

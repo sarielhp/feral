@@ -212,7 +212,7 @@ verified send-as — the TUI's compose picker (F3) offers it under its
 account, and a reply (or a TUI forward) to mail that was sent to it answers
 from it by default.
 
-An account can also screen its new senders: `feral account set screener on`
+An account can also screen its new senders: `feral account screener <name> on`
 files mail from a sender feral does not know into a `Screener` folder instead
 of the inbox, and `;n` in the TUI lists it grouped by sender -- `y` approves
 (one move, then the sender is recorded), `B` blocks, `l` leaves it for later.

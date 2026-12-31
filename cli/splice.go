@@ -46,7 +46,7 @@ func spliceCmd(session *Session, name, path string) clihelp.Command {
 		LongDescription: "Organize and archive messages from a source folder/label into the date-based keep/YYYY/MM/<folder> structure (root \"keep/\" is fixed). Runs in dry-run mode by default; use --move to perform actual moves or --copy to copy without deleting from source. Use -f, -F, or -Y to customize destination folder naming. The source may be a local mbox file -- an mbox account, or a path such as /var/mail/you or ./old.mbox -- whose messages are copied into another account (name it with -f, -F or -Y %account:name) and never removed from the file: --move acts as --copy, and a message already in the destination is skipped.",
 		UsageLine:       "feral " + path + " <folder> [flags]\nferal " + path + " examples",
 		Parameters: []clihelp.Param{
-			{Name: "<folder>", Description: "Source folder (e.g. \"GMail:receipts\"), or an mbox file path.", Complete: CompleteLabelRefs},
+			{Name: "<folder>", Description: "Source folder (e.g. \"%GMail:receipts\"), or an mbox file path.", Complete: CompleteLabelRefs},
 		},
 		Options: []clihelp.Option{
 			clihelp.Bool(&flagSpliceMove, "--move", false, "Move the messages (default: dry run)"),

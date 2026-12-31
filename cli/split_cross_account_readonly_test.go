@@ -41,7 +41,7 @@ func TestExecuteSplitMoveRefusesReadOnlySourceCrossAccount(t *testing.T) {
 	session := &Session{Config: &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: root}}, Out: &out, Err: &errBuf}
 
 	err := executeSplitMove(session, src, dst, []email.ID{"m1"},
-		label.FromServer("INBOX"), label.FromServer("Receipts"), cachedir.At(srcDir), "src:INBOX", "dst:Receipts")
+		label.FromServer("INBOX"), label.FromServer("Receipts"), "src:INBOX", "dst:Receipts")
 	if err == nil {
 		t.Fatalf("executeSplitMove from a read-only source: err = nil, want a refusal before any upload (destination uploads=%v)", dstMock.UploadedEmails)
 	}

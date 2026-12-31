@@ -36,7 +36,7 @@ func TestArchiveByID_NamesTheSourceAsTheServerSpellsIt(t *testing.T) {
 		t.Fatalf("folderindex.Add: %v", err)
 	}
 
-	if err := organize.ArchiveByID(report.Discard(), config, client, label.FromServer("Archive"), "nested1"); err != nil {
+	if err := organize.ArchiveByID(report.Discard(), config, mailclient.NewCheckingMailClient(client, "test", nil), label.FromServer("Archive"), "nested1"); err != nil {
 		t.Fatalf("ArchiveByID: %v", err)
 	}
 	if len(client.MovedEmails) != 1 {

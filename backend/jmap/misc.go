@@ -2,6 +2,9 @@ package jmap
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/backend/spamlearn"
 	"github.com/sarielhp/feral/cache/msg"
@@ -12,7 +15,6 @@ import (
 	"github.com/sarielhp/feral/report"
 	"github.com/sarielhp/feral/spam"
 	"github.com/sarielhp/feral/train"
-	"strings"
 
 	"git.sr.ht/~rockorager/go-jmap"
 	"git.sr.ht/~rockorager/go-jmap/mail/mailbox"
@@ -107,7 +109,7 @@ func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) err
 	var parentID jmap.ID
 	if len(parts) > 1 {
 		parentPath := strings.Join(parts[:len(parts)-1], "/")
-		parentID, err = c.getOrCreateMailbox(parentPath)
+		parentID, err = c.createMailboxPath(parentPath)
 		if err != nil {
 			return err
 		}
@@ -142,8 +144,11 @@ func (c *client) RenameLabel(oldFolder label.Folder, newFolder label.Folder) err
 
 	for _, inv := range resp.Responses {
 		if r, ok := inv.Args.(*mailbox.SetResponse); ok {
-			if errSet, failed := r.NotUpdated[mbID]; failed {
+			if errSet := r.NotUpdated[mbID]; errSet != nil {
 				return fmt.Errorf("failed to rename JMAP mailbox: %s", safeStr(errSet.Description))
+			}
+			if _, ok := r.Updated[mbID]; !ok {
+				return fmt.Errorf("server did not confirm rename of mailbox %s", mbID)
 			}
 		}
 	}
@@ -186,8 +191,11 @@ func (c *client) DeleteLabel(folder label.Folder) error {
 
 	for _, inv := range resp.Responses {
 		if r, ok := inv.Args.(*mailbox.SetResponse); ok {
-			if errSet, failed := r.NotDestroyed[mbID]; failed {
+			if errSet := r.NotDestroyed[mbID]; errSet != nil {
 				return fmt.Errorf("failed to delete JMAP mailbox: %s", safeStr(errSet.Description))
+			}
+			if !slices.Contains(r.Destroyed, mbID) {
+				return fmt.Errorf("server did not confirm deletion of mailbox %s", mbID)
 			}
 		}
 	}
@@ -329,16 +337,17 @@ func (c *client) DeleteFilter(_ string) error {
 }
 
 func (c *client) LearnSpam() error {
+	c.ResetTraining()
 	if err := c.init(); err != nil {
 		return err
 	}
 
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Spam"
+	spamFolder, err := c.spamFolder()
+	if err != nil {
+		return err
 	}
 
-	ids, err := c.FetchAndDownloadEmails(label.FromServer(spamFolder), "spam")
+	ids, err := c.fetchFolder(label.FromServer(spamFolder), -1)
 	if err != nil {
 		return err
 	}
@@ -400,5 +409,5 @@ func (c *client) LearnSpam() error {
 	spamlearn.RecordTrained(trainedUidsPath, trainedUids)
 
 	c.rep.Successf("%s\n", app.TrainingSummary("spam message(s)", successCount, alreadyLearnedCount, ignoredCount))
-	return nil
+	return c.FinishTraining(ids, trainedUids, 0)
 }

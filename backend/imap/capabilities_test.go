@@ -12,7 +12,7 @@ import (
 
 // IMAP declares one fact beyond the conventional defaults: its IDs do
 // not survive a move, because a UID is scoped to one folder under one
-// UIDVALIDITY. Folders are discovered from LIST, roles are not read,
+// UIDVALIDITY. Folders are discovered from LIST, whose special-use marks only SystemFolder reads,
 // and removal would trash rather than delete -- none of which this
 // read-only backend currently acts on, each of which a mutating
 // successor would have to revisit.

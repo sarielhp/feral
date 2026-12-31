@@ -29,7 +29,7 @@ import (
 func expandAttachments(values []string) ([]string, error) {
 	var paths []string
 	seen := map[string]bool{}
-	for _, raw := range values {
+	for _, raw := range joinCommaNames(values) {
 		value := expandHome(strings.TrimSpace(raw))
 		if value == "" {
 			continue
@@ -49,6 +49,28 @@ func expandAttachments(values []string) ([]string, error) {
 		}
 	}
 	return paths, nil
+}
+
+// joinCommaNames puts back together a file name the flag split at its comma:
+// -a "report, v2.pdf" arrives as two values, and neither is a file while the
+// whole is. The longest name that exists wins.
+func joinCommaNames(values []string) []string {
+	out := make([]string, 0, len(values))
+	for i := 0; i < len(values); i++ {
+		name, last := values[i], i
+		if _, err := os.Stat(expandHome(strings.TrimSpace(name))); err != nil {
+			for j := len(values); j > i+1; j-- {
+				whole := strings.Join(values[i:j], ",")
+				if _, err := os.Stat(expandHome(strings.TrimSpace(whole))); err == nil {
+					name, last = whole, j-1
+					break
+				}
+			}
+		}
+		out = append(out, name)
+		i = last
+	}
+	return out
 }
 
 // expandHome expands a leading "~/", which a quoted pattern keeps.

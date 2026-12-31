@@ -64,3 +64,14 @@ func TestDoctorRefusesToMutateUnderReadOnlyAndDryRun(t *testing.T) {
 		})
 	}
 }
+
+// TestDoctorNamesTheCheckForAnotherBackend: on a JMAP account it used to stop
+// at a missing credentials.json, a file only Gmail has.
+func TestDoctorNamesTheCheckForAnotherBackend(t *testing.T) {
+	err := RunRESTTests(report.Discard(), &cfg_g.Config{
+		SelectedAccount: "work", Accounts: []cfg_acc.AccountConfig{{Name: "work", Type: "jmap"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "feral account test work") {
+		t.Errorf("err = %v, want it to name the check for that account", err)
+	}
+}

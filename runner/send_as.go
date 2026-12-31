@@ -331,8 +331,9 @@ func (s SendAsService) awaitSendAsCheck(client mailclient.MailClient, token stri
 			return all, nil
 		}
 		s.rep().Printf(".")
-		s.sleep(poll)
-		waited += poll
+		pause := min(poll, wait-waited)
+		s.sleep(pause)
+		waited += pause
 	}
 }
 
@@ -423,9 +424,11 @@ func isInboxFolderName(folder string) bool {
 	return strings.EqualFold(folder, "inbox") || strings.HasSuffix(strings.ToLower(folder), "/inbox")
 }
 
+// isSentFolderName goes by the folder's own name, wherever it is: it only tells
+// the sent copy of a check message from the one that arrived.
 func isSentFolderName(folder string) bool {
-	lower := strings.ToLower(folder)
-	return strings.Contains(lower, "sent") || strings.Contains(lower, "draft")
+	own := folder[strings.LastIndex(folder, "/")+1:]
+	return label.HasUsualName(label.RoleSent, own) || label.HasUsualName(label.RoleDrafts, own)
 }
 
 // inboxIDSet is the newest inbox IDs, through the cheap listing first and
@@ -473,25 +476,24 @@ func (s SendAsService) trashCheckMessages(client mailclient.MailClient, hits []c
 		return
 	}
 	trash, err := organize.ResolveTrashTarget(client)
-	if err != nil || trash.IsZero() {
-		trash = label.FromServer("Trash")
+	if err != nil {
+		s.rep().Warnf("The check messages are left where they are: %v", err)
+		return
 	}
 	groups := map[string][]email.ID{}
 	var sources []string
-	sent := ""
+	sent, sentErr := organize.ResolveSentTarget(client)
 	for _, hit := range hits {
 		source := hit.folder
 		if source == "" && hit.received {
 			source = client.InboxFolder().String()
 		}
 		if source == "" {
-			if sent == "" {
-				sent = "Sent"
-				if target, err := organize.ResolveSentTarget(client); err == nil && !target.IsZero() {
-					sent = target.String()
-				}
+			if sentErr != nil {
+				s.rep().Warnf("The sent copy of a check message is left where it is: %v", sentErr)
+				continue
 			}
-			source = sent
+			source = sent.String()
 		}
 		if !slices.Contains(sources, source) {
 			sources = append(sources, source)

@@ -5,7 +5,7 @@ parent: 'feral utils cache'
 
 # feral utils cache clear
 
-Recreate the cache directory for the current account, wiping all cached data.
+Recreate the cache directory for the current account, wiping all cached data. The contacts history, which all accounts share, is kept.
 
 ## Usage
 

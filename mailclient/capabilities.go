@@ -25,10 +25,6 @@ import (
 //
 // A new backend (IMAP is next, then a Maildir/local-folder one) declares:
 //
-//   - WellKnownFolders for every system folder whose name it knows without
-//     listing the server, or whose ReportSpam destination is fixed by the
-//     backend rather than by configuration. Empty means "discover it from
-//     the listing", which is the safe default for a conventional server.
 //   - AuthoredFolderNames only if it resolves several spellings of its
 //     Sent/Drafts folders and can recognise them from the name alone.
 //   - SingleFolder if the account holds exactly one folder and cannot move
@@ -49,20 +45,13 @@ import (
 // The zero value is a conventional multi-folder server: discoverable
 // folders, a configured spam folder, trash-based removal and stable IDs.
 type Capabilities struct {
-	// WellKnownFolders are system-folder names the backend knows a
-	// priori. A non-empty name is authoritative: the caller uses it
-	// without listing the server. Spam is also authoritative over the
-	// configured spam folder when non-empty, because it names where
-	// this backend's ReportSpam files a message whatever is configured.
-	WellKnownFolders WellKnownFolders
-
 	// AuthoredFolderNames are spellings, matched case-insensitively,
 	// that name this backend's Sent or Drafts folder from the name
 	// alone -- including spellings a listing or a typed reference may
-	// carry instead of the canonical WellKnownFolders names. When it
+	// carry instead of the names SystemFolder gives. When it
 	// is non-empty it is the whole authored-folder test and no listing
-	// is consulted; when empty, authored folders are found by comparing
-	// against the resolved Sent and Drafts targets.
+	// is consulted; when empty, authored folders are SystemFolder's sent and
+	// drafts, and top-level ones with a usual name for either.
 	AuthoredFolderNames []string
 
 	// SingleFolder reports whether the account holds exactly one
@@ -87,15 +76,6 @@ type Capabilities struct {
 	// ID recorded before the move names nothing after it. False is
 	// the safe default: recorded IDs stay valid across a move.
 	IDsChangeOnMove bool
-}
-
-// WellKnownFolders is the set of system folders a backend names without
-// being asked. See Capabilities.WellKnownFolders for what non-empty means.
-type WellKnownFolders struct {
-	Archive string
-	Drafts  string
-	Sent    string
-	Spam    string
 }
 
 // IsAuthoredFolderName reports whether name is one of the authored-folder

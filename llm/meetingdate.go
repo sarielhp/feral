@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -127,18 +128,29 @@ func dateInQuote(quote []string, base time.Time) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// quoteHasHour reports whether the quote names hour h (0-23): as itself
-// ("15:00"), on a twelve-hour clock ("3pm", "3:00 pm"), or as noon.
-func quoteHasHour(quote []string, h int) bool {
-	h12 := h % 12
-	if h12 == 0 {
-		h12 = 12
-	}
-	for _, tok := range quote {
-		if h == 12 && tok == "noon" {
+// Keep clock punctuation until the minute and meridiem agree with the
+// model. A date or a room number cannot override an explicit clock.
+var quotedClock = regexp.MustCompile(`(?i)\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{2}(?:\s*[ap]\.?m)?|\s*[ap]\.?m))\b`)
+
+func quoteHasClock(quote string, h, mi int) bool {
+	clocks := quotedClock.FindAllString(quote, -1)
+	for _, clock := range clocks {
+		if strings.EqualFold(clock, "midnight") {
+			clock = "00:00"
+		}
+		hour, minute, ok := parseClock(clock)
+		if ok && minute == mi && hour == h {
 			return true
 		}
-		if n, _, ok := leadingNumber(tok); ok && (n == h || n == h12) {
+	}
+	if len(clocks) != 0 || mi != 0 {
+		return false
+	}
+	// "Wednesday at 2" leaves AM/PM implicit.
+	words := strings.Fields(normalizeForQuote(quote))
+	for i, tok := range words {
+		n, rest, ok := leadingNumber(tok)
+		if ok && rest == "" && i > 0 && words[i-1] == "at" && (n == h || n == h-12) {
 			return true
 		}
 	}

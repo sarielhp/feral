@@ -41,7 +41,7 @@ func TestComposeSwitchAccount_UsesRootConfigForNextClient(t *testing.T) {
 	if gotCfg == nil || gotCfg.CacheRoot != tempDir {
 		t.Fatalf("client built from cache root %q, want the root %q", gotCfg.CacheRoot, tempDir)
 	}
-	if m.compose.AccountName != "Work" || m.client.BackendType() != "jmap" {
+	if m.compose.AccountName != "Work" || m.composeClient().BackendType() != "jmap" || m.client != mailclient.MailClient(mockClient) {
 		t.Fatalf("compose state %q / client %q not switched", m.compose.AccountName, m.client.BackendType())
 	}
 }

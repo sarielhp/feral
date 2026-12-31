@@ -2,9 +2,29 @@ package when
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
+
+// Every example in Forms must still be a future time when it is read, not a
+// fixed date that goes stale as the calendar moves on.
+func TestFormsExamplesNeverGoStale(t *testing.T) {
+	loc := testZone(t)
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, loc)
+	parts := strings.Split(Forms, "\"")
+	for i := 1; i < len(parts); i += 2 {
+		quoted := parts[i]
+		got, err := Parse(quoted, now)
+		if err != nil {
+			t.Errorf("Forms example %q does not parse: %v", quoted, err)
+			continue
+		}
+		if !got.After(now) {
+			t.Errorf("Forms example %q is %v, not after %v: the example went stale", quoted, got, now)
+		}
+	}
+}
 
 // A zone with daylight saving, so a test that passed only in UTC would fail.
 func testZone(t *testing.T) *time.Location {

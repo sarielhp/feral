@@ -133,7 +133,7 @@ func TestPullConfigScreenerAndApprovedSenders(t *testing.T) {
 func TestSyncScreenerAndApprovedSendersTravel(t *testing.T) {
 	syncDir := t.TempDir()
 	a := newSyncMachine(t, `{"format":1,"accounts":[{"name":"work","type":"jmap"}]}`,
-		map[string]string{"work": `{"format":1,"name":"work","type":"jmap","screener":true}`})
+		map[string]string{"work": `{"format":1,"name":"work","type":"jmap","username":"work@example.org","screener":true}`})
 	a.put("accounts/work/"+ApprovedSendersFile, `{"format":1,"approved_senders":["shared@x.example"]}`)
 	a.sync(syncDir, SyncOptions{})
 

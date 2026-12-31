@@ -79,6 +79,10 @@ type LabelReader interface {
 	GetMatchingLabels(prefix string) ([]string, error)
 	GetLabelItems() ([]cfg_acc.Item, error)
 	InboxFolder() label.Folder
+	// SystemFolder is the folder the account uses for role, by what the
+	// server says and never by a name nested somewhere: label.ErrNoSystemFolder
+	// when there is none. It may ask the server, so it is not for a UI thread.
+	SystemFolder(role label.Role) (label.Folder, error)
 }
 
 type labelWriter interface {

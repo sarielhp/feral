@@ -112,6 +112,9 @@ func NewOAuthHTTPClientContext(ctx context.Context, rep report.Reporter, config 
 		return nil, err
 	}
 
+	if err := cfg_g.CheckAccountPaths(config.Accounts); err != nil {
+		return nil, err
+	}
 	return getOAuthClientContext(ctx, rep, oauthConfig, GetTokenPath(config), config)
 }
 
@@ -145,6 +148,9 @@ func getOAuthClientContext(ctx context.Context, rep report.Reporter, config *oau
 
 	tok, err := tokenFromFile(tokenPath)
 	if err != nil {
+		if appConfig != nil && appConfig.DryRun {
+			return nil, fmt.Errorf("cannot sign in to Gmail in a dry run: %w", err)
+		}
 		tok, err = getTokenFromWebContext(ctx, rep, config, appConfig)
 		if err != nil {
 			return nil, err
@@ -159,12 +165,15 @@ func getOAuthClientContext(ctx context.Context, rep report.Reporter, config *oau
 
 	// Pre-emptively verify if the token is valid or can be successfully refreshed/re-authorized.
 	// We call ts.Token() to trigger a refresh if the token is expired.
-	// If refresh fails with "invalid_grant" or "token expired/revoked", we delete the token and re-auth.
+	// An invalid grant requires a new sign-in. Keep the old token until the replacement is saved.
 	refreshed, err := ts.Token()
 	if err != nil {
 		errStr := err.Error()
 		if strings.Contains(errStr, "invalid_grant") || strings.Contains(errStr, "expired") || strings.Contains(errStr, "revoked") {
 			rep.Warnf("Cached OAuth token is invalid, expired, or revoked (%s). Re-authenticating...\n", errStr)
+			if appConfig != nil && appConfig.DryRun {
+				return nil, fmt.Errorf("cannot sign in to Gmail in a dry run: %w", err)
+			}
 			tok, err = getTokenFromWebContext(ctx, rep, config, appConfig)
 			if err != nil {
 				return nil, err
@@ -270,7 +279,7 @@ func printOAuthInstructions(rep report.Reporter, authURL string, port int) {
 	rep.Printf("3. If the redirect does not open automatically, copy the URL from your\n")
 	rep.Printf("   browser address bar (e.g., http://127.0.0.1:.../?code=...) and paste it below.\n")
 	rep.Printf("--------------------------------------------------------\n")
-	rep.Printf("Paste redirected URL or authorization code here: ")
+	rep.Printf("Paste redirected URL or authorization code here (Ctrl+C to cancel): ")
 }
 
 func extractCodeFromInput(input string) string {

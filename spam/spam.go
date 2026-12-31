@@ -7,6 +7,7 @@ import (
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/folderindex"
+	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
@@ -18,7 +19,6 @@ import (
 	"mime"
 	"net/mail"
 	"os/exec"
-	"strings"
 )
 
 func trainSingleHamEmail(rep report.Reporter, downloadDir cachedir.Account, id email.ID, verbose bool) (bool, bool) {
@@ -132,41 +132,6 @@ func LearnHam(rep report.Reporter, client interface {
 	return nil
 }
 
-func trainSpamUntilMarked(rep report.Reporter, emailBytes []byte, msgID email.ID, config *cfg_g.Config) (float32, int, error) {
-	var score float32
-	trained := 0
-	for i := 0; i < 15; i++ {
-		curScore, isSpam, _ := CheckSpamScore(emailBytes)
-		score = curScore
-		if !config.Quiet {
-			rep.Infof("    Bogofilter score: %f\n", score)
-		}
-
-		if isSpam {
-			if !config.Quiet {
-				rep.Successf("    Message %s is now classified as Spam locally (score: %f).\n", msgID, score)
-			}
-			return score, trained, nil
-		}
-
-		if !config.Quiet {
-			rep.Infof("    Training message %s as Spam (attempt %d/15, current score: %f)...\n", msgID, i+1, score)
-		}
-		if err := TrainSpam(emailBytes); err != nil {
-			return score, trained, fmt.Errorf("bogofilter training failed: %w", err)
-		}
-		trained++
-	}
-
-	curScore, isSpam, _ := CheckSpamScore(emailBytes)
-	score = curScore
-	if isSpam {
-		return score, trained, nil
-	}
-
-	return score, trained, fmt.Errorf("message %s is still not classified as Spam locally after training (score: %f)", msgID, score)
-}
-
 func extractSubjectFromEmail(emailBytes []byte) string {
 	if m, errParse := mail.ReadMessage(bytes.NewReader(emailBytes)); errParse == nil {
 		dec := new(mime.WordDecoder)
@@ -234,18 +199,16 @@ func recordTrainedMessageID(configDir string, msgID email.ID) bool {
 
 func relocateMarkedSpam(rep report.Reporter, client interface {
 	mailclient.ConfigProvider
+	mailclient.SystemFolders
 	ReportSpam(messageIDs []email.ID, source label.Folder) error
 }, config *cfg_g.Config, targetID string, msgID email.ID, folderName string) error {
-	isAlreadySpam := (config.SpamFolder != "" && strings.EqualFold(folderName, config.SpamFolder)) ||
-		strings.EqualFold(folderName, "spam")
-
-	if isAlreadySpam {
+	if mailclient.IsSpamFolder(client, folderName) {
 		rep.Successf("Successfully learned message %s locally (already in '%s' folder).\n", targetID, folderName)
 		return nil
 	}
 
 	if config.ReadOnly || mailclient.ClientRefuses(client) {
-		rep.Printf("[DRY-RUN] Would mark message %s as spam and move to %s\n", targetID, config.SpamFolder)
+		rep.Printf("[DRY-RUN] Would mark message %s as spam and move it to the spam folder\n", targetID)
 		return nil
 	}
 
@@ -256,9 +219,15 @@ func relocateMarkedSpam(rep report.Reporter, client interface {
 	if err := client.ReportSpam([]email.ID{email.ID(msgID)}, label.FromServer(folderName)); err != nil {
 		return fmt.Errorf("failed to move message to spam: %w", err)
 	}
-	_ = msg.Delete(client.Config().AccountCache, email.ID(msgID))
-	_ = folderindex.Remove(client.Config().AccountCache, folderName, email.ID(msgID))
-	rep.Successf("Successfully learned and moved message %s to '%s' folder.\n", targetID, config.SpamFolder)
+	account := client.Config().AccountCache
+	// The cached copy carries the user's decision, which holds wherever the
+	// message is filed; deleting it here lost the decision with it. Only where
+	// a move gives the message another ID does this record name nothing.
+	if meta.IDsChangeOnMove(account) {
+		_ = msg.Delete(account, msgID)
+	}
+	_ = folderindex.Remove(account, folderName, msgID)
+	rep.Successf("Successfully learned message %s and moved it to the spam folder.\n", targetID)
 	return nil
 }
 
@@ -266,6 +235,7 @@ func relocateMarkedSpam(rep report.Reporter, client interface {
 // account config, validation, and the ability to report a message as spam.
 type spamClassifier interface {
 	mailclient.ConfigProvider
+	mailclient.SystemFolders
 	Validate() error
 	ReportSpam(messageIDs []email.ID, source label.Folder) error
 }
@@ -319,10 +289,10 @@ func UnmarkTraining(configDir string, msgID email.ID, raw []byte, t Training) er
 // ClassifyAsSpam trains the message with bogofilter and records it as spam in
 // the local cache, without moving it. This is what "spam the current message"
 // means in the TUI: the message is learned and gains the [SPAM] badge in place,
-// and a later "move all" relocates it.
-func ClassifyAsSpam(rep report.Reporter, client classifierClient, config *cfg_g.Config, targetID string) error {
-	_, err := classifyAsSpam(rep, client, config, targetID)
-	return err
+// and a later "move all" relocates it. It reports what the mark taught the
+// filter, as MarkByIDTrained does.
+func ClassifyAsSpam(rep report.Reporter, client classifierClient, config *cfg_g.Config, targetID string) (Training, error) {
+	return classifyAsSpam(rep, client, config, targetID)
 }
 
 // classifierClient is what ClassifyAsSpam needs of a client.
@@ -361,15 +331,22 @@ func classifyAsSpam(rep report.Reporter, client classifierClient, config *cfg_g.
 
 	rep.Infof("Training message %s (%q) as spam locally...\n", targetID, extractSubjectFromEmail(emailBytes))
 
-	_, registered, err := trainSpamUntilMarked(rep, emailBytes, msgID, config)
-	t := Training{Registered: registered}
-	if err != nil {
-		return t, err
+	// Register once and let the user's decision win: a trainer failure is a
+	// warning, never a reason to leave the message marked unspam or unmoved.
+	t := Training{}
+	if trainErr := TrainSpam(emailBytes); trainErr != nil {
+		rep.Warnf("Bogofilter spam training failed for %s: %v\n", msgID, trainErr)
+	} else {
+		t.Registered = 1
+		if !config.Quiet {
+			rep.Successf("Message %s registered as spam locally.\n", msgID)
+		}
 	}
-
-	t.Recorded = recordTrainedMessageID(config.ConfigDir, msgID)
-	// The training succeeded; a failure to persist the badge is not fatal, and
-	// the previous MarkByID swallowed it too.
+	if t.Registered > 0 {
+		t.Recorded = recordTrainedMessageID(config.ConfigDir, msgID)
+	}
+	// The training was best-effort; a failure to persist the badge is not
+	// fatal either, and the previous MarkByID swallowed it too.
 	_ = msg.SetOverride(client.Config().AccountCache, msgID, msg.OverrideSpam)
 	return t, nil
 }

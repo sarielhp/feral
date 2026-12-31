@@ -2,13 +2,20 @@ package gmail
 
 import (
 	"fmt"
+	"reflect"
+	"strings"
+
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/report"
-	"strings"
 
 	gmailapi "google.golang.org/api/gmail/v1"
 )
+
+// spamRuleNote is said once per export when any rule targets Spam: the
+// filters API refuses addLabelIds SPAM (checked live), so those rules stay
+// local and feral's own scan applies them.
+const spamRuleNote = "Note: Gmail filters cannot send mail to Spam; feral's own scan applies %d rule(s) that file into Spam.\n"
 
 func matchCasedLabel(parts []string, gmailLabels map[string]string) ([]string, bool) {
 	rewritten := false
@@ -74,12 +81,13 @@ func findExistingRuleFilter(filters []*gmailapi.Filter, r rule) *gmailapi.Filter
 	}
 
 	for _, f := range filters {
-		if f.Criteria == nil {
+		if f == nil || f.Criteria == nil {
 			continue
 		}
-		matchSubject := cleanSubject == "" || strings.ToLower(strings.TrimSpace(f.Criteria.Subject)) == cleanSubject
-		matchSender := cleanSender == "" || strings.ToLower(strings.TrimSpace(f.Criteria.From)) == cleanSender
-		if matchSubject && matchSender {
+		criteria := *f.Criteria
+		criteria.From = strings.ToLower(strings.TrimSpace(criteria.From))
+		criteria.Subject = strings.ToLower(strings.TrimSpace(criteria.Subject))
+		if reflect.DeepEqual(criteria, gmailapi.FilterCriteria{From: cleanSender, Subject: cleanSubject}) {
 			return f
 		}
 	}
@@ -104,26 +112,13 @@ func buildRuleFilter(rule rule, labelID string) *gmailapi.Filter {
 }
 
 func filterHasLabel(action *gmailapi.FilterAction, labelID string) bool {
-	if action == nil {
-		return false
-	}
-	for _, addID := range action.AddLabelIds {
-		if addID == labelID {
-			return true
-		}
-	}
-	return false
+	return reflect.DeepEqual(action, buildRuleFilter(rule{}, labelID).Action)
 }
 
 func forceOverwriteRemoteFilter(rep report.Reporter, srv *gmailapi.Service, config *Config, rule *rule, ruleDesc string, existingID string, labelID string) (bool, error) {
 	rep.Infof("Conflict found for '%s'. Force overwriting existing remote filter...\n", ruleDesc)
-	if errDel := srv.Users.Settings.Filters.Delete("me", existingID).Do(); errDel != nil {
-		rep.Warnf("Warning: Failed to delete existing remote filter on Gmail: %v\n", errDel)
-		rule.Exported = false
-		return false, nil
-	}
 	filter := buildRuleFilter(*rule, labelID)
-	_, errCreate := srv.Users.Settings.Filters.Create("me", filter).Do()
+	replacement, errCreate := srv.Users.Settings.Filters.Create("me", filter).Do()
 	if errCreate != nil {
 		if IsInsufficientScopeError(errCreate) {
 			return false, HandleScopeError(rep, config, errCreate)
@@ -132,9 +127,54 @@ func forceOverwriteRemoteFilter(rep report.Reporter, srv *gmailapi.Service, conf
 		rule.Exported = false
 		return false, nil
 	}
+	if replacement.Id == "" || replacement.Id == existingID {
+		return false, fmt.Errorf("cannot confirm replacement filter for %q", ruleDesc)
+	}
+	if errDel := srv.Users.Settings.Filters.Delete("me", existingID).Do(); errDel != nil {
+		return false, fmt.Errorf("replacement filter created but failed to retire Gmail filter %s: %w", existingID, errDel)
+	}
 	rep.Successf("Successfully overwrote Gmail server filter for '%s' -> label %q (archives automatically)\n", ruleDesc, rule.Label)
 	rule.Exported = true
 	return true, nil
+}
+
+// skipSpamRule handles a rule whose target is Gmail's Spam system label: no
+// server filter is exported (the filters API refuses addLabelIds SPAM), and
+// the rule stays unexported so feral's own scan applies it. The caller says
+// so once per export (spamRuleNote).
+// spamRuleCount is 1 for a rule that files into Spam, else 0.
+func spamRuleCount(r *rule) int {
+	if id, ok := systemLabelID(r.Label); ok && id == "SPAM" {
+		return 1
+	}
+	return 0
+}
+
+func skipSpamRule(r *rule) bool {
+	if id, ok := systemLabelID(r.Label); !ok || id != "SPAM" {
+		return false
+	}
+	r.Exported = false
+	return true
+}
+
+// resolveRuleLabelID returns the Gmail label ID for a rule target: a system
+// label (SPAM, TRASH, ...) is resolved without creating anything, while an
+// ordinary user label is ensured through its hierarchy. ok is false when a
+// label could not be ensured and the failure has already been reported.
+func resolveRuleLabelID(rep report.Reporter, srv *gmailapi.Service, config *Config, r *rule, ruleDesc string, labelNameToID, labelIDToName map[string]string) (id string, ok bool, err error) {
+	if systemID, isSystem := systemLabelID(r.Label); isSystem {
+		return systemID, true, nil
+	}
+	id, ensureErr := ensureLabelHierarchyREST(rep, srv, r.Label, labelNameToID, labelIDToName)
+	if ensureErr == nil {
+		return id, true, nil
+	}
+	if IsInsufficientScopeError(ensureErr) {
+		return "", false, HandleScopeError(rep, config, ensureErr)
+	}
+	rep.Warnf("Warning: Failed to ensure label %q for rule '%s': %v\n", r.Label, ruleDesc, ensureErr)
+	return "", false, nil
 }
 
 func exportSingleRule(rep report.Reporter, srv *gmailapi.Service, config *Config, rule *rule, labelNameToID, labelIDToName map[string]string, filters []*gmailapi.Filter) (bool, bool, error) {
@@ -147,6 +187,10 @@ func exportSingleRule(rep report.Reporter, srv *gmailapi.Service, config *Config
 		ruleDesc = fmt.Sprintf("subject:%s", rule.Subject)
 	}
 
+	if skipSpamRule(rule) {
+		return false, true, nil
+	}
+
 	if rule.Exported && !config.ForceLearn {
 		if config.Verbose {
 			rep.Successf("    rule for '%s' -> label %q is already marked as exported. Skipping.\n", ruleDesc, rule.Label)
@@ -154,12 +198,11 @@ func exportSingleRule(rep report.Reporter, srv *gmailapi.Service, config *Config
 		return false, true, nil
 	}
 
-	labelID, errLabel := ensureLabelHierarchyREST(rep, srv, rule.Label, labelNameToID, labelIDToName)
+	labelID, ok, errLabel := resolveRuleLabelID(rep, srv, config, rule, ruleDesc, labelNameToID, labelIDToName)
 	if errLabel != nil {
-		if IsInsufficientScopeError(errLabel) {
-			return false, false, HandleScopeError(rep, config, errLabel)
-		}
-		rep.Warnf("Warning: Failed to ensure label %q for rule '%s': %v\n", rule.Label, ruleDesc, errLabel)
+		return false, false, errLabel
+	}
+	if !ok {
 		rule.Exported = false
 		return false, false, nil
 	}
@@ -248,6 +291,7 @@ func exportRulesToGmailREST(rep report.Reporter, config *Config) error {
 	skippedCount := 0
 	configRulesStatusChanged := false
 	reportedListRule := false
+	spamRules := 0
 
 	for i := range config.Rules {
 		rule := &config.Rules[i]
@@ -258,6 +302,7 @@ func exportRulesToGmailREST(rep report.Reporter, config *Config) error {
 		if rule.Internal || (rule.Sender == "" && rule.Subject == "") || rule.Label == "" {
 			continue
 		}
+		spamRules += spamRuleCount(rule)
 		origExported := rule.Exported
 		created, skipped, err := exportSingleRule(rep, srv, config, rule, labelNameToID, labelIDToName, filtersRes.Filter)
 		if err != nil {
@@ -274,6 +319,9 @@ func exportRulesToGmailREST(rep report.Reporter, config *Config) error {
 		}
 	}
 
+	if spamRules > 0 {
+		rep.Infof(spamRuleNote, spamRules)
+	}
 	if configRulesStatusChanged {
 		rep.Infof("Saving updated rule export statuses to config.json...\n")
 		if errSave := updateLocalRulesInConfig(config, config.Rules); errSave != nil {

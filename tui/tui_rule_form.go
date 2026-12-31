@@ -279,9 +279,10 @@ func (m *tuiModel) kRuleForm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// kRuleApplyPrompt answers "Apply to <folder> now? (y/N)": y runs the rule
-// over the saved folder through the plan's client, as a normal undo-recorded
-// move; everything else is no. A read-only refusal was never asked: the
+// kRuleApplyPrompt answers the shared "Apply to <folder> now?" question: y
+// runs the rule over the saved folder through the plan's client, as a normal
+// undo-recorded move; n/N/Esc/Enter leaves it saved and unapplied; any other
+// key leaves the question open. A read-only refusal was never asked: the
 // form shows only the saved, unapplied rule, and any key closes it. Another
 // refusal (a locked folder, say) closes with the reason in the status line
 // when y presses it anyway.
@@ -296,9 +297,8 @@ func (m *tuiModel) kRuleApplyPrompt(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.saveStatusTime = time.Now()
 		return m, nil
 	}
-	s := k.String()
-	switch s {
-	case "y", "Y":
+	switch confirmAnswer(k) {
+	case confirmKeyYes:
 		if form.refuseApply != "" {
 			m.ruleForm = nil
 			m.saveStatus = form.refuseApply
@@ -306,11 +306,10 @@ func (m *tuiModel) kRuleApplyPrompt(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.executeRuleApply()
-	case "esc", "n", "N", "q", "Q":
+	case confirmKeyNo:
 		m.ruleForm = nil
 		m.saveStatus = "Rule saved; not applied."
 		m.saveStatusTime = time.Now()
-		return m, nil
 	}
 	return m, nil
 }
@@ -449,6 +448,7 @@ func (m *tuiModel) openRuleFolderPicker() (tea.Model, tea.Cmd) {
 	m.inFolderSearch = false
 	m.folderSearch = ""
 	m.buildEntries()
+	m.focusFolderEntry(m.currentF)
 	return m, nil
 }
 
@@ -731,6 +731,7 @@ func (m *tuiModel) handleRuleApplyDone(msg ruleApplyDoneMsg) (tea.Model, tea.Cmd
 		m.showError = true
 		if len(msg.moved) > 0 {
 			m.recordUndo(undoEntry{verb: "Filed by rule", batches: msg.undo})
+			return m, m.withFolderRefresh(nil)
 		}
 		return m, nil
 	}
@@ -742,5 +743,5 @@ func (m *tuiModel) handleRuleApplyDone(msg ruleApplyDoneMsg) (tea.Model, tea.Cmd
 	note := m.recordUndo(undoEntry{verb: "Filed by rule", batches: msg.undo})
 	m.saveStatus = fmt.Sprintf("Rule applied: filed %d message(s) into %s%s", len(msg.moved), msg.dest, note)
 	m.saveStatusTime = time.Now()
-	return m, nil
+	return m, m.withFolderRefresh(nil)
 }

@@ -20,7 +20,7 @@ func ArcCmd(session *Session) clihelp.Command {
 		Examples: []clihelp.Example{
 			{Line: "feral archive abc123de"},
 			{Line: "feral archive all"},
-			{Line: "feral archive all receipts"},
+			{Line: "feral archive all %receipts"},
 		},
 		Args: clihelp.MinimumNArgs(1),
 		Run: func(ctx *clihelp.Context) error {

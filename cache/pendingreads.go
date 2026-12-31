@@ -75,6 +75,9 @@ func loadPending(downloadDir string) (map[email.ID]PendingRead, error) {
 			return nil, refuse
 		}
 		err = json.Unmarshal(data, &pending)
+		if err == nil && pending == nil {
+			return nil, fmt.Errorf("null pending read ledger in %s", downloadDir)
+		}
 	}
 	if err != nil {
 		slog.Warn("ignoring unreadable pending-reads ledger", slog.String("dir", downloadDir), slog.Any("error", err))
@@ -168,7 +171,7 @@ func recordPending(state map[email.ID]bool, pending map[email.ID]PendingRead, id
 
 // LoadPendingReads returns the account's local read marks the server has not
 // confirmed, for retrying. Confirmed and expired entries are left out.
-func LoadPendingReads(account cachedir.Account) map[email.ID]PendingRead {
+func LoadPendingReads(account cachedir.Account) ReadSubmission {
 	downloadDir := account.Path()
 	out := make(map[email.ID]PendingRead)
 	if downloadDir == "" {
@@ -187,37 +190,48 @@ func LoadPendingReads(account cachedir.Account) map[email.ID]PendingRead {
 	return out
 }
 
-// ConfirmReads records that the server accepted the marks on ids. Each keeps
-// outranking a sync for a short grace, against a listing taken before the
-// server applied it, and is then dropped.
-func ConfirmReads(account cachedir.Account, ids []email.ID) error {
-	return updatePending(account, ids, func(p PendingRead) (PendingRead, bool) {
-		p.Confirmed, p.At = true, time.Now()
-		return p, true
+// ReadSubmission holds exactly the local decisions a server call submitted.
+// At distinguishes even a read/unread/read sequence while the call was in flight.
+type ReadSubmission map[email.ID]PendingRead
+
+// BeginRead records a batch and captures its generation under the same lock.
+func BeginRead(account cachedir.Account, ids []email.ID, read bool) (ReadSubmission, error) {
+	sent := make(ReadSubmission, len(ids))
+	err := updateReadAndPending(account, func(state map[email.ID]bool, pending map[email.ID]PendingRead) {
+		recordPending(state, pending, ids, read)
+		for _, id := range ids {
+			sent[id] = pending[id]
+		}
 	})
+	if err != nil {
+		return nil, err
+	}
+	return sent, nil
 }
 
-// NoteReadRetryFailed counts a failed retry of the marks on ids; a mark that
-// has failed PendingReadMaxTries times is dropped.
-func NoteReadRetryFailed(account cachedir.Account, ids []email.ID) error {
-	return updatePending(account, ids, func(p PendingRead) (PendingRead, bool) {
-		p.Tries++
-		return p, p.Tries < PendingReadMaxTries
-	})
-}
-
-func updatePending(account cachedir.Account, ids []email.ID, change func(PendingRead) (PendingRead, bool)) error {
+// Finish applies a success or a failed retry only to the submitted generations.
+// The first failed attempt needs no update because the decisions are pending.
+func (sent ReadSubmission) Finish(account cachedir.Account, ids []email.ID, success bool) error {
+	if len(sent) == 0 {
+		return nil
+	}
 	return updateReadAndPendingMode(account, func(_ map[email.ID]bool, pending map[email.ID]PendingRead) {
 		for _, id := range ids {
 			p, ok := pending[id]
-			if !ok {
+			original, submitted := sent[id]
+			if !ok || !submitted || p.Confirmed || p.Read != original.Read || !p.At.Equal(original.At) {
 				continue
 			}
-			if changed, keep := change(p); keep {
-				pending[id] = changed
-				continue
+			if success {
+				p.Confirmed, p.At = true, time.Now()
+			} else {
+				p.Tries++
+				if p.Tries >= PendingReadMaxTries {
+					delete(pending, id)
+					continue
+				}
 			}
-			delete(pending, id)
+			pending[id] = p
 		}
 	}, false)
 }

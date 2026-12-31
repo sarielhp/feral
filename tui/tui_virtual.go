@@ -53,15 +53,18 @@ func (m *tuiModel) refreshCurrentView() (tea.Model, tea.Cmd) {
 		// The Flagged view is rebuilt from the cache, as a saved
 		// set is re-read -- its saved copy is only the snapshot the
 		// last open wrote, and a flag changed since must show.
-		return m.openFlaggedView()
+		model, cmd := m.openFlaggedView()
+		return model, m.withFolderRefresh(cmd)
 	case isVirtualView(m.currentF):
-		return m.openVirtualMailbox(strings.TrimPrefix(m.currentF, virtualFolderPrefix))
+		model, cmd := m.openVirtualMailbox(strings.TrimPrefix(m.currentF, virtualFolderPrefix))
+		return model, m.withFolderRefresh(cmd)
 	case isSearchView(m.currentF):
-		return m.refreshSearchResults()
+		model, cmd := m.refreshSearchResults()
+		return model, m.withFolderRefresh(cmd)
 	}
 	m.showLoad = "Downloading..."
 	m.lastCheckTime = time.Now()
-	return m, m.loadEmailsCmd(m.currentF)
+	return m, m.withFolderRefresh(m.loadEmailsCmd(m.currentF))
 }
 
 // refuseInSearchView reports, and returns true, when the current view is a
@@ -241,9 +244,11 @@ func (m *tuiModel) deleteVirtualMailbox() (tea.Model, tea.Cmd) {
 }
 
 type virtualMailboxLoadedMsg struct {
-	name   string
-	emails []*email.Email
-	err    error
+	// account is whose saved set it is: every account may have one of a name.
+	account string
+	name    string
+	emails  []*email.Email
+	err     error
 	// missing counts the set's IDs whose summaries could not be
 	// retrieved when the set opened with the rest: the batch contract
 	// is partial results, so those IDs open absent and are reported.
@@ -288,11 +293,11 @@ func (m *tuiModel) openSavedMailboxAt(name string, newest bool) (tea.Model, tea.
 	m.virtualBrowserOpen = false
 	m.virtualBox = mb
 	m.showLoad = fmt.Sprintf("Opening %s...", name)
-	client := m.client
+	client, account := m.client, m.activeAccountName()
 	ids := mb.MessageIDs
 	return m, func() tea.Msg {
 		if len(ids) == 0 {
-			return virtualMailboxLoadedMsg{name: name, emails: []*email.Email{}, newest: newest}
+			return virtualMailboxLoadedMsg{account: account, name: name, emails: []*email.Email{}, newest: newest}
 		}
 		summaries, err := client.GetMessageSummariesBatch(ids)
 		if err != nil {
@@ -308,15 +313,18 @@ func (m *tuiModel) openSavedMailboxAt(name string, newest bool) (tea.Model, tea.
 				}
 			}
 			if got == 0 {
-				return virtualMailboxLoadedMsg{name: name, err: err, newest: newest}
+				return virtualMailboxLoadedMsg{account: account, name: name, err: err, newest: newest}
 			}
-			return virtualMailboxLoadedMsg{name: name, emails: summaries, missing: len(ids) - got, newest: newest}
+			return virtualMailboxLoadedMsg{account: account, name: name, emails: summaries, missing: len(ids) - got, newest: newest}
 		}
-		return virtualMailboxLoadedMsg{name: name, emails: summaries, newest: newest}
+		return virtualMailboxLoadedMsg{account: account, name: name, emails: summaries, newest: newest}
 	}
 }
 
 func (m *tuiModel) handleVirtualMailboxLoaded(msg virtualMailboxLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.account != m.activeAccountName() {
+		return m, nil
+	}
 	m.showLoad = ""
 	if msg.err != nil {
 		m.convWarning = ""
@@ -330,18 +338,25 @@ func (m *tuiModel) handleVirtualMailboxLoaded(msg virtualMailboxLoadedMsg) (tea.
 			rawList = append(rawList, *em)
 		}
 	}
+	newFolder := virtualFolderPrefix + msg.name
+	m.restoreSortOnLeavingConversation(newFolder)
+	m.endListFilter()
+	m.pushHistory(newFolder)
 	if msg.newest {
 		// A conversation reads oldest first, newest at the bottom
 		// under the cursor -- the order every listing uses. This view
 		// opens by date whatever the list's sort was; the sort keys
-		// still apply inside it from here.
+		// still apply inside it from here, and leaving restores the
+		// sort that was in effect before it opened.
+		if m.sortBeforeConversation == nil {
+			m.sortBeforeConversation = &sortState{option: m.sortOption, reverse: m.sortReverse}
+		}
+		m.conversationFolder = newFolder
 		m.sortOption = SortDate
 		m.sortReverse = false
 	}
-	m.endListFilter()
-	m.pushHistory(virtualFolderPrefix + msg.name)
 	m.rawEmails = rawList
-	m.currentF = virtualFolderPrefix + msg.name
+	m.setCurrentFolder(newFolder)
 	m.rebuildVisibleEmails()
 	m.eIdx = 0
 	if msg.newest && len(m.emails) > 0 {
@@ -414,7 +429,7 @@ func renderVirtualBrowser(m *tuiModel) string {
 
 	return lipgloss.NewStyle().
 		Width(m.width).
-		Height(max(10, m.height)).
+		Height(max(10, m.height-m.errorBannerRows())).
 		Align(lipgloss.Center, lipgloss.Center).
 		Render(dialog)
 }

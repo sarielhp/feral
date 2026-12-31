@@ -209,7 +209,7 @@ func parseMeetingReply(raw string, sent time.Time, zone *time.Location) (Meeting
 	// A time that is not a clock reading ("morning") is no specific time; one
 	// the quote does not name was made up (a 3B model read "3pm" as 13:00).
 	h, mi, ok := parseClock(r.Time)
-	if !ok || !quoteHasHour(strings.Fields(normalizeForQuote(r.Quote)), h) {
+	if !ok || !quoteHasClock(r.Quote, h, mi) {
 		return Meeting{}, ErrNoMeeting
 	}
 	start := time.Date(day.Year(), day.Month(), day.Day(), h, mi, 0, 0, at)

@@ -4,8 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
+
 	"strings"
 	"time"
 
@@ -69,8 +68,9 @@ type draftSync struct {
 	pending  *syncRequest
 	// quit is set when the program should exit once this session's work is
 	// done; lastUpload says how the last upload went, for the exit notice.
-	quit       bool
-	lastUpload string
+	quit         bool
+	lastUpload   string
+	awaitingCopy bool
 }
 
 // draftSyncedMsg reports one finished server operation.
@@ -106,8 +106,7 @@ func (m *tuiModel) isDraftEmpty() bool {
 
 // saveLocalDraft writes the session's draft.eml, creating it on first save.
 // A rewrite that fails is reported, not papered over: falling back to a new
-// file used to fork the draft into two, the older one silently stale. Only a
-// file removed from under us (drafts rm) is recreated.
+// file used to fork the draft into two, the older one silently stale.
 func (m *tuiModel) saveLocalDraft() (string, error) {
 	path, _, err := m.saveDraftCopy()
 	return path, err
@@ -146,13 +145,11 @@ func (m *tuiModel) writeLocalDraft(rawBytes []byte) (string, error) {
 		return "", errDraftDryRun
 	}
 	if m.compose.DraftPath != "" {
-		err := draft.Write(m.compose.DraftPath, rawBytes)
+		err := draft.Rewrite(m.compose.DraftPath, rawBytes, m.compose.draftRevision)
 		if err == nil {
-			return m.compose.DraftPath, nil
+			m.compose.draftRevision = draft.Version(rawBytes)
 		}
-		if _, statErr := os.Stat(filepath.Dir(m.compose.DraftPath)); !errors.Is(statErr, os.ErrNotExist) {
-			return m.compose.DraftPath, err
-		}
+		return m.compose.DraftPath, err
 	}
 
 	path, err := m.draftStore().Create(time.Now(), rawBytes)
@@ -160,10 +157,15 @@ func (m *tuiModel) writeLocalDraft(rawBytes []byte) (string, error) {
 		return "", err
 	}
 	m.compose.DraftPath = path
+	m.compose.draftRevision = draft.Version(rawBytes)
 	return path, nil
 }
 
-func cleanupLocalDraft(path string) error {
+func cleanupLocalDraft(path string, revision ...draft.Revision) error {
+	if len(revision) > 0 {
+		return draft.RemoveRevision(path, revision[0])
+	}
+
 	return draft.Remove(path)
 }
 
@@ -203,13 +205,16 @@ func (m *tuiModel) saveAndSyncDraftCmd() tea.Cmd {
 	if _, err := m.writeLocalDraft(raw); err != nil {
 		m.saveStatus = "Local draft not saved: " + err.Error()
 		m.saveStatusTime = time.Now()
+		if errors.Is(err, draft.ErrChanged) {
+			return nil
+		}
 	}
-	return m.requestSync(m.composeSession(), syncRequest{kind: syncUpload, raw: raw, client: m.client, encrypted: m.compose.Encrypt})
+	return m.requestSync(m.composeSession(), syncRequest{kind: syncUpload, raw: raw, client: m.composeClient(), encrypted: m.compose.Encrypt})
 }
 
 // canSync reports whether a request may reach the server at all.
 func (m *tuiModel) canSync(client mailclient.MailClient) bool {
-	return client != nil && !m.isAccountReadOnly()
+	return client != nil && !m.isDryRun() && !m.isAccountReadOnly() && !mailclient.Refuses(client)
 }
 
 // requestSync queues req for the session, or starts it when nothing is
@@ -262,8 +267,15 @@ func (m *tuiModel) startSync(session string, st *draftSync, req syncRequest) tea
 	}
 	return func() tea.Msg {
 		account := clientAccountName(req.client)
-		folder := resolveDraftsFolder(folders, req.client)
+		folder, err := resolveDraftsFolder(folders, req.client)
+		if err != nil {
+			slog.Warn("draft upload failed: no drafts folder", slog.Any("error", err))
+			return draftSyncedMsg{session: session, err: err, draft: serverDraft{Account: account}}
+		}
 		id, err := req.client.UploadRawEmail(req.raw, folder)
+		if err == nil && id == "" {
+			err = errors.New("draft upload did not return a message ID")
+		}
 		if err != nil {
 			slog.Warn("draft upload failed", slog.String("folder", folder.String()), slog.Any("error", err))
 			return draftSyncedMsg{session: session, err: err, draft: serverDraft{Account: account, Folder: folder}}
@@ -305,6 +317,23 @@ func (m *tuiModel) handleDraftSynced(msg draftSyncedMsg) (tea.Model, tea.Cmd) {
 		req := *st.pending
 		st.pending = nil
 		return m, m.startSync(msg.session, st, req)
+	}
+	if st.awaitingCopy {
+		st.awaitingCopy = false
+		m.showLoad, m.exitPending = "", false
+		if msg.err != nil || msg.draft.ID == "" {
+			st.quit = false
+			m.err = fmt.Errorf("draft not saved, message stays open: %s. %s", m.saveStatus, st.lastUpload)
+			m.showError = true
+			return m, nil
+		}
+		if m.compose != nil && m.compose.MessageID == msg.session {
+			m.showList()
+			m.compose = nil
+			if !st.quit {
+				m.saveStatus = joinStatus(m.saveStatus, st.lastUpload)
+			}
+		}
 	}
 	return m, m.settleSession(msg.session, st)
 }
@@ -360,14 +389,16 @@ func clientAccountName(client mailclient.MailClient) string {
 
 // The injected resolver is the one to ask; organize is the fallback for a
 // model built without a Backend, which the tests do.
-func resolveDraftsFolder(folders FolderResolver, client mailclient.MailClient) label.Folder {
+func resolveDraftsFolder(folders FolderResolver, client mailclient.MailClient) (label.Folder, error) {
 	if target, err := folders.ResolveDraftsTarget(client); err == nil && !target.IsZero() {
-		return target
+		return target, nil
 	}
-	if target, err := organize.ResolveDraftsTarget(client); err == nil && !target.IsZero() {
-		return target
+	target, err := organize.ResolveDraftsTarget(client)
+	if errors.Is(err, label.ErrNoSystemFolder) {
+		// The upload makes one.
+		return label.FromServer("Drafts"), nil
 	}
-	return label.FromServer("Drafts")
+	return target, err
 }
 
 func resolveTrashFolder(folders FolderResolver, client mailclient.MailClient) label.Folder {

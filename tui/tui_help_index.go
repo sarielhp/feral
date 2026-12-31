@@ -67,7 +67,7 @@ func helpTabLabel(name string) string {
 // them. A group an entry names that is not listed sorts after the listed
 // ones, in entry order.
 var helpGroupOrder = map[string][]string{
-	"Messages": {"Navigation", "Reading", "Replying", "Moving", "Tagging", "Spam", "Search", "View", "Contacts", "Tools", "General"},
+	"Messages": {"Navigation", "Reading", "Replying", "Moving", "Tagging", "Spam", "Search", "View", "View editor (Ctrl+v)", "Contacts", "Tools", "General"},
 	"Reading":  {"Navigation", "Reading", "Replying", "Moving", "Tagging", "Spam", "Search", "Contacts", "Tools", "General"},
 	"Compose":  {"Sending", "Editing", "Attachments", "Security", "Pickers"},
 	"Search":   {"Search", "Navigation"},
@@ -93,11 +93,11 @@ var helpActionInfoByName = map[string]helpActionInfo{
 	actSplit:         {group: "Reading", desc: "Toggle split preview"},
 	actScrollDown:    {group: "Reading", desc: "Scroll the message down"},
 	actScrollUp:      {group: "Reading", desc: "Scroll the message up"},
-	actFocusPane:     {group: "Reading", desc: "Focus the right pane"},
-	actHidePane:      {group: "Reading", desc: "Hide the right pane"},
+	actFocusPane:     {group: "Reading", desc: "Focus the invitation pane"},
+	actHidePane:      {group: "Reading", desc: "Hide the invitation pane"},
 	actHeaders:       {group: "Reading", desc: "Headers: brief / every address / all"},
 	"search":         {group: "Search", desc: "Search/filter emails"},
-	"fuzzy_all":      {group: "Search", desc: "Fuzzy search (every folder, this account)"},
+	"fuzzy_all":      {group: "Search", desc: "Fuzzy search (every cached folder, this account)"},
 	"fuzzy_folder":   {group: "Search", desc: "Fuzzy search (this folder)"},
 	"filter_list":    {group: "Search", desc: "Only this list (or /list:<id>)"},
 	"server_search":  {group: "Search", desc: "Search the server (newest 25)"},
@@ -115,7 +115,7 @@ var helpActionInfoByName = map[string]helpActionInfo{
 	"undo":           {group: "Moving", desc: "Undo last move (last ten)"},
 	"snooze":         {group: "Moving", desc: "Hide (snooze) until a time"},
 	"mute":           {group: "Moving", desc: "Mute / unmute the thread"},
-	"save_to_folder": {group: "Moving", desc: "Save message to folder"},
+	"save_to_folder": {group: "Moving", desc: "Copy to folder/label"},
 	// Tagging.
 	"flag":        {group: "Tagging", desc: "Flag / unflag (star)"},
 	"tag":         {group: "Tagging", desc: "Tag the message"},
@@ -149,7 +149,7 @@ var helpActionInfoByName = map[string]helpActionInfo{
 	"aliases":      {group: "Contacts", desc: "Aliases — view, add & edit"},
 	"alias_sender": {group: "Contacts", desc: "Alias the sender"},
 	// Tools and general.
-	"menu":              {group: "Tools", desc: "Menu (spam, account, exit)"},
+	"menu":              {group: "Tools", desc: "Menu bar (Mail, Message, View)"},
 	"pipe":              {group: "Tools", desc: "Pipe message to a command"},
 	"deadlines":         {group: "Tools", desc: "Upcoming deadlines"},
 	"rule_from_message": {group: "Moving", desc: "Make a rule from this message"},
@@ -208,7 +208,7 @@ func (m *tuiModel) helpEntries() []helpEntry {
 	entries = append(entries, helpEntry{
 		screen: "Messages", group: "View",
 		desc: "Open Flagged view (starred messages)", view: flaggedViewName,
-		seq: 3000,
+		keys: []string{"f"}, keyText: "f → Flagged", seq: 3000,
 	})
 	slices.SortStableFunc(entries, compareHelpEntries)
 	return entries

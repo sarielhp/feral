@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/mailclient"
 )
 
 func TestPipePromptFlow(t *testing.T) {
@@ -53,6 +55,19 @@ func TestPipePromptFlow(t *testing.T) {
 	}
 	if tm.pipeCommand != "" {
 		t.Errorf("expected cleared pipeCommand after Esc, got %q", tm.pipeCommand)
+	}
+}
+
+// TestPipeUnderDryRunStartsNothing: the program may write anything, so a dry
+// run only says what it would have started.
+func TestPipeUnderDryRunStartsNothing(t *testing.T) {
+	m := &tuiModel{
+		mode: modeIndex, currentF: "INBOX", emails: []email.Email{{ID: "msg-123"}},
+		client: &mailclient.MockMailClient{}, cfg: &cfg_g.Config{DryRun: true},
+	}
+	m.startPipeAction("cat")
+	if !strings.Contains(m.notice, "would pipe") {
+		t.Errorf("the notice is %q, want what would have run", m.notice)
 	}
 }
 

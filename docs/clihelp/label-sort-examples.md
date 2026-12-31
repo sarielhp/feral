@@ -10,7 +10,7 @@ Display structured examples with detailed explanations showing concrete source t
 ## Usage
 
 ```
-feral splice examples
+feral label sort examples
 ```
 
 ## Flags

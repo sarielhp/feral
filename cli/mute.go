@@ -170,7 +170,8 @@ func editMuted(session *Session, acc cfg_acc.AccountConfig, change func(*mute.Li
 
 // reportMuteChange says what a mute or unmute did, or under --dry-run what
 // it would have done.
-func reportMuteChange(session *Session, acc cfg_acc.AccountConfig, key email.HeaderID, changed bool, verb string) {
+func reportMuteChange(session *Session, acc cfg_acc.AccountConfig, root email.HeaderID, changed bool, verb string) {
+	key := email.StripEscapeSequences(string(root)) // the sender wrote it
 	switch {
 	case !changed:
 		fmt.Fprintf(session.out(), "%s %s: %s was already %s\n", app.PrefixInfo, acc.Name, key, verb)
@@ -200,7 +201,8 @@ func listMuted(session *Session) error {
 		return nil
 	}
 	for _, t := range list.Threads {
-		fmt.Fprintf(session.out(), "%s  %s  %s\n", t.MutedAt.Local().Format("2006-01-02"), t.Key, email.StripEscapeSequences(t.Subject))
+		fmt.Fprintf(session.out(), "%s  %s  %s\n", t.MutedAt.Local().Format("2006-01-02"),
+			email.StripEscapeSequences(string(t.Key)), email.StripEscapeSequences(t.Subject))
 	}
 	return nil
 }

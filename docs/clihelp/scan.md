@@ -16,7 +16,7 @@ feral scan <lbl_prefix> [flags]
 
 | Parameter | Description |
 |-----------|-------------|
-| `<lbl_prefix>` | Label prefix to scan (e.g. inbox) |
+| `<lbl_prefix>` | Label prefix to scan (e.g. %inbox) |
 
 ## Flags
 
@@ -37,9 +37,9 @@ feral scan <lbl_prefix> [flags]
 
 ## Examples
 
-- `feral scan inbox`
-- `feral scan inbox -m`
-- `feral scan receipts --move-from spammer@example.com`
+- `feral scan %inbox`
+- `feral scan %inbox -m`
+- `feral scan %receipts --move-from spammer@example.com`
 
 ---
 

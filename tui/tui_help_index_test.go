@@ -46,6 +46,25 @@ func TestHelpIndex_CoversEveryAction(t *testing.T) {
 	}
 }
 
+// The s key copies a message (Gmail adds a label; Outlook makes a copy), so
+// its help entry says copy, not save, and keeps the key.
+func TestHelpIndex_SaveKeySaysCopy(t *testing.T) {
+	m := helpModel(t)
+	for _, e := range m.helpEntries() {
+		if e.action != "save_to_folder" {
+			continue
+		}
+		if e.desc != "Copy to folder/label" {
+			t.Errorf("save_to_folder help desc = %q, want it to say Copy to folder/label", e.desc)
+		}
+		if !slices.Contains(e.keys, "s") {
+			t.Errorf("save_to_folder keys = %v, want the s key kept", e.keys)
+		}
+		return
+	}
+	t.Fatal("no help entry for save_to_folder")
+}
+
 // checkActionIndexed holds one named action's index entry to its help
 // info and its bound keys.
 func checkActionIndexed(t *testing.T, m *tuiModel, e helpEntry, group, action string) {

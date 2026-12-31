@@ -100,7 +100,8 @@ func TestSpamUndo_Flow(t *testing.T) {
 
 	baseTime := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
 	e0 := email.Email{ID: "e0", Subject: "Important Email", MessageID: "<e0>", FromRaw: "Colleague <c@b.com>", EmailDate: baseTime}
-	m.rawEmails = []email.Email{e0}
+	e1 := email.Email{ID: "e1", Subject: "Next Email", MessageID: "<e1>", FromRaw: "Other <other@example.com>", EmailDate: baseTime.Add(time.Minute)}
+	m.rawEmails = []email.Email{e0, e1}
 	m.rebuildVisibleEmails()
 
 	m.eIdx = 0
@@ -114,30 +115,28 @@ func TestSpamUndo_Flow(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("expected batch command from spam action")
 	}
-	if tm.lastSpammedID != "e0" {
-		t.Errorf("expected lastSpammedID='e0', got '%s'", tm.lastSpammedID)
-	}
 	if tm.undoSpamBanner == "" {
 		t.Errorf("expected undoSpamBanner to be set")
 	}
 
 	viewOutput := tm.View()
-	if !strings.Contains(viewOutput, "Undo spam marking by pressing 'U'") {
-		t.Errorf("expected View() to show undo banner, got: %s", viewOutput)
+	if !strings.Contains(viewOutput, "z to undo") || strings.Contains(viewOutput, "pressing 'U'") {
+		t.Errorf("expected View() to show the undo key hint, got: %s", viewOutput)
 	}
 
-	// 2. Press 'U' to undo spam
+	// 2. Press 'U': ordinary unspam of the current selection, e1, never
+	// a hidden retarget to the message just marked.
 	res2, cmd2 := tm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("U")})
 	tm2 := res2.(*tuiModel)
 
 	if cmd2 == nil {
-		t.Fatalf("expected unspam command from undo")
+		t.Fatalf("expected unspam command")
 	}
-	if tm2.undoSpamBanner != "" {
-		t.Errorf("expected undoSpamBanner to be cleared after undo")
+	if tm2.pendingEmails["e1"] != pendingUnspam {
+		t.Errorf("expected e1 in pending unspam, got %v", tm2.pendingEmails)
 	}
-	if tm2.pendingEmails["e0"] != pendingUnspam {
-		t.Errorf("expected e0 in pending unspam, got %v", tm2.pendingEmails["e0"])
+	if tm2.pendingEmails["e0"] == pendingUnspam {
+		t.Errorf("U retargeted to the spam message: %v", tm2.pendingEmails)
 	}
 }
 

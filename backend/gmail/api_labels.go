@@ -3,13 +3,14 @@ package gmail
 import (
 	"errors"
 	"fmt"
-	"github.com/sarielhp/feral/backend/paging"
-	"github.com/sarielhp/feral/label"
-	"github.com/sarielhp/feral/report"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sarielhp/feral/backend/paging"
+	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/report"
 
 	gmailapi "google.golang.org/api/gmail/v1"
 )
@@ -126,6 +127,16 @@ func patchGmailLabelName(rep report.Reporter, srv *gmailapi.Service, targetLabel
 
 // renameGmailLabelREST renames an existing Gmail label by name to a new name.
 func renameGmailLabelREST(rep report.Reporter, config *Config, oldName, newName string) error {
+	return (&client{rep: rep, config: config}).changeLabel(oldName, newName, false)
+}
+
+// MergeLabel is explicitly requested by the user. A normal rename never merges labels.
+func (c *client) MergeLabel(oldFolder, newFolder label.Folder) error {
+	return c.changeLabel(oldFolder.String(), newFolder.String(), true)
+}
+
+func (c *client) changeLabel(oldName, newName string, merge bool) error {
+	rep, config := c.rep, c.config
 	srv, err := GetGmailService(rep, config)
 	if err != nil {
 		return err
@@ -153,10 +164,25 @@ func renameGmailLabelREST(rep report.Reporter, config *Config, oldName, newName 
 		return fmt.Errorf("system label %q cannot be renamed", oldName)
 	}
 
+	if destLabel != nil && targetLabel.Id == destLabel.Id {
+		return nil
+	}
+	if _, system := systemLabelID(newName); system || (destLabel != nil && !strings.EqualFold(destLabel.Type, "user")) {
+		return fmt.Errorf("cannot rename a label to system folder %q", newName)
+	}
 	if destLabel != nil {
+		if !merge {
+			return fmt.Errorf("label %q already exists, request a merge explicitly", newName)
+		}
 		return mergeGmailLabels(rep, srv, targetLabel, destLabel)
 	}
+	if merge {
+		return fmt.Errorf("merge destination %q no longer exists", newName)
+	}
 
+	if err := refuseGmailNamespace(newName); err != nil {
+		return err
+	}
 	return patchGmailLabelName(rep, srv, targetLabel, newName)
 }
 

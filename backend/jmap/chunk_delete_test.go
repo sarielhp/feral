@@ -88,7 +88,12 @@ func TestChunkDeleteRefusedWholesale(t *testing.T) {
 			ids[i] = mailemail.ID(fmt.Sprintf("id-%d", i))
 		}
 
-		transport := secondChunkFailsTransport(`{"sessionState":"s","methodResponses":[["Email/set",{"accountId":"acc-1","destroyed":[]},"0"]]}`)
+		accepted := ids[:500]
+		reply, mErr := json.Marshal(accepted)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		transport := secondChunkFailsTransport(fmt.Sprintf(`{"sessionState":"s","methodResponses":[["Email/set",{"accountId":"acc-1","destroyed":%s},"0"]]}`, reply))
 
 		c := chunkBatchClient(cachedir.At(t.TempDir()), transport)
 

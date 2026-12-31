@@ -3,12 +3,14 @@ package gmail
 import (
 	"context"
 	"fmt"
-	"github.com/sarielhp/feral/email"
-	"github.com/sarielhp/feral/label"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/sarielhp/feral/backend/spamlearn"
+	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/label"
 
 	"github.com/sarielhp/feral/cache/msgstore"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -21,6 +23,7 @@ import (
 
 // client implements the MailClient interface using the Gmail REST API wrapper.
 type client struct {
+	spamlearn.Snapshot
 	config  *Config
 	account AccountConfig
 	rep     report.Reporter
@@ -135,10 +138,6 @@ func (c *client) ShowPoliticalSpam(autoBlacklist bool) error {
 	return showPoliticalSpamInGmailREST(c.rep, c.config, autoBlacklist)
 }
 
-func (c *client) LearnSpam() error {
-	return learnSpamFromGmailREST(c.rep, c.config)
-}
-
 func (c *client) GetLabelItems() ([]item, error) {
 	return getLabelItemsGmailREST(c.rep, c.config)
 }
@@ -199,18 +198,12 @@ func (c *client) BackendType() string { return "gmail" }
 // Capabilities declares Gmail's system labels, which the API names without
 // a listing: Archive is no label at all (archiving removes INBOX, and a
 // label named Archive is honoured when one exists), SPAM is where
-// ReportSpam files, and SENT/DRAFTS are the names a move resolves. The
+// ReportSpam files, and SENT and DRAFT are the labels' own names. The
 // authored spellings are every name the backend resolves for Sent and
 // Drafts -- the API's SENT and DRAFT/DRAFTS beside the IMAP spellings a
 // cached index or a typed reference can carry.
 func (c *client) Capabilities() mailclient.Capabilities {
 	return mailclient.Capabilities{
-		WellKnownFolders: mailclient.WellKnownFolders{
-			Archive: "Archive",
-			Drafts:  "DRAFTS",
-			Sent:    "SENT",
-			Spam:    "SPAM",
-		},
 		AuthoredFolderNames: slices.Clone(gmailAuthoredFolderNames),
 	}
 }
@@ -249,17 +242,8 @@ func GetMatchingLabels(rep report.Reporter, config *Config, prefix string) ([]st
 	}
 
 	if len(matched) == 0 {
-		switch prefixLower {
-		case "inbox", "[gmail]/inbox", "[google mail]/inbox":
-			matched = append(matched, "INBOX")
-		case "spam", "[gmail]/spam", "[google mail]/spam":
-			matched = append(matched, "SPAM")
-		case "sent", "sent mail", "[gmail]/sent mail", "[gmail]/sent", "[google mail]/sent mail":
-			matched = append(matched, "SENT")
-		case "trash", "bin", "[gmail]/trash", "[gmail]/bin", "[google mail]/trash":
-			matched = append(matched, "TRASH")
-		case "drafts", "draft", "[gmail]/drafts", "[google mail]/drafts":
-			matched = append(matched, "DRAFT")
+		if id, ok := systemLabelID(prefix); ok {
+			matched = append(matched, id)
 		}
 	}
 
@@ -270,4 +254,24 @@ func GetMatchingLabels(rep report.Reporter, config *Config, prefix string) ([]st
 // InboxFolder is the account's inbox, as the server names it.
 func (c *client) InboxFolder() label.Folder {
 	return label.FromServer(c.inboxName())
+}
+
+// SystemFolder is the label Gmail keeps for role, by its ID. Gmail has no
+// archive of its own; feral files under a label called Archive.
+func (c *client) SystemFolder(role label.Role) (label.Folder, error) {
+	switch role {
+	case label.RoleInbox:
+		return c.InboxFolder(), nil
+	case label.RoleArchive:
+		return label.FromServer("Archive"), nil
+	case label.RoleDrafts:
+		return label.FromServer("DRAFT"), nil
+	case label.RoleSent:
+		return label.FromServer("SENT"), nil
+	case label.RoleSpam:
+		return label.FromServer("SPAM"), nil
+	case label.RoleTrash:
+		return label.FromServer("TRASH"), nil
+	}
+	return label.Folder{}, label.NoSystemFolder(role)
 }

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sarielhp/feral/spam"
 )
 
 // ClassifierResult represents the result of a single classifier
@@ -25,6 +27,12 @@ type ClassifierResult struct {
 // with no diagnostic.
 const bogofilterTimeout = 30 * time.Second
 
+// errUntrained is a bogofilter that has not learned both spam and good mail.
+// With no word list it judges nothing; one that knows only spam calls whatever
+// shares a word with it spam, so marking a first message flagged the inbox.
+var errUntrained = errors.New("the spam filter has not been trained yet: teach it some spam with " +
+	"`feral spam mark <message-id>` and some good mail with `feral spam learn --ham <folder>`, then scan again")
+
 // classifyWithBogofilter runs Bogofilter on an email.
 //
 // It returns an error when bogofilter could not be run or did not produce a
@@ -33,6 +41,9 @@ const bogofilterTimeout = 30 * time.Second
 // broken binary silently disabled spam classification entirely while every scan
 // reported success.
 func classifyWithBogofilter(emailBytes []byte) (ClassifierResult, error) {
+	if oneSided() {
+		return ClassifierResult{Name: "BOGOFILTER"}, errUntrained
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), bogofilterTimeout)
 	defer cancel()
 
@@ -57,29 +68,19 @@ func classifyWithBogofilter(emailBytes []byte) (ClassifierResult, error) {
 	}
 
 	output := outBuf.String()
+	if strings.TrimSpace(output) == "" && wordlistModTime() == 0 {
+		return ClassifierResult{Name: "BOGOFILTER"}, errUntrained
+	}
 	if strings.TrimSpace(output) == "" {
 		return ClassifierResult{Name: "BOGOFILTER"}, fmt.Errorf("bogofilter produced no output (stderr: %s)", strings.TrimSpace(errBuf.String()))
 	}
-	classification := "Ham"
-	spamicity := 0.0
-
-	if contains(output, "Spam") {
-		classification = "Spam"
-	} else if contains(output, "Unsure") {
-		classification = "Unsure"
+	verdict, parsedScore := spam.ParseBogofilterOutput(output)
+	classification := verdict
+	if classification == "" {
+		classification = "Ham"
 	}
-
-	if idx := indexOf(output, "spamicity="); idx != -1 {
-		sub := output[idx+10:]
-		if endIdx := indexOfAny(sub, ", \r\n"); endIdx != -1 {
-			sub = sub[:endIdx]
-		}
-		if val, err := strconv.ParseFloat(strings.TrimSpace(sub), 64); err == nil {
-			spamicity = val
-		}
-	}
-
-	isSpam := spamicity >= 0.5 || classification == "Spam"
+	spamicity := float64(parsedScore)
+	isSpam := classification == "Spam"
 
 	return ClassifierResult{
 		Name:        "BOGOFILTER",
@@ -87,26 +88,4 @@ func classifyWithBogofilter(emailBytes []byte) (ClassifierResult, error) {
 		Description: "Bogofilter classification: " + classification + " (spamicity: " + strconv.FormatFloat(spamicity, 'f', -1, 64) + ")",
 		IsSpam:      isSpam,
 	}, nil
-}
-
-func contains(s, substr string) bool {
-	return indexOf(s, substr) != -1
-}
-
-func indexOf(s, substr string) int {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return i
-		}
-	}
-	return -1
-}
-
-func indexOfAny(s string, chars string) int {
-	for i, r := range s {
-		if strings.ContainsRune(chars, r) {
-			return i
-		}
-	}
-	return -1
 }

@@ -274,12 +274,11 @@ func blockSingleMessage(session *Session, client mailclient.MailClient, resolved
 		if srcErr != nil {
 			return fmt.Errorf("message %s: %w", id, srcErr)
 		}
-		ensureRuleForTrash(session.out(), resolved.Account, sender)
-		RemoveFromList(session.out(), resolved.Account, "blacklist", sender)
-		trashFolder := label.FromServer("Trash")
-		if tf, err := session.organize().ResolveTrashTarget(client); err == nil && !tf.IsZero() {
-			trashFolder = tf
+		trashFolder, trashErr := session.organize().ResolveTrashTarget(client)
+		if trashErr != nil {
+			return fmt.Errorf("message %s: %w", id, trashErr)
 		}
+		blockSender(session.out(), resolved.Account, sender, trashFolder.String())
 		// No manual folderindex.MoveBatch/msg.ClearClassification here:
 		// client, resolved through the normal client factory, is always a
 		// *mailclient.CheckingMailClient, whose own MoveEmail already
@@ -290,8 +289,7 @@ func blockSingleMessage(session *Session, client mailclient.MailClient, resolved
 		}
 		fmt.Fprintf(session.out(), "%s Blocked %s -> moved %s to %s\n", app.PrefixSuccess, sender, id, trashFolder)
 	} else {
-		AddToList(session.out(), resolved.Account, "blacklist", sender)
-		ensureRuleForBlacklist(session.out(), resolved.Account, sender)
+		blockSender(session.out(), resolved.Account, sender, "")
 		if err := spam.MarkByID(session.status(), client, session.Config, string(msgID)); err != nil {
 			return fmt.Errorf("marking message %s as spam failed: %w", id, err)
 		}

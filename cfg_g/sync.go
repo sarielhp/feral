@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 
 	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -66,9 +67,6 @@ func SyncConfig(configDir, syncDir string, opts SyncOptions) (SyncReport, error)
 	if err := checkSyncDirPlace(configDir, syncDir); err != nil {
 		return SyncReport{}, err
 	}
-	if _, err := os.Stat(filepath.Join(configDir, RenameMarkerFile)); err == nil {
-		return SyncReport{}, fmt.Errorf("an account rename is unfinished (%s); finish it before syncing", RenameMarkerFile)
-	}
 	// Under --dry-run it only reads -- the live files are replaced whole --
 	// so it takes no lock, whose file would be a write.
 	if !configWritesForbidden.Load() {
@@ -78,6 +76,9 @@ func SyncConfig(configDir, syncDir string, opts SyncOptions) (SyncReport, error)
 		if err != nil {
 			return SyncReport{}, fmt.Errorf("locking %s: %w", configPath, err)
 		}
+	}
+	if err := checkNoPendingRename(configDir); err != nil {
+		return SyncReport{}, err
 	}
 	if err := checkSyncDirFormat(syncDir); err != nil {
 		return SyncReport{}, err
@@ -101,6 +102,7 @@ type syncRun struct {
 	base, local, remote         syncFiles
 	mergeBase                   syncFiles
 	prior                       map[string]storedConflict
+	mismatched                  []string
 }
 
 func (r *syncRun) read(init bool) error {
@@ -137,7 +139,7 @@ func (r *syncRun) sync(opts SyncOptions) (SyncReport, error) {
 	if err != nil {
 		return SyncReport{}, err
 	}
-	here, err := r.accountsHere(out.local, plan.skipped)
+	here, err := r.accountsHere(out.local, slices.Concat(plan.skipped, r.mismatched))
 	if err != nil {
 		return SyncReport{}, err
 	}
@@ -187,6 +189,7 @@ func (r *syncRun) sync(opts SyncOptions) (SyncReport, error) {
 // against the open conflicts.
 func (r *syncRun) merge(opts SyncOptions) (syncOutcome, []string, error) {
 	mismatched, reasons := mismatchedAccounts(r.mergeBase, r.local, r.remote)
+	r.mismatched = mismatched
 	base := r.mergeBase.withoutAccounts(mismatched)
 	local, remote := r.local.withoutAccounts(mismatched), r.remote.withoutAccounts(mismatched)
 	if _, synced := base["config.json"]; !synced {
@@ -290,7 +293,33 @@ func readSyncDoc(p string) (any, error) {
 	if err != nil {
 		return nil, damagedFile(p, err)
 	}
+	if v == nil {
+		return nil, damagedFile(p, errors.New("null document"))
+	}
+	if filepath.Base(p) == "config.json" {
+		if err := checkSyncAccounts(v); err != nil {
+			return nil, damagedFile(p, err)
+		}
+	}
 	return v, nil
+}
+
+// Only an explicit empty array can express removal of every account.
+func checkSyncAccounts(doc any) error {
+	top, _ := doc.(map[string]any)
+	list, ok := top["accounts"].([]any)
+	if !ok {
+		return errors.New("accounts must be an array")
+	}
+	seen := make(map[string]bool)
+	for _, e := range list {
+		key := accountKey(entryName(e))
+		if key == "" || seen[key] {
+			return fmt.Errorf("missing or duplicate account name %q", key)
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 // readTree reads config.json under dir and the files of each account it

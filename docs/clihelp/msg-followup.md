@@ -44,7 +44,7 @@ feral msg followup [flags] [<message-id>...]
 
 ## Times
 
-Local time, as msg send --at reads it: "2026-11-20 08:00", "+2h", "+30m", "+1d", "today 17:00", "tomorrow 8am" or "monday 9am". A time already past is refused.
+Local time, as msg send --at reads it: "tomorrow 8am", "+2h", "+30m", "+1d", "today 17:00" or "monday 9am". A time already past is refused.
 
 ## Sent mail only
 

@@ -203,18 +203,14 @@ func (e *viewEditorState) renameCurrent(name string) {
 
 // kViewEditorConfirm is the bottom line's y/n questions: discard the
 // current view's unsaved edits to switch, or delete the current view.
-// n, Esc and q keep editing, edits intact.
+// y/Y confirms, n/N/Esc/Enter keeps editing with the edits intact, and any
+// other key leaves the question open.
 func (m *tuiModel) kViewEditorConfirm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	e := m.viewEditor
-	switch k.String() {
-	case "y", "Y":
+	switch confirmAnswer(k) {
+	case confirmKeyYes:
 		return m.editorConfirmYes()
-	case "n", "N", "esc", "q":
-		e.confirm = viewEditorConfirmNone
-		e.discardTo = ""
-		return m, nil
-	}
-	if k.Type == tea.KeyEsc {
+	case confirmKeyNo:
 		e.confirm = viewEditorConfirmNone
 		e.discardTo = ""
 	}
@@ -244,9 +240,9 @@ func (m *tuiModel) editorConfirmYes() (tea.Model, tea.Cmd) {
 func (e *viewEditorState) confirmText() string {
 	switch e.confirm {
 	case viewEditorConfirmDiscard:
-		return fmt.Sprintf("Discard changes to %s? y/n", e.name)
+		return fmt.Sprintf("Discard changes to %s?", e.name)
 	case viewEditorConfirmDelete:
-		return fmt.Sprintf("Delete view %s? y/n", e.name)
+		return fmt.Sprintf("Delete view %s?", e.name)
 	}
 	return ""
 }

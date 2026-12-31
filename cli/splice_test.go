@@ -614,3 +614,17 @@ func TestSpliceSameAccountAtomicBulkMove(t *testing.T) {
 // See splice_readonly_test.go for
 // TestSpliceSameAccountMove_PerAccountReadOnlySkipsLocalReindex, the H2
 // per-account-ReadOnly regression test.
+
+func TestReviewDec29SpliceIncomplete(t *testing.T) {
+	for _, n := range []int{0, 1} {
+		dir, config := t.TempDir(), t.TempDir()
+		ids := seedCachedBatch(t, dir, time.Now(), n, func(int) string { return "Date: Wed, 02 Sep 2026 10:00:00 +0000\nSubject: real\n\ncontent" })
+		ids = append(ids, "missing")
+		c := archiveMock(dir, config, "received", email.IDs(ids)...)
+		session := singleAccountSession(dir, config, c)
+		err := InitCLI(session).Execute([]string{"label", "sort", "%received", "-Y", "received_private", "--move"})
+		if err == nil || !strings.Contains(err.Error(), "load missing") {
+			t.Errorf("%d available: %v", n, err)
+		}
+	}
+}

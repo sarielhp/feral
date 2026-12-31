@@ -76,6 +76,5 @@ func Render(opts clihelp.Options, path ...string) bool {
 
 // RenderMarkdown generates markdown documentation in the given directory.
 func RenderMarkdown(opts MarkdownOptions) (bool, error) {
-	cliApp := GetApp()
-	return doc.RenderMarkdown(cliApp, opts)
+	return doc.RenderMarkdown(GetApp(), opts)
 }

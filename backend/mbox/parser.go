@@ -784,6 +784,16 @@ func IngestMbox(mboxPath string, cacheDir cachedir.Account, displayName string) 
 	mu := pathMutex(mboxPath)
 	mu.Lock()
 	defer mu.Unlock()
+	// Recovery and the full ingest must exclude a writer in another process,
+	// including a spool that does not permit a dotlock.
+	if cacheDir.IsZero() {
+		return nil, fmt.Errorf("no mbox cache directory")
+	}
+	unlock, lockErr := dirlock.GuardFile(filepath.Join(cacheDir.Path(), rewriteMarkerFile))
+	defer unlock()
+	if lockErr != nil {
+		return nil, lockErr
+	}
 	if err := settleRewrite(nil, mboxPath, cacheDir); err != nil {
 		return nil, fmt.Errorf("settle an interrupted rewrite of %q: %w", mboxPath, err)
 	}

@@ -117,6 +117,8 @@ func (m *tuiModel) flagProblems() []string {
 	}
 	add((m.inDetailSearch || m.detailSearch != "") && m.mode != modeDetail,
 		fmt.Sprintf("a message search is set outside a message (typing %v, query set %v, mode %v)", m.inDetailSearch, m.detailSearch != "", m.mode))
+	add(m.mode == modeDetail && m.detailID != "" && m.detailID != m.currentEmailID(),
+		fmt.Sprintf("the reader shows %s while keys act on %s", m.detailID, m.currentEmailID()))
 	add(m.rightPaneFocus && m.mode != modeDetail, "the right pane has focus outside a message")
 	add(m.inFolderSearch && !m.treeOpen, "a folder search is open without the folder tree")
 	add(m.helpFind.active() && !m.showHelp && !(m.saveHelpOpen && m.saving()) && !m.attachmentHelpOpen,
@@ -132,6 +134,8 @@ func (m *tuiModel) flagProblems() []string {
 		"a reply draft is in flight with no request to cancel")
 	add(m.showLoad == loadSummarizingThread && m.threadCancel == nil,
 		"a thread summary notice is up with no request behind it")
+	add(m.showLoad == loadFetchingOriginal && m.originalWait == 0,
+		"a message is shown as being fetched with nothing waiting for it")
 	add(m.savedRawEmails != nil && !m.fuzzyGlobal, "a folder's rows are kept aside with no whole-cache search")
 	add(len(m.emails) > 0 && (m.eIdx < 0 || m.eIdx >= len(m.emails)),
 		fmt.Sprintf("the selection %d is outside the list of %d", m.eIdx, len(m.emails)))
@@ -140,7 +144,6 @@ func (m *tuiModel) flagProblems() []string {
 	add(m.triageAtEnd && !m.triageOpen, "triage is at its end with no triage open")
 	add(m.triageOpen && m.treeOpen, "triage is open with the folder tree")
 	add(m.ruleFolderPicking && m.ruleForm == nil, "the rule folder picker is open with no rule form")
-	add(m.ruleForm != nil && m.ruleForm.deferLoad && m.treeOpen, "the rule folder tree is open behind a deferred folder load")
 	add(m.ruleForm != nil && m.ruleForm.applyPrompt && m.treeOpen, "the rule folder picker is open behind the apply prompt")
 	add(m.triagePendingID != "" && !m.triageOpen, "a triage decision is pending with no triage open")
 	add(m.triageRestoreID != "" && !m.triageOpen, "a triage undo restore is pending with no triage open")
@@ -193,6 +196,7 @@ func (m *tuiModel) closeTree() {
 func (m *tuiModel) showList() {
 	m.closeSendLaterPrompt()
 	m.endDetailFilter()
+	m.openID, m.detailID, m.openGone = "", "", ""
 	m.mode = modeIndex
 }
 

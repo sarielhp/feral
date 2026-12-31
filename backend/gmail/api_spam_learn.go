@@ -21,21 +21,34 @@ import (
 
 func fetchSpamIDsToTrain(rep report.Reporter, srv *gmailapi.Service, limit int, downloadDir cachedir.Account) ([]email.ID, []string, error) {
 	rep.Infof("Searching for recent spam emails to train...\n")
-	res, err := srv.Users.Messages.List("me").Q("label:SPAM").IncludeSpamTrash(true).MaxResults(int64(limit)).Do()
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to list spam: %w", err)
+	if limit <= 0 || limit > 500 {
+		limit = 500
 	}
-
+	list := srv.Users.Messages.List("me").LabelIds("SPAM").IncludeSpamTrash(true).MaxResults(int64(limit))
 	var allIDs []email.ID
 	var missingIDs []string
-	for _, m := range res.Messages {
-		allIDs = append(allIDs, email.ID(m.Id))
-		exists, err := msg.Exists(downloadDir, email.ID(m.Id))
-		if err != nil || !exists {
-			missingIDs = append(missingIDs, m.Id)
+	seen := map[string]bool{}
+	for token := ""; ; {
+		if seen[token] {
+			return nil, nil, fmt.Errorf("the Gmail API repeated a spam page token")
+		}
+		seen[token] = true
+		res, err := list.PageToken(token).Do()
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to list spam: %w", err)
+		}
+		for _, m := range res.Messages {
+			allIDs = append(allIDs, email.ID(m.Id))
+			exists, err := msg.Exists(downloadDir, email.ID(m.Id))
+			if err != nil || !exists {
+				missingIDs = append(missingIDs, m.Id)
+			}
+		}
+		token = res.NextPageToken
+		if token == "" {
+			return email.DedupeIDs(allIDs), missingIDs, nil
 		}
 	}
-	return allIDs, missingIDs, nil
 }
 
 func resolveTrainedSpamDBPath(configDir string) string {
@@ -84,7 +97,7 @@ func isSpamSenderBlacklisted(rep report.Reporter, emailBytes []byte, blacklist [
 func trainSingleSpamEmail(rep report.Reporter, downloadDir cachedir.Account, id email.ID, blacklist []string, verbose bool) (bool, bool) {
 	exists, err := msg.Exists(downloadDir, id)
 	if err != nil || !exists {
-		return false, true
+		return false, false
 	}
 
 	emailBytes, err := msg.Read(downloadDir, id)
@@ -121,8 +134,6 @@ func trainSpamEmails(rep report.Reporter, downloadDir cachedir.Account, allIDs [
 		trained, ignored := trainSingleSpamEmail(rep, downloadDir, email.ID(id), blacklist, verbose)
 		if ignored {
 			ignoredCount++
-			trainedMap[id] = true
-			dbUpdated = true
 			continue
 		}
 		if trained {
@@ -138,8 +149,9 @@ func printSpamLearningSummary(rep report.Reporter, successCount, alreadyLearnedC
 	rep.Successf("%s\n", app.TrainingSummary("spam message(s)", successCount, alreadyLearnedCount, ignoredCount))
 }
 
-// learnSpamFromGmailREST searches recent spam and trains Bogofilter.
-func learnSpamFromGmailREST(rep report.Reporter, config *Config) error {
+func (c *client) LearnSpam() error {
+	c.ResetTraining()
+	rep, config := c.rep, c.config
 	srv, err := GetGmailService(rep, config)
 	if err != nil {
 		return err
@@ -172,5 +184,5 @@ func learnSpamFromGmailREST(rep report.Reporter, config *Config) error {
 	}
 
 	printSpamLearningSummary(rep, successCount, alreadyLearnedCount, ignoredCount)
-	return nil
+	return c.FinishTraining(allIDs, trainedMap, ignoredCount)
 }

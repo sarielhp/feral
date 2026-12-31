@@ -1,7 +1,8 @@
 // Package when reads a point in time as a person types it on the command
-// line -- "2026-11-20 08:00", "+2h", "tomorrow 8am", "monday 9am" -- in the
-// local time zone. Sending later and snoozing both ask "when?", and both
-// read the answer here, so the two accept the same forms.
+// line -- "tomorrow 8am", "+2h", "monday 9am", or an absolute date and time
+// like "2026-11-20 08:00" -- in the local time zone. Sending later and
+// snoozing both ask "when?", and both read the answer here, so the two
+// accept the same forms.
 //
 // Nothing here reads the clock: every function takes now, so a caller can
 // test what a form means at any moment, and so a form is read once, against
@@ -18,7 +19,7 @@ import (
 )
 
 // Forms lists the accepted forms, for help text and error messages.
-const Forms = `"2026-11-20 08:00", "+2h", "+30m", "+1d", "today 17:00", "tomorrow 8am" or "monday 9am"`
+const Forms = `"tomorrow 8am", "+2h", "+30m", "+1d", "today 17:00" or "monday 9am"`
 
 // ErrPast is a time that is not after now.
 var ErrPast = errors.New("that time is not in the future")
@@ -56,8 +57,8 @@ func Parse(s string, now time.Time) (time.Time, error) {
 		return t, err
 	}
 	for _, layout := range absoluteLayouts {
-		if t, err := time.ParseInLocation(layout, text, now.Location()); err == nil {
-			return t, nil
+		if t, err := time.Parse(layout, text); err == nil {
+			return onClock(t, now.Location()), nil
 		}
 	}
 	return time.Time{}, unknown(s)
@@ -119,7 +120,7 @@ func parseWeekday(orig, text string, now time.Time) (time.Time, bool, error) {
 		days = 7
 	}
 	y, mo, d := now.Date()
-	return time.Date(y, mo, d+days, hour, minute, 0, 0, now.Location()), true, nil
+	return onClock(time.Date(y, mo, d+days, hour, minute, 0, 0, time.UTC), now.Location()), true, nil
 }
 
 // parseRelative reads "2h", "30m", "1d", "1w" or a run of them ("1d2h"). Days
@@ -152,7 +153,13 @@ func parseRelative(orig, rest string, now time.Time) (time.Time, error) {
 		}
 		rest = rest[len(m[0]):]
 	}
-	return now.AddDate(0, 0, days).Add(span), nil
+	if days == 0 {
+		return now.Add(span), nil
+	}
+	y, mo, d := now.Date()
+	hour, minute, sec := now.Clock()
+	day := onClock(time.Date(y, mo, d+days, hour, minute, sec, now.Nanosecond(), time.UTC), now.Location())
+	return day.Add(span), nil
 }
 
 // parseDayClock reads "today 17:00" or "tomorrow 8am".
@@ -166,7 +173,20 @@ func parseDayClock(orig, day, clock string, now time.Time) (time.Time, error) {
 		offset = 1
 	}
 	y, mo, d := now.Date()
-	return time.Date(y, mo, d+offset, hour, minute, 0, 0, now.Location()), nil
+	return onClock(time.Date(y, mo, d+offset, hour, minute, 0, 0, time.UTC), now.Location()), nil
+}
+
+// onClock is the moment a clock in loc shows what wall does in UTC. A time the
+// clock skips when daylight saving begins is read as if it had not been moved
+// yet, so 2:30 becomes 3:30: time.Date may answer 1:30, before what was asked.
+func onClock(wall time.Time, loc *time.Location) time.Time {
+	y, mo, d := wall.Date()
+	t := time.Date(y, mo, d, wall.Hour(), wall.Minute(), wall.Second(), wall.Nanosecond(), loc)
+	_, offset := t.Zone()
+	if skipped := wall.Sub(t.Add(time.Duration(offset) * time.Second)); skipped > 0 {
+		return t.Add(skipped)
+	}
+	return t
 }
 
 // parseClock reads a time of day: "8am", "8:30 pm", "08:00", "20:15". With am

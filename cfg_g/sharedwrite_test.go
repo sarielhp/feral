@@ -22,6 +22,7 @@ var sharedNameReaders = map[string]string{
 	"cfg_g/approved.go":    "the approved-senders file's name and its fail-closed reader",
 	"cfg_g/config.go":      "the loader",
 	"cfg_g/links.go":       "ReadLinks reads config.json for Tab",
+	"cfg_g/reload.go":      "ReloadAccounts reads the accounts for a running watch",
 	"cfg_g/accountname.go": "the legacy per-account list names, moved by MigrateDirSanitization",
 	"cfg_g/sharedwrite.go": "SharedFiles",
 	"cfg_g/canonical.go":   "which shared files are one set",

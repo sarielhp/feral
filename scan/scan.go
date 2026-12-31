@@ -31,7 +31,7 @@ type Client interface {
 	Validate() error
 }
 
-func resolveTargetLabels(client mailclient.LabelReader, labelPrefix string, isMoveSpam bool) ([]label.Folder, error) {
+func resolveTargetLabels(client Client, labelPrefix string, isMoveSpam bool) ([]label.Folder, error) {
 	matchedLabels, err := client.GetMatchingLabels(labelPrefix)
 	if err != nil {
 		return nil, err
@@ -49,7 +49,7 @@ func resolveTargetLabels(client mailclient.LabelReader, labelPrefix string, isMo
 
 	if isMoveSpam {
 		for _, l := range matchedLabels {
-			if strings.EqualFold(l, "SPAM") {
+			if mailclient.IsSpamFolder(client, l) {
 				return nil, fmt.Errorf("the -m (move) flag is not allowed when scanning the system spam folder itself (%s)", l)
 			}
 		}
@@ -246,12 +246,28 @@ func clearExplicitInboxEvidence(rep report.Reporter, config *cfg_g.Config, match
 	}
 }
 
+// A blacklist match has a dedicated destination. Moving it twice fails
+// when the first move changes the ID and double counts it on other servers.
+func withoutBlacklisted(ids, blacklist []email.ID) []email.ID {
+	blocked := make(map[email.ID]bool, len(blacklist))
+	for _, id := range blacklist {
+		blocked[id] = true
+	}
+	var result []email.ID
+	for _, id := range ids {
+		if !blocked[id] {
+			result = append(result, id)
+		}
+	}
+	return result
+}
+
 func reportAndMoveSpam(rep report.Reporter, client Client, config *cfg_g.Config, spamIDs []email.ID, matchedLabel label.Folder, isMoveSpam bool) (int, error) {
 	if !isMoveSpam || len(spamIDs) == 0 {
 		return 0, nil
 	}
 	if config.ReadOnly {
-		rep.Printf("[DRY-RUN] Would move %d message(s) to %s\n", len(spamIDs), config.SpamFolder)
+		rep.Printf("[DRY-RUN] Would move %d message(s) to the spam folder\n", len(spamIDs))
 		return 0, nil
 	}
 	if config.Verbose {
@@ -282,8 +298,8 @@ func moveBlacklistedEmails(rep report.Reporter, client Client, config *cfg_g.Con
 	return len(blacklistedIDs), nil
 }
 
-func printScanFolderAdvisories(rep report.Reporter, config *cfg_g.Config, matchedLabel label.Folder, downloadedIDs, spamIDs, blacklistedIDs []email.ID, isMoveSpam bool) {
-	isSpamFolder := strings.EqualFold(matchedLabel.String(), config.SpamFolder) || strings.EqualFold(matchedLabel.String(), "spam") || strings.EqualFold(matchedLabel.String(), "[gmail]/spam")
+func printScanFolderAdvisories(rep report.Reporter, client Client, config *cfg_g.Config, matchedLabel label.Folder, downloadedIDs, spamIDs, blacklistedIDs []email.ID, isMoveSpam bool) {
+	isSpamFolder := mailclient.IsSpamFolder(client, matchedLabel.String())
 	if !isMoveSpam && len(spamIDs) > 0 && !isSpamFolder {
 		rep.Infof("Run the scan with the -m flag to report and move these messages as spam.\n")
 	}
@@ -357,7 +373,11 @@ func scanSingleLabel(out io.Writer, opts Options, rep report.Reporter, client Cl
 	folderReport.Ham = len(downloadedIDs) - len(spamIDs)
 	folderReport.Messages = buildMessageReports(config, opts.JSON, downloadedIDs, spamIDs, blacklistedIDs, scanResults)
 
-	movedSpamCount, err := reportAndMoveSpam(rep, client, config, spamIDs, matchedLabel, opts.MoveSpam)
+	toSpam := spamIDs
+	if config.SpamLearn != "" && len(blacklistedIDs) > 0 {
+		toSpam = withoutBlacklisted(spamIDs, blacklistedIDs)
+	}
+	movedSpamCount, err := reportAndMoveSpam(rep, client, config, toSpam, matchedLabel, opts.MoveSpam)
 	if err != nil {
 		return movedCount, folderReport, err
 	}
@@ -374,7 +394,7 @@ func scanSingleLabel(out io.Writer, opts Options, rep report.Reporter, client Cl
 		folderTitle := fmt.Sprintf("Folder: %s:%s (scan).", config.GetSelectedAccountDisplayName(), matchedLabel)
 		ui.FormatFolderSummary(out, folderTitle, "", downloadedIDs, spamIDs, scanResults, config, cacheDirName, rulesMoved, totalBeforePattern, authored)
 	}
-	printScanFolderAdvisories(rep, config, matchedLabel, downloadedIDs, spamIDs, blacklistedIDs, opts.MoveSpam)
+	printScanFolderAdvisories(rep, client, config, matchedLabel, downloadedIDs, spamIDs, blacklistedIDs, opts.MoveSpam)
 	return movedCount, folderReport, nil
 }
 

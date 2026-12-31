@@ -1,6 +1,7 @@
 package mailops
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -44,7 +45,9 @@ const (
 
 // ForEachAccount resolves a label reference -- `%[account:]label` -- and
 // iterates over the accounts it names; `%all:` names every one, and a
-// reference that names none covers unnamed.
+// reference that names none covers unnamed. An account that fails does not
+// keep the others from their turn: its error, with its name, is returned
+// after them. fn's true, without an error, ends the walk.
 func ForEachAccount(config *cfg_g.Config, labelSpec string, unnamed Span, fn AccountJob) error {
 	spec, err := cfg_g.ParseLabelRef(labelSpec)
 	if err != nil {
@@ -83,12 +86,19 @@ func ForEachAccount(config *cfg_g.Config, labelSpec string, unnamed Span, fn Acc
 		accounts = config.Accounts
 	}
 
+	var errs []error
 	for _, acc := range accounts {
-		if stop, err := fn(acc, spec.Label); stop || err != nil {
+		stop, err := fn(acc, spec.Label)
+		switch {
+		case err != nil && len(accounts) > 1:
+			errs = append(errs, fmt.Errorf("%s: %w", acc.Name, err))
+		case err != nil:
 			return err
+		case stop:
+			return errors.Join(errs...)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // GetClientForSelected returns a MailClient for the currently selected account (or the default account).

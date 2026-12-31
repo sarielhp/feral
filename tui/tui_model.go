@@ -3,6 +3,8 @@ package tui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/folderindex"
@@ -18,7 +20,6 @@ import (
 	"github.com/sarielhp/feral/spam"
 	"log/slog"
 	"net/mail"
-	"sort"
 	"strings"
 	"time"
 
@@ -109,15 +110,8 @@ func (m *tuiModel) accountRefusesChanges(name string) bool {
 // records written for it. A message with no known account falls back to
 // the active account's answer, folder locks included.
 func (m *tuiModel) messageRefusesChanges(id email.ID) bool {
-	for i := range m.emails {
-		if m.emails[i].ID == id && m.emails[i].Account != "" {
-			return m.accountRefusesChanges(m.emails[i].Account)
-		}
-	}
-	for i := range m.rawEmails {
-		if m.rawEmails[i].ID == id && m.rawEmails[i].Account != "" {
-			return m.accountRefusesChanges(m.rawEmails[i].Account)
-		}
+	if row := m.findEmailByID(id); row != nil && row.Account != "" {
+		return m.accountRefusesChanges(row.Account)
 	}
 	return m.isReadOnly()
 }
@@ -139,33 +133,51 @@ func (m *tuiModel) Init() tea.Cmd {
 		cmds = append(cmds, m.loadEmailsCmd(m.currentF))
 	} else {
 		m.showLoad = "Downloading..."
-		client := m.client
-		cmds = append(cmds, func() tea.Msg {
-			if client == nil {
-				return nil
-			}
-			items, err := client.GetLabelItems()
-			if err != nil {
-				return errMsg{err: err}
-			}
-			return foldersLoadedMsg{folders: items}
-		})
+		cmds = append(cmds, m.bgFetchFoldersCmd())
 	}
 	return tea.Batch(cmds...)
 }
 
-func (m *tuiModel) bgFetchFoldersCmd() tea.Cmd {
-	client := m.client
-	return func() tea.Msg {
-		if client == nil {
-			return nil
-		}
-		items, err := client.GetLabelItems()
-		if err != nil {
-			return errMsg{err: err}
-		}
-		return foldersLoadedMsg{folders: items}
+// refreshFoldersCmd asks the account for its folder list after a change that
+// may affect the tree (a move, delete, spam, archive, snooze, undo, or R).
+// At most one fetch is in flight; another request made meanwhile is coalesced
+// into one pending fetch started when the current one lands. This keeps a
+// folder fetch -- a request per label on Gmail -- off the read/flag paths and
+// bounded under a burst of actions.
+func (m *tuiModel) refreshFoldersCmd() tea.Cmd {
+	if m.client == nil {
+		return nil
 	}
+	if m.foldersFetching {
+		m.foldersFetchPending = true
+		return nil
+	}
+	m.foldersFetching = true
+	m.foldersFetchPending = false
+	m.foldersFetchGen++
+	client := m.client
+	gen := m.foldersFetchGen
+	return func() tea.Msg {
+		items, err := client.GetLabelItems()
+		return foldersLoadedMsg{folders: items, err: err, client: client, gen: gen}
+	}
+}
+
+func (m *tuiModel) bgFetchFoldersCmd() tea.Cmd {
+	return m.refreshFoldersCmd()
+}
+
+// withFolderRefresh combines cmd with a folder-list refresh request, so a
+// done handler returns both its own follow-up and the coalesced refresh.
+func (m *tuiModel) withFolderRefresh(cmd tea.Cmd) tea.Cmd {
+	fetch := m.refreshFoldersCmd()
+	if fetch == nil {
+		return cmd
+	}
+	if cmd == nil {
+		return fetch
+	}
+	return tea.Batch(cmd, fetch)
 }
 
 func (m *tuiModel) loadEmailsCmd(folder string) tea.Cmd {
@@ -241,9 +253,7 @@ func (m *tuiModel) loadEmailsWithSilentOption(folder string, silentErr bool) tea
 			}
 			msgs = append(msgs, *em)
 		}
-		sort.Slice(msgs, func(i, j int) bool {
-			return msgs[i].EmailDate.Before(msgs[j].EmailDate)
-		})
+		sortEmailsByDateThenID(msgs)
 		return emailsLoadedMsg{
 			client:      client,
 			folder:      folder,
@@ -296,13 +306,16 @@ func (m *tuiModel) handleTimeTick() (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// bgClassifyCmd scores ids on the account on screen now, whichever is on
+// screen when the command runs.
 func (m *tuiModel) bgClassifyCmd(ids []email.ID) tea.Cmd {
+	if len(ids) == 0 || m.client == nil {
+		return func() tea.Msg { return classifyDoneMsg{} }
+	}
+	config, rep := m.client.Config(), report.Or(m.rep)
 	return func() tea.Msg {
-		if len(ids) == 0 {
-			return classifyDoneMsg{}
-		}
 		slog.Info("Background classification starting", slog.Int("count", len(ids)))
-		_, _, _, err := scan.Emails(report.Or(m.rep), ids, m.client.Config(), "")
+		_, _, _, err := scan.Emails(rep, ids, config, "")
 		if err != nil {
 			slog.Error("Background classification failed", slog.Any("error", err))
 		} else {
@@ -317,18 +330,22 @@ func (m *tuiModel) bgClassifyCmd(ids []email.ID) tea.Cmd {
 func (m *tuiModel) loadDetailCmd(id email.ID) tea.Cmd {
 	// A message-view filter was typed for the message being replaced.
 	m.endDetailFilter()
+	m.openID, m.detailID, m.openGone, m.openAccount = id, "", "", ""
+	owner := m.ownerKey(id)
+	m.openAccount, _ = splitScope(owner)
+	m.attachments = nil
 	plan := m.planAction([]email.ID{id}, m.currentF)
 	return func() tea.Msg {
 		client, err := m.targetClient(plan, id)
 		if err != nil {
-			return detailMsg{id: id, headers: "(Unavailable)", body: "(Could not resolve this message's account: " + err.Error() + ")"}
+			return detailMsg{id: id, owner: owner, headers: "(Unavailable)", body: "(Could not resolve this message's account: " + err.Error() + ")"}
 		}
 		data, err := client.GetRawMessage(id)
 		if err != nil {
-			return detailMsg{id: id, headers: "(Unavailable)", body: "(Could not retrieve this message: " + err.Error() + ")"}
+			return detailMsg{id: id, owner: owner, headers: "(Unavailable)", body: "(Could not retrieve this message: " + err.Error() + ")"}
 		}
 		if _, err = mail.ReadMessage(bytes.NewReader(data)); err != nil {
-			return detailMsg{id: id, headers: "(Parse error)", body: err.Error()}
+			return detailMsg{id: id, owner: owner, headers: "(Parse error)", body: err.Error()}
 		}
 
 		// PGP runs before the body is read: for an encrypted message there is
@@ -339,7 +356,7 @@ func (m *tuiModel) loadDetailCmd(id email.ID) tea.Cmd {
 		atts, _ := email.ExtractAttachments(processed.Raw)
 		// The detail renderer wraps at the current viewport width after
 		// compacting links; prewrapping here can damage URLs and spacing.
-		return detailMsg{id: id, fields: email.HeaderFields(data), body: detailBody(processed), attachments: atts, crypto: processed.Status}
+		return detailMsg{id: id, owner: owner, original: sha256.Sum256(data), fields: email.HeaderFields(data), body: detailBody(processed), attachments: atts, crypto: processed.Status}
 	}
 }
 
@@ -367,14 +384,14 @@ func (m *tuiModel) cmdArchive(id email.ID, plan actionPlan) tea.Cmd {
 	return func() tea.Msg {
 		client, realSrc, err := m.target(plan, id)
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		if mailclient.Refuses(client) {
-			return errMsg{id: id, err: readOnlyWould("archive", 1, "")}
+			return errMsg{id: plan.key(id), err: readOnlyWould("archive", 1, "")}
 		}
 		tgt, err := m.bk.folders().ResolveArchiveTarget(client)
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		// The index and the stale classification are reconciled by
 		// CheckingMailClient, which wraps this client and owns that job for
@@ -383,10 +400,10 @@ func (m *tuiModel) cmdArchive(id email.ID, plan actionPlan) tea.Cmd {
 		// was only simulated, and this copy did not -- so the cache recorded a
 		// move the server never made.
 		if err := client.MoveEmail([]email.ID{id}, label.FromServer(realSrc), tgt); err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		undo := newUndoBatch(client, tgt, label.FromServer(realSrc), []email.ID{id})
-		return archiveDoneMsg{id: id, undo: &undo}
+		return archiveDoneMsg{id: plan.key(id), undo: &undo}
 	}
 }
 
@@ -400,29 +417,36 @@ func (m *tuiModel) cmdSpam(id email.ID, plan actionPlan) tea.Cmd {
 	return func() tea.Msg {
 		client, err := m.targetClient(plan, id)
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		if mailclient.Refuses(client) {
-			return errMsg{id: id, err: readOnlyWould("mark as spam", 1, "")}
+			return errMsg{id: plan.key(id), err: readOnlyWould("mark as spam", 1, "")}
 		}
 		_, source, srcErr := m.target(plan, id)
 		cfg := client.Config()
 		// Existence is all this needs; reading the body to find out wasted the
 		// read.
-		if ok, existsErr := msg.Exists(cfg.AccountCache, id); existsErr != nil || !ok {
-			return spamDoneMsg{id: id}
+		// A message missing from the cache is a failure, as the bulk path
+		// (moveAllSpam) has it: reporting it done used to drop the row as
+		// if it had been marked, when nothing had moved.
+		ok, existsErr := msg.Exists(cfg.AccountCache, id)
+		if existsErr != nil {
+			return errMsg{id: plan.key(id), err: existsErr}
+		}
+		if !ok {
+			return errMsg{id: plan.key(id), err: fmt.Errorf("message %s is not in the local cache", id)}
 		}
 		_, from, findErr := cache.FindCachedEmailByID(cfg.AccountCache, string(id))
 		prior := priorOverrides(cfg.AccountCache, []email.ID{id})
 		trained, err := spam.MarkByIDTrained(report.Or(m.rep), client, cfg, string(id))
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		dest, destErr := m.bk.folders().ResolveSpamTarget(client)
-		if cfg.ReadOnly || isSpamFolderName(cfg, from) {
+		if cfg.ReadOnly || mailclient.IsSpamFolder(client, from) {
 			// Nothing moved: a read-only mark rates nothing, and a message
 			// already in the spam folder is learned, not moved.
-			return spamDoneMsg{id: id}
+			return spamDoneMsg{id: plan.key(id)}
 		}
 		if findErr != nil || srcErr != nil || destErr != nil {
 			// The mark moved it, but nothing says where it went or came
@@ -439,20 +463,18 @@ func (m *tuiModel) cmdSpam(id email.ID, plan actionPlan) tea.Cmd {
 			undo.overrides = prior
 			undo.training = map[email.ID]spam.Training{id: trained}
 			undo.blocked = "where the spam mark filed the message is unknown: " + why.Error()
-			return spamDoneMsg{id: id, undo: &undo}
+			return spamDoneMsg{id: plan.key(id), undo: &undo}
 		}
 		undo := newUndoBatch(client, dest, label.FromServer(source), []email.ID{id})
 		undo.overrides = prior
 		undo.training = map[email.ID]spam.Training{id: trained}
-		return spamDoneMsg{id: id, undo: &undo}
+		return spamDoneMsg{id: plan.key(id), undo: &undo}
 	}
 }
 
-// isSpamFolderName reports whether folder is the account's spam folder, as
-// spam.MarkByID decides it: a message already there is learned, not moved.
-func isSpamFolderName(cfg *cfg_g.Config, folder string) bool {
-	return (cfg.SpamFolder != "" && strings.EqualFold(folder, cfg.SpamFolder)) || strings.EqualFold(folder, "spam")
-}
+// unspamMinDuration keeps the unspam indicator visible briefly during interactive
+// use; TestMain sets it to 0 so tests do not sleep a second per unspam.
+var unspamMinDuration = time.Second
 
 // cmdUnspam unspams through the account that holds the message, as cmdSpam
 // resolves it: in a unified inbox the active client does not hold the id.
@@ -460,21 +482,25 @@ func (m *tuiModel) cmdUnspam(id email.ID, plan actionPlan) tea.Cmd {
 	return func() tea.Msg {
 		client, err := m.targetClient(plan, id)
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		if mailclient.Refuses(client) {
-			return errMsg{id: id, err: readOnlyWould("unspam", 1, "")}
+			return errMsg{id: plan.key(id), err: readOnlyWould("unspam", 1, "")}
 		}
 		startTime := time.Now()
-		err = spam.UnspamByID(report.Or(m.rep), client, client.Config(), string(id))
+		// Quiet keeps the CLI's step-by-step lines, which name the raw ID,
+		// off the status line; handleUnspamDone reports the outcome.
+		cfg := *client.Config()
+		cfg.Quiet = true
+		err = spam.UnspamByID(report.Or(m.rep), client, &cfg, string(id))
 		elapsed := time.Since(startTime)
-		if elapsed < time.Second {
-			time.Sleep(time.Second - elapsed)
+		if elapsed < unspamMinDuration {
+			time.Sleep(unspamMinDuration - elapsed)
 		}
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
-		return unspamDoneMsg{id: id}
+		return unspamDoneMsg{id: plan.key(id)}
 	}
 }
 
@@ -483,32 +509,46 @@ func (m *tuiModel) cmdDelete(id email.ID, plan actionPlan) tea.Cmd {
 	return func() tea.Msg {
 		client, realSrc, err := m.target(plan, id)
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		if mailclient.Refuses(client) {
-			return errMsg{id: id, err: readOnlyWould("delete", 1, "")}
+			return errMsg{id: plan.key(id), err: readOnlyWould("delete", 1, "")}
 		}
 		cfg := client.Config()
 		cd := cfg.AccountCache
 		prior := priorOverrides(cd, []email.ID{id})
 		tgt, err := m.bk.folders().ResolveTrashTarget(client)
 		if err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		// As in cmdArchive, the index is CheckingMailClient's job.
 		if err := client.MoveEmail([]email.ID{id}, label.FromServer(realSrc), tgt); err != nil {
-			return errMsg{id: id, err: err}
+			return errMsg{id: plan.key(id), err: err}
 		}
 		// The cached body goes only when the server accepted the move; dropping
 		// it after a refusal would hide a message that is still in the folder.
 		_ = msg.Delete(cd, id)
 		undo := newUndoBatch(client, tgt, label.FromServer(realSrc), []email.ID{id})
 		undo.overrides = prior
-		return deleteDoneMsg{id: id, undo: &undo}
+		return deleteDoneMsg{id: plan.key(id), undo: &undo}
 	}
 }
 
+// clearFolderRows empties the list before another folder's cache loads, so a
+// folder with no cached index shows no rows from the folder left and the
+// download notice can take over the empty list.
+func (m *tuiModel) clearFolderRows() {
+	m.rawEmails = nil
+	m.emails = nil
+	m.eIdx = 0
+	m.selectedID = ""
+	m.rowsBeforeFilter = 0
+	m.indexStart = 0
+	m.folderJustChanged = true
+}
+
 func (m *tuiModel) loadCachedEmailsForFolder(folder string) {
+	m.restoreSortOnLeavingConversation(folder)
 	if isUnifiedInbox(folder) {
 		m.loadUnifiedCachedEmails()
 		return
@@ -556,6 +596,8 @@ func (m *tuiModel) loadCachedEmailsForFolder(folder string) {
 	prevSelectedID := m.selectedID
 	prevFolder := m.currentF
 
+	wasListed := m.listsMessage(m.openID)
+	defer func() { m.noteOpenAfterReload(wasListed && prevFolder == folder) }()
 	m.rawEmails = cachedEmails
 	if prevFolder != folder {
 		m.resetDetachedState()
@@ -630,7 +672,7 @@ func (m *tuiModel) removeEmailsByID(ids []email.ID) {
 	}
 	drop := make(map[email.ID]bool, len(ids))
 	for _, id := range ids {
-		drop[id] = true
+		drop[m.scopedSelection(id)] = true
 	}
 	m.rawEmails = withoutEmails(m.rawEmails, drop)
 	if m.savedRawEmails != nil {
@@ -652,7 +694,7 @@ func (m *tuiModel) removeEmailsByID(ids []email.ID) {
 func withoutEmails(rows []email.Email, drop map[email.ID]bool) []email.Email {
 	kept := make([]email.Email, 0, len(rows))
 	for _, e := range rows {
-		if !drop[e.ID] {
+		if !drop[e.ID] && !drop[scopedID(e.Account, e.ID)] {
 			kept = append(kept, e)
 		}
 	}
@@ -702,11 +744,11 @@ func (m *tuiModel) loadAllCachedEmails() {
 		}
 	}
 
-	sort.Slice(allEmails, func(i, j int) bool {
-		return allEmails[i].EmailDate.Before(allEmails[j].EmailDate)
-	})
+	sortEmailsByDateThenID(allEmails)
 
 	m.savedRawEmails = m.rawEmails
 	m.savedCurrentF = m.currentF
+	m.savedExpandedThreads = m.expandedThreads
+	m.expandedThreads = make(map[threadKey]bool)
 	m.rawEmails = allEmails
 }

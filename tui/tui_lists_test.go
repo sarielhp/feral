@@ -155,7 +155,7 @@ func TestReplyToListRefused(t *testing.T) {
 			m, _, work := unifiedFixture()
 			work.RawMessages = map[email.ID][]byte{"w1": []byte(tc.raw)}
 			work.Cfg.AccountCache = cachedir.At(t.TempDir())
-			got, ok := m.replyCmd("w1", replyToList)().(errMsg)
+			got, ok := deliverOriginal(t, m, m.replyCmd("w1", replyToList))().(errMsg)
 			if !ok {
 				t.Fatalf("G on %s did not refuse", name)
 			}
@@ -228,10 +228,14 @@ func TestMuteKeyReadOnlyAndDryRun(t *testing.T) {
 	m := muteModel(t)
 	m.cfg.ReadOnly = true
 	m.Update(runeKey("M"))
-	if !m.showError || m.err == nil || !strings.Contains(m.err.Error(), "Read-Only") {
-		t.Errorf("M under --read-only: err %v", m.err)
+	if m.showError || m.err != nil || !strings.Contains(m.notice, "Simulated: would mute") {
+		t.Errorf("M under --read-only: notice %q, err %v; want the simulated notice", m.notice, m.err)
 	}
-	m.showError, m.err = false, nil
+	screen := screenText(m)
+	if !strings.Contains(screen, "Simulated: would mute") || strings.Contains(screen, "Press R to retry") {
+		t.Errorf("M under --read-only view:\n%s", screen)
+	}
+	m.showError, m.err, m.notice = false, nil, ""
 	m.cfg.ReadOnly, m.cfg.DryRun = false, true
 	m.Update(runeKey("M"))
 	if !strings.Contains(m.saveStatus, "dry-run") {

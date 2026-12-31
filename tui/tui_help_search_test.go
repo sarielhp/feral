@@ -143,10 +143,10 @@ func TestHelp_ReopenedHelpHasNoSearch(t *testing.T) {
 // A search never pushes the overlay past the screen.
 func TestHelp_SearchNeverExceedsTheScreen(t *testing.T) {
 	t.Parallel()
+	m := helpModel(t)
 	for height := 6; height <= 45; height += 3 {
 		for width := 40; width <= 120; width += 40 {
 			for _, section := range []int{-1, 0} {
-				m := helpModel(t)
 				m.width, m.height = width, height
 				m.showHelp = true
 				m.helpSection = section

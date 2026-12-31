@@ -120,6 +120,19 @@ func renderHTMLWithFallback(htmlContent string) string {
 	return htmlContent
 }
 
+// isAttachedFile reports whether a part is a file the sender attached, which
+// the message lists by name, rather than text of the message. A text file used
+// to be read as part of the body, and in a message whose body is HTML alone it
+// replaced it. A part with no name stays text: nothing else would show it.
+func isAttachedFile(header mail.Header) bool {
+	disposition, _, err := parseMediaType(header.Get("Content-Disposition"))
+	if err != nil || disposition != "attachment" {
+		return false
+	}
+	mediaType, params, _ := parseMediaType(header.Get("Content-Type"))
+	return resolveAttachmentFilename(header, mediaType, params) != ""
+}
+
 func appendPartContentDepth(part *multipart.Part, plainParts, htmlParts []string, depth int) ([]string, []string, error) {
 	if depth > maxMIMEDepth {
 		return plainParts, htmlParts, fmt.Errorf("mime parsing exceeded maximum nesting depth of %d", maxMIMEDepth)
@@ -137,6 +150,9 @@ func appendPartContentDepth(part *multipart.Part, plainParts, htmlParts []string
 		}
 		plainParts = append(plainParts, nestedPlain...)
 		htmlParts = append(htmlParts, nestedHTML...)
+		return plainParts, htmlParts, nil
+	}
+	if isAttachedFile(mail.Header(part.Header)) {
 		return plainParts, htmlParts, nil
 	}
 	partEncoding := part.Header.Get("Content-Transfer-Encoding")

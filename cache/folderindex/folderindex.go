@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/meta"
 	"github.com/sarielhp/feral/email"
 	"log/slog"
 	"os"
@@ -15,12 +16,32 @@ import (
 	"github.com/sarielhp/feral/cfg_g"
 )
 
+// A JMAP server can host both Foo and foo. Never reuse a folded v1
+// index, whose contents could belong to either folder. Server listings
+// rebuild these derived files on demand. Virtual views keep their keys.
+const exactPrefix = "~j~"
+
+func exactIndexes(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	m, ok, err := meta.Read(cachedir.At(dir))
+	return err == nil && ok && m.IDScheme == meta.SchemeJMAP && m.Version >= 2
+}
+
+func diskKey(dir, folder string) string {
+	if !strings.HasPrefix(folder, "virtual/") && exactIndexes(dir) {
+		return exactPrefix + cachedir.SanitizeExact(folder)
+	}
+	return Key(folder)
+}
+
 func idsPath(downloadDir, folder string) string {
-	return filepath.Join(downloadDir, "indexes", cfg_g.SanitizeLabelForCache(folder)+".json")
+	return filepath.Join(downloadDir, "indexes", diskKey(downloadDir, folder)+".json")
 }
 
 func deltasPath(downloadDir, folder string) string {
-	return filepath.Join(downloadDir, "indexes", cfg_g.SanitizeLabelForCache(folder)+".deltas.jsonl")
+	return filepath.Join(downloadDir, "indexes", diskKey(downloadDir, folder)+".deltas.jsonl")
 }
 
 func readDeltas(path string) ([]email.ID, error) {
@@ -55,6 +76,14 @@ func IDs(account cachedir.Account, folder string) ([]email.ID, error) {
 	defer guard(downloadDir)()
 	return readIDsLocked(downloadDir, folder)
 }
+
+// Key is a folder's cache index key: lower-cased and escaped the way the
+// index files are named. Two spellings of one folder have one key.
+func Key(folder string) string { return cfg_g.SanitizeLabelForCache(folder) }
+
+// SameFolder reports whether a and b name one folder, as the index keys
+// them ("INBOX" and "Inbox" are one).
+func SameFolder(a, b string) bool { return Key(a) == Key(b) }
 
 func readIDsLocked(downloadDir, folder string) ([]email.ID, error) {
 	p := idsPath(downloadDir, folder)
@@ -212,7 +241,7 @@ func RemoveBatch(account cachedir.Account, folder string, msgIDs []email.ID) err
 // same file -- and they vanished from the index.
 func MoveBatch(account cachedir.Account, msgIDs []email.ID, fromFolder, toFolder string) error {
 	downloadDir := account.Path()
-	sameIndex := cfg_g.SanitizeLabelForCache(fromFolder) == cfg_g.SanitizeLabelForCache(toFolder)
+	sameIndex := diskKey(downloadDir, fromFolder) == diskKey(downloadDir, toFolder)
 	if downloadDir == "" || sameIndex || len(msgIDs) == 0 {
 		return nil
 	}
@@ -411,7 +440,7 @@ func Forget(account cachedir.Account, folder string) error {
 		}
 		return err
 	}
-	base := cfg_g.SanitizeLabelForCache(folder)
+	base := diskKey(downloadDir, folder)
 	var firstErr error
 	remove := func(name string) {
 		if rmErr := os.Remove(filepath.Join(idxDir, name)); rmErr != nil && !os.IsNotExist(rmErr) && firstErr == nil {
@@ -514,6 +543,14 @@ func ServerName(folders []string, key string) string {
 	if key == "" {
 		return ""
 	}
+	if strings.HasPrefix(key, exactPrefix) {
+		return decodeIndexKey(strings.TrimPrefix(key, exactPrefix))
+	}
+	for _, f := range folders {
+		if f == key {
+			return f
+		}
+	}
 	for _, f := range folders {
 		if cfg_g.SanitizeLabelForCache(f) == key || strings.EqualFold(f, key) {
 			return f
@@ -562,12 +599,16 @@ func FindKeyForID(account cachedir.Account, targetID email.ID) string {
 	if err != nil {
 		return ""
 	}
+	exact := exactIndexes(downloadDir)
 	seenKeys := make(map[string]bool)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		key := strings.TrimSuffix(strings.TrimSuffix(e.Name(), ".deltas.jsonl"), ".json")
+		if strings.HasPrefix(key, exactPrefix) != exact {
+			continue
+		}
 		if key == e.Name() || seenKeys[key] || strings.HasPrefix(key, "virtual~2f~") {
 			continue
 		}
@@ -626,6 +667,7 @@ func Folders(account cachedir.Account) ([]string, error) {
 		}
 		return nil, err
 	}
+	exact := exactIndexes(downloadDir)
 	var folders []string
 	seen := make(map[string]bool)
 	for _, e := range entries {
@@ -633,11 +675,14 @@ func Folders(account cachedir.Account) ([]string, error) {
 			continue
 		}
 		key, ok := indexKey(e.Name())
+		if strings.HasPrefix(key, exactPrefix) != exact {
+			continue
+		}
 		if !ok || key == "" || seen[key] || strings.HasPrefix(key, "virtual~2f~") {
 			continue
 		}
 		seen[key] = true
-		folders = append(folders, decodeIndexKey(key))
+		folders = append(folders, decodeIndexKey(strings.TrimPrefix(key, exactPrefix)))
 	}
 	return folders, nil
 }

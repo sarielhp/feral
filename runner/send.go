@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cache"
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/meta"
@@ -76,6 +77,10 @@ func (s SendService) Send(config *cfg_g.Config, opts cli.SendOptions) error {
 	ccRecipients := expandRecipients(config, opts.Cc)
 	bccRecipients := expandRecipients(config, opts.Bcc)
 
+	if err = checkRecipients(toRecipients, ccRecipients, bccRecipients); err != nil {
+		return err
+	}
+
 	attachments, err := loadAttachments(opts.Attachments)
 	if err != nil {
 		return err
@@ -122,7 +127,7 @@ func (s SendService) Send(config *cfg_g.Config, opts cli.SendOptions) error {
 
 	s.rep().Infof("Sending email via %s (%s)...", acc.Name, acc.Username)
 	if err := client.SendEmail(rawBytes); err != nil {
-		s.spoolOffline(outbox.Dir(cacheRoot), outbox.Entry{Account: acc.Name, To: toRecipients, Subject: opts.Subject}, rawBytes, err)
+		s.spoolOffline(outbox.Dir(cacheRoot), outbox.Entry{Account: acc.Name, Sender: outbox.SenderFor(*acc), To: toRecipients, Subject: opts.Subject}, rawBytes, err)
 		return fmt.Errorf("failed to send email via %s: %w", acc.Name, err)
 	}
 
@@ -245,6 +250,20 @@ func expandRecipients(config *cfg_g.Config, raw []string) []string {
 	return expanded
 }
 
+// checkRecipients refuses a recipient that is no address: a name no contact
+// answers to went to the server as typed, which refused it in its own words, or
+// took it and bounced it -- and one queued failed only when it was due.
+func checkRecipients(lists ...[]string) error {
+	for _, list := range lists {
+		for _, r := range list {
+			if _, err := email.ParseAddress(r); err != nil {
+				return fmt.Errorf("%w: %q is not an address, and no unique contact has that name or alias", app.ErrUsage, r)
+			}
+		}
+	}
+	return nil
+}
+
 // resolveSingleRecipient is the addresses item stands for: a contact's name
 // or alias becomes "Name <addr>", a group alias every one of its members,
 // and anything else stays as typed.
@@ -252,37 +271,37 @@ func resolveSingleRecipient(book *contacts.Book, item string) []string {
 	if strings.Contains(item, "@") || book == nil {
 		return []string{item}
 	}
-	for _, c := range book.Contacts {
-		if matched, ok := matchContactRecipient(c, item); ok {
-			return matched
+	// An explicit alias outranks a display name. Leave an ambiguous name
+	// unresolved so checkRecipients refuses it before queueing or sending.
+	var alias, name *contacts.Contact
+	var ambiguous bool
+	for i := range book.Contacts {
+		c := &book.Contacts[i]
+		if c.PrimaryEmail() == "" {
+			continue
+		}
+		if slices.ContainsFunc(c.AllAliases(), func(a string) bool { return strings.EqualFold(a, item) }) {
+			if alias != nil {
+				return []string{item}
+			}
+			alias = c
+		}
+		if strings.EqualFold(c.Name, item) {
+			ambiguous = name != nil
+			name = c
 		}
 	}
-	return []string{item}
-}
-
-func matchContactRecipient(c contacts.Contact, item string) ([]string, bool) {
-	if c.PrimaryEmail() == "" || !namesContact(c, item) {
-		return nil, false
+	c := alias
+	if c == nil && !ambiguous {
+		c = name
 	}
-	// A group's name ("Group: 273ta") is a label, not a person: its members
-	// go out under their own addresses.
+	if c == nil {
+		return []string{item}
+	}
 	if c.IsGroup() {
-		return slices.Clone(c.Emails), true
+		return slices.Clone(c.Emails)
 	}
-	return []string{formatRecipient(c.Name, c.PrimaryEmail())}, true
-}
-
-// namesContact reports whether item is c's name or one of its aliases.
-func namesContact(c contacts.Contact, item string) bool {
-	if strings.EqualFold(c.Name, item) {
-		return true
-	}
-	for _, nick := range c.AllAliases() {
-		if strings.EqualFold(nick, item) {
-			return true
-		}
-	}
-	return false
+	return []string{formatRecipient(c.Name, c.PrimaryEmail())}
 }
 
 func formatRecipient(name, addr string) string {
@@ -344,7 +363,7 @@ func (s SendService) sendRaw(config *cfg_g.Config, opts cli.SendOptions) error {
 
 	s.rep().Infof("Sending raw email via %s (%s)...", acc.Name, acc.Username)
 	if err := client.SendEmail(opts.RawBytes); err != nil {
-		s.spoolOffline(outbox.Dir(cacheRoot), outbox.Entry{Account: acc.Name, To: []string{to}, Subject: subj}, opts.RawBytes, err)
+		s.spoolOffline(outbox.Dir(cacheRoot), outbox.Entry{Account: acc.Name, Sender: outbox.SenderFor(*acc), To: []string{to}, Subject: subj}, opts.RawBytes, err)
 		return fmt.Errorf("failed to send raw email via %s: %w", acc.Name, err)
 	}
 
@@ -503,6 +522,11 @@ func (s SendService) replyHeadless(config *cfg_g.Config, plan replyPlan) error {
 	expandedTo := expandRecipients(config, []string{plan.Details.To})
 	expandedCc := expandRecipients(config, plan.Cc)
 	expandedBcc := expandRecipients(config, plan.Opts.Bcc)
+	// Only what was typed: the message being answered may name a group of no
+	// one to reply to, and that does not stop a reply to the rest.
+	if err = checkRecipients(expandRecipients(config, plan.Opts.Cc), expandedBcc); err != nil {
+		return err
+	}
 
 	comp := &email.ComposeMessage{
 		From:        from,
@@ -678,6 +702,7 @@ func (s SendService) enqueue(config *cfg_g.Config, acc cfg_acc.AccountConfig, en
 	if config != nil {
 		cacheRoot = config.CacheRoot
 	}
+	entry.Sender = outbox.SenderFor(acc)
 	queued, err := outbox.EnqueueEntry(outbox.Dir(cacheRoot), entry, raw)
 	if err != nil {
 		return fmt.Errorf("queueing email to outbox: %w", err)

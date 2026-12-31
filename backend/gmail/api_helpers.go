@@ -5,12 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
+
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/report"
@@ -32,7 +31,7 @@ func IsInsufficientScopeError(err error) bool {
 	var gErr *googleapi.Error
 	if errors.As(err, &gErr) {
 		for _, e := range gErr.Errors {
-			if e.Reason == "insufficientPermissions" || e.Reason == "forbidden" {
+			if e.Reason == "insufficientPermissions" {
 				return true
 			}
 		}
@@ -40,24 +39,10 @@ func IsInsufficientScopeError(err error) bool {
 	return false
 }
 
-// HandleScopeError deletes the cached token when err is an insufficient-scope
-// error and returns a formatted error; any other error is returned unchanged.
-func HandleScopeError(rep report.Reporter, config *Config, err error) error {
+// HandleScopeError preserves credentials. Only an explicit login replaces them.
+func HandleScopeError(_ report.Reporter, _ *Config, err error) error {
 	if IsInsufficientScopeError(err) {
-		configDir := config.ConfigDir
-		if configDir == "" {
-			configDir, _ = cfg_g.UserConfigDir()
-		}
-		if configDir != "" {
-			tokenPath := GetTokenPath(config)
-			_ = os.Remove(tokenPath)
-			rep.Printf("\n%s Error: Insufficient authentication scopes to manage Gmail filters.\n", app.PrefixError)
-			rep.Infof("Deleted outdated token from %s\n", tokenPath)
-			rep.Infof("Please run the command again to re-authenticate with the required settings scopes.\n")
-		} else {
-			rep.Printf("\n%s Error: Insufficient authentication scopes to manage Gmail filters.\n", app.PrefixError)
-		}
-		return fmt.Errorf("insufficient authentication scopes")
+		return fmt.Errorf("insufficient authentication scopes for Gmail filters, run 'feral account login': %w", err)
 	}
 	return err
 }
@@ -73,11 +58,6 @@ func GetTokenPath(config *Config) string {
 	if config.SelectedAccount != "" {
 		names := TokenFileNames(string(config.SelectedAccount))
 		tokenName = names[0]
-		// H4 changed what this filename resolves to for any account name
-		// holding a character outside [A-Za-z0-9_-]; move a token saved
-		// under the old name forward rather than leave it looking missing
-		// and forcing an unnecessary re-authentication.
-		cfg_g.MigrateFileSanitization(filepath.Join(configDir, names[1]), filepath.Join(configDir, tokenName))
 	}
 	return filepath.Join(configDir, tokenName)
 }
@@ -117,6 +97,58 @@ func DecodeGmailRaw(rawStr string) ([]byte, error) {
 	return nil, fmt.Errorf("failed to decode base64 after %d attempts", len(rawStr))
 }
 
+// systemLabelID resolves a spelling of a Gmail system folder -- the API's own
+// label name, or the IMAP path a config or folder index carries -- to the
+// label's ID. It is the one table of those spellings. Gmail lets a client
+// create a user label named "[Gmail]/Spam" or "[Gmail]/Drafts", so a spelling
+// missing here files mail under a look-alike. A plain "Junk" is not in it:
+// Gmail reserves the other plain names but lets a user have that label.
+func systemLabelID(name string) (string, bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	base, isPath := cutGmailPrefix(name)
+	switch base {
+	case "inbox":
+		return "INBOX", true
+	case "spam":
+		return "SPAM", true
+	case "junk":
+		return "SPAM", isPath
+	case "trash", "bin":
+		return "TRASH", true
+	case "draft", "drafts":
+		return "DRAFT", true
+	case "sent", "sent mail":
+		return "SENT", true
+	case "starred":
+		return "STARRED", true
+	case "important":
+		return "IMPORTANT", true
+	}
+	return "", false
+}
+
+// cutGmailPrefix takes the IMAP namespace off a lowercase name, reporting
+// whether it was there.
+func cutGmailPrefix(name string) (string, bool) {
+	for _, prefix := range []string{"[gmail]/", "[google mail]/"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			return rest, true
+		}
+	}
+	return name, false
+}
+
+// refuseGmailNamespace refuses to create a label inside "[Gmail]": that is
+// where IMAP shows the system folders, and a user label there only looks like
+// one. A label already there is still found, renamed and deleted by name.
+func refuseGmailNamespace(name string) error {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if _, isPath := cutGmailPrefix(lower + "/"); !isPath {
+		return nil
+	}
+	return fmt.Errorf("refusing to create the label %q: [Gmail] holds Gmail's own folders, and a label there would only look like one", name)
+}
+
 // resolveLabelIDByName resolves a label name to its corresponding Gmail Label ID.
 func resolveLabelIDByName(srv *gmailapi.Service, config *Config, labelName string) (string, error) {
 	return resolveLabelIDByNameContext(context.Background(), srv, config, labelName)
@@ -124,14 +156,8 @@ func resolveLabelIDByName(srv *gmailapi.Service, config *Config, labelName strin
 
 // resolveLabelIDByNameContext resolves a label name to its corresponding Gmail Label ID respecting ctx.
 func resolveLabelIDByNameContext(ctx context.Context, srv *gmailapi.Service, _ *Config, labelName string) (string, error) {
-	if strings.EqualFold(labelName, "inbox") {
-		return "INBOX", nil
-	}
-	if strings.EqualFold(labelName, "spam") {
-		return "SPAM", nil
-	}
-	if strings.EqualFold(labelName, "trash") {
-		return "TRASH", nil
+	if id, ok := systemLabelID(labelName); ok {
+		return id, nil
 	}
 	labelsRes, err := srv.Users.Labels.List("me").Context(ctx).Do()
 	if err != nil {

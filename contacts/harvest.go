@@ -3,15 +3,19 @@ package contacts
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/mail"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache/cachedir"
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/email"
 
 	"github.com/sarielhp/feral/cache/folderindex"
@@ -53,62 +57,89 @@ func LoadHistory(path string) (*HistoryBook, error) {
 	return loadJSONFile(path, "history", NewHistoryBook)
 }
 
-// SaveHistory atomically writes suggested_contacts.json.
+// SaveHistory replaces suggested_contacts.json whole, as a harvest does, a
+// damaged one included. A change to what is there goes through updateHistory.
 func SaveHistory(path string, hb *HistoryBook) error {
+	return withHistoryLock(path, func() error { return writeHistory(path, hb) })
+}
+
+// updateHistory applies change to the history under its lock and saves it if
+// change says it did anything. The file is read once the lock is held: every
+// send and archive updates it, and two at once each saved the copy it had read,
+// losing the other's addresses.
+func updateHistory(path string, change func(*HistoryBook) bool) error {
+	return withHistoryLock(path, func() error {
+		hb, err := LoadHistory(path)
+		if err != nil || !change(hb) {
+			return err
+		}
+		return writeHistory(path, hb)
+	})
+}
+
+func withHistoryLock(path string, act func() error) error {
 	if cfg_g.LocalWritesForbidden() {
 		return fmt.Errorf("history %s: %w", path, cfg_g.ErrLocalWriteForbidden)
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("failed to create directory for %s: %w", path, err)
 	}
+	release, err := dirlock.GuardFile(path)
+	if err != nil {
+		return fmt.Errorf("lock history %s: %w", path, err)
+	}
+	defer release()
+	return act()
+}
 
+func writeHistory(path string, hb *HistoryBook) error {
 	hb.Updated = time.Now().UTC()
 	data, err := json.MarshalIndent(hb, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to serialize history: %w", err)
 	}
-
-	tmpFile := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
-	if err := os.WriteFile(tmpFile, data, 0o600); err != nil {
-		return fmt.Errorf("failed to write temporary history file: %w", err)
-	}
-
-	if err := os.Rename(tmpFile, path); err != nil {
-		_ = os.Remove(tmpFile)
+	if err := dirlock.AtomicWrite(path, data, 0o600); err != nil {
 		return fmt.Errorf("failed to commit history file %s: %w", path, err)
 	}
 	return nil
 }
 
+// recordInHistory runs record over the history's entries by address and saves.
+// The history only ranks suggestions, so a failure is logged, never returned to
+// the send or archive that caused it.
+func recordInHistory(path string, record func(byAddress map[string]*ScoredContact)) {
+	err := updateHistory(path, func(hb *HistoryBook) bool {
+		byAddress := make(map[string]*ScoredContact, len(hb.Entries))
+		for i := range hb.Entries {
+			byAddress[strings.ToLower(hb.Entries[i].PrimaryEmail())] = &hb.Entries[i]
+		}
+		record(byAddress)
+		entries := make([]ScoredContact, 0, len(byAddress))
+		for _, e := range byAddress {
+			entries = append(entries, *e)
+		}
+		hb.Entries = entries
+		return true
+	})
+	if err != nil && !errors.Is(err, cfg_g.ErrLocalWriteForbidden) {
+		slog.Warn("contacts history not updated", slog.Any("error", err))
+	}
+}
+
+// purgeAddresses drops the entries of the given lower-cased addresses.
+func purgeAddresses(path string, addresses map[string]bool) error {
+	return updateHistory(path, func(hb *HistoryBook) bool {
+		before := len(hb.Entries)
+		hb.Entries = slices.DeleteFunc(hb.Entries, func(e ScoredContact) bool {
+			return addresses[strings.ToLower(e.PrimaryEmail())]
+		})
+		return len(hb.Entries) != before
+	})
+}
+
 // PurgeAddress removes an email from suggested_contacts.json.
 func PurgeAddress(path string, email string) error {
-	if cfg_g.LocalWritesForbidden() {
-		return fmt.Errorf("history %s: %w", path, cfg_g.ErrLocalWriteForbidden)
-	}
-	hb, err := LoadHistory(path)
-	if err != nil {
-		return err
-	}
-
-	clean := strings.ToLower(strings.TrimSpace(email))
-	var kept []ScoredContact
-	removed := false
-
-	for _, e := range hb.Entries {
-		if strings.ToLower(e.PrimaryEmail()) == clean {
-			removed = true
-			continue
-		}
-		kept = append(kept, e)
-	}
-
-	if !removed {
-		return nil
-	}
-
-	hb.Entries = kept
-	return SaveHistory(path, hb)
+	return purgeAddresses(path, map[string]bool{strings.ToLower(strings.TrimSpace(email)): true})
 }
 
 // HarvestFromMessageStream parses email headers and updates candidate frequencies.
@@ -287,17 +318,6 @@ func RecordSentRecipients(config *cfg_g.Config, rawBytes []byte) {
 		}
 	}
 
-	historyPath := DefaultHistoryPath(config)
-	hb, err := LoadHistory(historyPath)
-	if err != nil {
-		return
-	}
-
-	targetMap := make(map[string]*ScoredContact, len(hb.Entries))
-	for i := range hb.Entries {
-		targetMap[strings.ToLower(hb.Entries[i].PrimaryEmail())] = &hb.Entries[i]
-	}
-
 	var recipients []string
 	if to := msgParsed.Header.Get("To"); to != "" {
 		recipients = append(recipients, to)
@@ -306,22 +326,21 @@ func RecordSentRecipients(config *cfg_g.Config, rawBytes []byte) {
 		recipients = append(recipients, cc)
 	}
 
-	now := time.Now().UTC()
-	updated := false
+	var addrs []*mail.Address
 	for _, r := range recipients {
-		addrs, err := email.ParseAddresses(r)
-		if err != nil {
-			continue
+		if parsed, err := email.ParseAddresses(r); err == nil {
+			addrs = append(addrs, parsed...)
 		}
+	}
+	if len(addrs) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	recordInHistory(DefaultHistoryPath(config), func(byAddress map[string]*ScoredContact) {
 		for _, a := range addrs {
-			recordAddress(a, true, false, blacklist, "outbound:sent", now, targetMap)
-			updated = true
+			recordAddress(a, true, false, blacklist, "outbound:sent", now, byAddress)
 		}
-	}
-
-	if updated {
-		rebuildAndSaveHistory(historyPath, hb, targetMap)
-	}
+	})
 }
 
 // RecordArchivedSender records the sender of an archived message into suggestion history.
@@ -358,19 +377,9 @@ func RecordArchivedSender(config *cfg_g.Config, downloadDir cachedir.Account, me
 		}
 	}
 
-	historyPath := DefaultHistoryPath(config)
-	hb, err := LoadHistory(historyPath)
-	if err != nil {
-		return
-	}
-
-	targetMap := make(map[string]*ScoredContact, len(hb.Entries))
-	for i := range hb.Entries {
-		targetMap[strings.ToLower(hb.Entries[i].PrimaryEmail())] = &hb.Entries[i]
-	}
-
-	recordAddress(addr, false, true, blacklist, "archive", time.Now().UTC(), targetMap)
-	rebuildAndSaveHistory(historyPath, hb, targetMap)
+	recordInHistory(DefaultHistoryPath(config), func(byAddress map[string]*ScoredContact) {
+		recordAddress(addr, false, true, blacklist, "archive", time.Now().UTC(), byAddress)
+	})
 }
 
 // PurgeMessageSenders purges the senders of the specified cached messages from suggestion history.
@@ -378,12 +387,6 @@ func PurgeMessageSenders(config *cfg_g.Config, downloadDir cachedir.Account, mes
 	if len(messageIDs) == 0 {
 		return
 	}
-	historyPath := DefaultHistoryPath(config)
-	hb, err := LoadHistory(historyPath)
-	if err != nil || len(hb.Entries) == 0 {
-		return
-	}
-
 	purgedMap := make(map[string]bool)
 	for _, id := range messageIDs {
 		data, err := msg.Read(downloadDir, id)
@@ -404,26 +407,7 @@ func PurgeMessageSenders(config *cfg_g.Config, downloadDir cachedir.Account, mes
 		return
 	}
 
-	var kept []ScoredContact
-	removed := false
-	for _, e := range hb.Entries {
-		if purgedMap[strings.ToLower(e.PrimaryEmail())] {
-			removed = true
-			continue
-		}
-		kept = append(kept, e)
+	if err := purgeAddresses(DefaultHistoryPath(config), purgedMap); err != nil && !errors.Is(err, cfg_g.ErrLocalWriteForbidden) {
+		slog.Warn("senders stay in the contacts history", slog.Any("error", err))
 	}
-
-	if removed {
-		hb.Entries = kept
-		_ = SaveHistory(historyPath, hb)
-	}
-}
-
-func rebuildAndSaveHistory(path string, hb *HistoryBook, targetMap map[string]*ScoredContact) {
-	hb.Entries = make([]ScoredContact, 0, len(targetMap))
-	for _, e := range targetMap {
-		hb.Entries = append(hb.Entries, *e)
-	}
-	_ = SaveHistory(path, hb)
 }

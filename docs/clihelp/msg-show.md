@@ -37,9 +37,9 @@ feral msg show <lbl_prefix|message-id> [message-id] [flags]
 
 ## Examples
 
-- `feral msg show receipts`
-- `feral msg show receipts 1234abcd`
-- `feral msg show receipts 1234abcd --web`
+- `feral msg show %receipts`
+- `feral msg show %receipts 1234abcd`
+- `feral msg show %receipts 1234abcd --web`
 - `feral msg show 1234abcd --raw` — Output raw RFC822 message for piping
 - `feral msg show 19f3a8216d52dfc6` — Show a message by ID alone, downloading it if needed
 - `feral msg show virtual/last` — List a saved result set from the local cache

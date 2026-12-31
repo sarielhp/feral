@@ -31,6 +31,19 @@ func transferExpandedStates(oldNodes, newNodes []*label.TreeNode) {
 	apply(newNodes)
 }
 
+// focusFolderEntry puts the tree cursor on folder's entry, or on the first
+// entry when the tree does not list it: a folder picker opens highlighting the
+// folder the list shows, not wherever the tree was last left.
+func (m *tuiModel) focusFolderEntry(folder string) {
+	m.cursor = 0
+	for i, entry := range m.entries {
+		if entry.Node != nil && entry.Node.FullName == folder {
+			m.cursor = i
+			return
+		}
+	}
+}
+
 func (m *tuiModel) buildEntries() {
 	var tree []*label.TreeNode
 	if m.inFolderSearch && m.folderSearch != "" {
@@ -83,23 +96,28 @@ func isBadEmail(e *email.Email) bool {
 	return e != nil && (e.IsSpam || e.IsPolitical || e.IsBlacklisted)
 }
 
-func compareThreadOrder(badI, badJ bool, dateI, dateJ time.Time, reverse bool) bool {
+func compareThreadOrder(badI, badJ bool, dateI, dateJ time.Time, idI, idJ email.ID, reverse bool) bool {
 	if badI != badJ {
 		if reverse {
 			return badI
 		}
 		return !badI
 	}
-	if reverse {
-		return dateI.After(dateJ)
+	cmp := compareDates(dateI, dateJ)
+	if cmp == 0 {
+		cmp = compareEmailIDs(idI, idJ)
 	}
-	return dateI.Before(dateJ)
+	if reverse {
+		return cmp > 0
+	}
+	return cmp < 0
 }
 
 type rootSortKey struct {
 	node *email.ThreadNode
 	bad  bool
 	date time.Time
+	id   email.ID
 }
 
 func (m *tuiModel) sortThreadRoots(roots []*email.ThreadNode) {
@@ -113,9 +131,12 @@ func (m *tuiModel) sortThreadRoots(roots []*email.ThreadNode) {
 			bad:  isBadEmail(r.Email),
 			date: email.GetThreadNewestDate(r),
 		}
+		if r != nil && r.Email != nil {
+			keys[i].id = r.Email.ID
+		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		return compareThreadOrder(keys[i].bad, keys[j].bad, keys[i].date, keys[j].date, m.sortReverse)
+	sort.SliceStable(keys, func(i, j int) bool {
+		return compareThreadOrder(keys[i].bad, keys[j].bad, keys[i].date, keys[j].date, keys[i].id, keys[j].id, m.sortReverse)
 	})
 	for i, k := range keys {
 		roots[i] = k.node
@@ -264,6 +285,7 @@ func (m *tuiModel) filterRows(rows []email.Email) []email.Email {
 }
 
 func (m *tuiModel) rebuildVisibleEmails() {
+	m.restoreSortOnLeavingConversation(m.currentF)
 	if len(m.rawEmails) == 0 {
 		m.emails = nil
 		m.rowsBeforeFilter = 0
@@ -352,7 +374,7 @@ func (m *tuiModel) flattenThreadRoots(roots []*email.ThreadNode) []email.Email {
 // another account keeps what its own loader set.
 func (m *tuiModel) applySessionFlags() {
 	for i := range m.rawEmails {
-		id := m.rawEmails[i].ID
+		id := m.rowKey(m.rawEmails[i])
 		if v, ok := m.isRead[id]; ok {
 			m.rawEmails[i].IsRead = v
 		}
@@ -371,10 +393,22 @@ type flagEdit struct {
 	replied  bool
 }
 
-// noteRead records a read mark the user made: in the session's map, and as an
-// edit a folder load already in flight must not undo.
+// noteRead records a read mark the user made: on the visible row, on the
+// raw row every rebuild starts from, in the session's map, and as an edit a
+// folder load already in flight must not undo.
 func (m *tuiModel) noteRead(id email.ID, read bool) {
+	id = m.scopedSelection(id)
 	m.isRead[id] = read
+	for i := range m.rawEmails {
+		if m.rowKey(m.rawEmails[i]) == id {
+			m.rawEmails[i].IsRead = read
+		}
+	}
+	for i := range m.emails {
+		if m.rowKey(m.emails[i]) == id {
+			m.emails[i].IsRead = read
+		}
+	}
 	e := m.nextFlagEdit(id)
 	e.setsRead, e.read = true, read
 	m.flagEdits[id] = e
@@ -382,6 +416,7 @@ func (m *tuiModel) noteRead(id email.ID, read bool) {
 
 // noteReplied records that the user replied to id. See noteRead.
 func (m *tuiModel) noteReplied(id email.ID) {
+	id = m.scopedSelection(id)
 	m.isReplied[id] = true
 	e := m.nextFlagEdit(id)
 	e.replied = true
@@ -450,37 +485,139 @@ func (m *tuiModel) expandWholeThreadForEmail(emailID email.ID) {
 	if m.expandedThreads == nil {
 		m.expandedThreads = make(map[threadKey]bool)
 	}
-	roots := email.BuildThreadTree(m.rawEmails)
-	var findInTree func(n *email.ThreadNode) bool
-	findInTree = func(n *email.ThreadNode) bool {
-		if n.Email.ID == emailID {
-			return true
-		}
-		for _, child := range n.Children {
-			if findInTree(child) {
-				return true
-			}
-		}
-		return false
-	}
-	var targetRoot *email.ThreadNode
-	for _, root := range roots {
-		if findInTree(root) {
-			targetRoot = root
-			break
-		}
-	}
+	targetRoot := threadRootContaining(email.BuildThreadTree(m.rawEmails), emailID)
 	if targetRoot == nil {
 		return
 	}
-	var markExpanded func(n *email.ThreadNode)
-	markExpanded = func(n *email.ThreadNode) {
-		m.expandedThreads[threadNodeKey(n)] = true
-		for _, child := range n.Children {
-			markExpanded(child)
+	markThreadExpanded(targetRoot, m.expandedThreads)
+}
+
+// threadRootContaining finds the root of the thread emailID belongs to.
+func threadRootContaining(roots []*email.ThreadNode, emailID email.ID) *email.ThreadNode {
+	for _, root := range roots {
+		if findThreadNode([]*email.ThreadNode{root}, emailID) != nil {
+			return root
 		}
 	}
-	markExpanded(targetRoot)
+	return nil
+}
+
+func markThreadExpanded(n *email.ThreadNode, expanded map[threadKey]bool) {
+	expanded[threadNodeKey(n)] = true
+	for _, child := range n.Children {
+		markThreadExpanded(child, expanded)
+	}
+}
+
+func snapshotThreadExpansion(n *email.ThreadNode, expanded map[threadKey]bool) map[threadKey]bool {
+	snap := make(map[threadKey]bool)
+	var walk func(*email.ThreadNode)
+	walk = func(node *email.ThreadNode) {
+		key := threadNodeKey(node)
+		snap[key] = expanded[key]
+		for _, child := range node.Children {
+			walk(child)
+		}
+	}
+	walk(n)
+	return snap
+}
+
+// expandThreadForRemoval opens the whole thread for an action that removes one
+// of its messages, after saving the thread's previous expansion state so the
+// done handler can put it back.
+func (m *tuiModel) expandThreadForRemoval(emailID email.ID) {
+	if emailID == "" || len(m.rawEmails) == 0 {
+		return
+	}
+	root := threadRootContaining(email.BuildThreadTree(m.rawEmails), emailID)
+	if root == nil {
+		return
+	}
+	if m.expandedThreads == nil {
+		m.expandedThreads = make(map[threadKey]bool)
+	}
+	if m.pendingThreadExpansions == nil {
+		m.pendingThreadExpansions = make(map[email.ID]map[threadKey]bool)
+	}
+	if _, exists := m.pendingThreadExpansions[emailID]; !exists {
+		snap := snapshotThreadExpansion(root, m.expandedThreads)
+		// A removal still under way opened the thread; what it saved is how
+		// the user had it, and its answer may come before this one's.
+		for _, earlier := range m.pendingThreadExpansions {
+			for key := range snap {
+				if before, saved := earlier[key]; saved {
+					snap[key] = before
+				}
+			}
+		}
+		m.pendingThreadExpansions[emailID] = snap
+	}
+	markThreadExpanded(root, m.expandedThreads)
+}
+
+// restoreThreadExpansion puts back the expansion state saved by
+// expandThreadForRemoval once the action's done message arrives, and rebuilds
+// the list so a thread that was folded is folded again.
+func (m *tuiModel) restoreThreadExpansion(emailID email.ID) {
+	snap, ok := m.pendingThreadExpansions[emailID]
+	if !ok {
+		return
+	}
+	delete(m.pendingThreadExpansions, emailID)
+	for key, expanded := range snap {
+		if expanded {
+			m.expandedThreads[key] = true
+			continue
+		}
+		delete(m.expandedThreads, key)
+	}
+	sel := m.selectedID
+	m.rebuildVisibleEmails()
+	if sel != "" {
+		m.restoreSelectionByID(sel)
+	} else if len(m.emails) > 0 {
+		m.eIdx = min(m.eIdx, len(m.emails)-1)
+		m.selectedID = m.emails[m.eIdx].ID
+	}
+	m.adjustScrollOffset()
+}
+
+// adjustFolderUnread changes folder's unread count in the folder trees and
+// folder lists by delta, clamped at zero, without asking the server.
+func (m *tuiModel) adjustFolderUnread(folder string, delta int64) {
+	if folder == "" || delta == 0 {
+		return
+	}
+	seen := make(map[*label.TreeNode]bool)
+	for _, tree := range [][]*label.TreeNode{m.tree, m.globalTree} {
+		adjustTreeUnread(tree, folder, delta, seen)
+	}
+	adjustItemsUnread(m.folders, folder, delta)
+	if len(m.globalFolders) > 0 && (len(m.folders) == 0 || &m.globalFolders[0] != &m.folders[0]) {
+		adjustItemsUnread(m.globalFolders, folder, delta)
+	}
+}
+
+func adjustTreeUnread(nodes []*label.TreeNode, folder string, delta int64, seen map[*label.TreeNode]bool) {
+	for _, n := range nodes {
+		if n == nil || seen[n] {
+			continue
+		}
+		seen[n] = true
+		if strings.EqualFold(n.FullName, folder) {
+			n.MessagesUnread = max(0, n.MessagesUnread+delta)
+		}
+		adjustTreeUnread(n.Children, folder, delta, seen)
+	}
+}
+
+func adjustItemsUnread(items []label.Item, folder string, delta int64) {
+	for i := range items {
+		if strings.EqualFold(items[i].FullName, folder) {
+			items[i].MessagesUnread = max(0, items[i].MessagesUnread+delta)
+		}
+	}
 }
 
 func (m *tuiModel) cycleTreeSubtreeExpansion(root *label.TreeNode) {
@@ -726,26 +863,5 @@ func (m *tuiModel) revealThreadBelow() {
 	want := min(m.eIdx, last-m.indexLines()+1)
 	if want > m.indexStart {
 		m.indexStart = want
-	}
-}
-
-// markOwnMail marks every message whose sender is one of the user's own
-// addresses (my_emails and the accounts' user_email) as authored, wherever it
-// is filed: its row then shows the recipient, as a Sent folder's do, and a
-// reply to it goes to that recipient rather than back to the user. It only
-// ever sets the mark; a row a Sent folder marked keeps it.
-func (m *tuiModel) markOwnMail() {
-	own := m.cfg.OwnAddresses()
-	if len(own) == 0 {
-		return
-	}
-	for i := range m.rawEmails {
-		e := &m.rawEmails[i]
-		if e.IsAuthored || e.FromRaw == "" {
-			continue
-		}
-		if _, addr := email.ParseSenderInfo(e.FromRaw); own[addr] {
-			e.IsAuthored = true
-		}
 	}
 }

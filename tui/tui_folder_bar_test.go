@@ -4,8 +4,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sarielhp/feral/cfg_acc"
+	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/terminal"
 )
 
 // folderBarModel is a session with a small folder hierarchy, the folder tree
@@ -73,10 +76,57 @@ func TestFolderViewTopBarCarriesTheSearch(t *testing.T) {
 	}
 }
 
+// The folder tree's top bar keeps its title visible at narrow widths, cuts
+// it with an ellipsis rather than a hard cut, leaves at least one space
+// before the right-hand hints, and drops those hints whole, least important
+// first, when they do not fit.
+func TestFolderTopBarFitsNarrowWidthsWithGapAndWholeHints(t *testing.T) {
+	for _, width := range []int{40, 60, 120} {
+		m := folderBarModel(t)
+		m.cfg = &cfg_g.Config{
+			SelectedAccount: "gmail_test",
+			Accounts:        []cfg_acc.AccountConfig{{Name: "gmail_test", Type: "gmail"}},
+		}
+		m.width = width
+		lines := strings.Split(email.StripEscapeSequences(m.View()), "\n")
+		line := lines[0]
+		if w := terminal.Cells(line); w > width {
+			t.Errorf("width %d: top bar is %d cells: %q", width, w, line)
+		}
+		if !strings.Contains(line, "[Folders]") {
+			t.Errorf("width %d: title vanished from the top bar: %q", width, line)
+		}
+		for _, whole := range []string{"h/?: help", "F8: recent", "/: search"} {
+			short := strings.Split(whole, " ")[0]
+			if strings.Contains(line, short) && !strings.Contains(line, whole) {
+				t.Errorf("width %d: hint cut mid-word (%q present without %q): %q", width, short, whole, line)
+			}
+		}
+		if idx := strings.Index(line, "/: search"); idx >= 0 && (idx == 0 || line[idx-1] != ' ') {
+			t.Errorf("width %d: no space before the right hint: %q", width, line)
+		}
+		if width == 40 || width == 60 {
+			if !strings.Contains(line, "…") {
+				t.Errorf("width %d: truncated title lacks an ellipsis: %q", width, line)
+			}
+		}
+		if width == 120 {
+			for _, want := range []string{"[Folders] gmail_test - INBOX", "/: search", "F8: recent", "h/?: help"} {
+				if !strings.Contains(line, want) {
+					t.Errorf("width 120: top bar lost %q: %q", want, line)
+				}
+			}
+			if strings.Contains(line, "…") {
+				t.Errorf("width 120: top bar cut text that fits: %q", line)
+			}
+		}
+	}
+}
+
 func TestFolderViewTitleNamesItsPurpose(t *testing.T) {
 	m := folderBarModel(t)
 	m.savingMessageToFolder = true
-	if got := m.folderViewTitle(); got != " [Save to folder] " {
+	if got := m.folderViewTitle(); got != " [Copy to folder/label] " {
 		t.Errorf("saving title = %q", got)
 	}
 	m.savingMessageToFolder, m.bulkMovingToFolder = false, true

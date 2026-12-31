@@ -52,7 +52,7 @@ func recordingSession(rec *sessionRecorder) *Session {
 // one label, caching under accDir.
 func archiveMock(accDir, configDir, labelName string, ids ...email.ID) *mailclient.MockMailClient {
 	return &mailclient.MockMailClient{
-		Labels:        []string{labelName},
+		Labels:        []string{labelName, "Trash"},
 		DownloadedIDs: map[string][]email.ID{labelName: ids},
 		Cfg:           &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: accDir, ConfigDir: configDir}, AccountCache: cachedir.At(accDir)},
 	}

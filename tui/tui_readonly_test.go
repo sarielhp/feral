@@ -204,8 +204,8 @@ func TestTUI_FolderReadOnly_LockKeyToggle(t *testing.T) {
 	if !mMod.isReadOnly() {
 		t.Errorf("expected isReadOnly=true after pressing 'L'")
 	}
-	if !mMod.showError || mMod.err == nil || !strings.Contains(mMod.err.Error(), "locked as read-only") {
-		t.Errorf("expected lock confirmation banner, got: %v", mMod.err)
+	if mMod.showError || mMod.err != nil || !strings.Contains(mMod.notice, "locked as read-only") {
+		t.Errorf("expected lock confirmation notice, got notice %q, err %v", mMod.notice, mMod.err)
 	}
 
 	// Action key 'd' must be blocked while locked
@@ -219,8 +219,8 @@ func TestTUI_FolderReadOnly_LockKeyToggle(t *testing.T) {
 	if mMod4.isReadOnly() {
 		t.Errorf("expected isReadOnly=false after pressing 'L' again")
 	}
-	if !mMod4.showError || mMod4.err == nil || !strings.Contains(mMod4.err.Error(), "unlocked") {
-		t.Errorf("expected unlock confirmation banner, got: %v", mMod4.err)
+	if mMod4.showError || mMod4.err != nil || !strings.Contains(mMod4.notice, "unlocked") {
+		t.Errorf("expected unlock confirmation notice, got notice %q, err %v", mMod4.notice, mMod4.err)
 	}
 }
 

@@ -129,7 +129,7 @@ func FolderDefaults(accType string) (spam, received string, ok bool) {
 	case "gmail":
 		return "[Gmail]/Spam", "received", true
 	case "jmap":
-		return "Spam", "Inbox", true
+		return "Spam", "Archive", true
 	case "outlook":
 		return "Junk Email", "Archive", true
 	}

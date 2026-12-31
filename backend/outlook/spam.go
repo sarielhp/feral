@@ -4,6 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"mime"
+	"net/http"
+	"net/mail"
+	"strings"
+
 	"github.com/sarielhp/feral/app"
 	"github.com/sarielhp/feral/backend/political"
 	"github.com/sarielhp/feral/backend/spamlearn"
@@ -14,14 +19,14 @@ import (
 	"github.com/sarielhp/feral/report"
 	"github.com/sarielhp/feral/spam"
 	"github.com/sarielhp/feral/train"
-	"mime"
-	"net/http"
-	"net/mail"
-	"strings"
 )
 
 func (c *client) ReportSpam(messageIDs []myme.ID, source label.Folder) error {
-	return c.MoveEmail(messageIDs, source, label.FromServer("Junk Email"))
+	spam, err := c.spamFolder()
+	if err != nil {
+		return err
+	}
+	return c.MoveEmail(messageIDs, source, label.FromServer(spam))
 }
 
 func (c *client) sendMail(to, subject string, body []byte) error {
@@ -185,9 +190,9 @@ func (c *client) ShowPoliticalSpam(act bool) error {
 	if err := c.init(); err != nil {
 		return err
 	}
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Junk Email"
+	spamFolder, err := c.spamFolder()
+	if err != nil {
+		return err
 	}
 	ids, err := c.FetchAndDownloadEmails(label.FromServer(spamFolder), "spam")
 	if err != nil {
@@ -227,14 +232,15 @@ func (c *client) ShowPoliticalSpam(act bool) error {
 }
 
 func (c *client) LearnSpam() error {
+	c.ResetTraining()
 	if err := c.init(); err != nil {
 		return err
 	}
-	spamFolder := c.account.SpamFolder
-	if spamFolder == "" {
-		spamFolder = "Junk Email"
+	spamFolder, err := c.spamFolder()
+	if err != nil {
+		return err
 	}
-	ids, err := c.FetchAndDownloadEmails(label.FromServer(spamFolder), "spam")
+	ids, err := c.fetchFolder(label.FromServer(spamFolder), -1)
 	if err != nil {
 		return err
 	}
@@ -291,5 +297,5 @@ func (c *client) LearnSpam() error {
 	spamlearn.RecordTrained(trainedUidsPath, trainedUids)
 
 	c.rep.Successf("%s\n", app.TrainingSummary("spam message(s)", successCount, alreadyLearnedCount, ignoredCount))
-	return nil
+	return c.FinishTraining(ids, trainedUids, 0)
 }

@@ -11,6 +11,8 @@ import (
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/mailclient"
+	"github.com/sarielhp/feral/report"
+	gmailapi "google.golang.org/api/gmail/v1"
 )
 
 // TestSetFlaggedGmail_AddsAndRemovesStarred: flagging is the STARRED
@@ -107,5 +109,39 @@ func TestModifyMessages_OneMessageReportsGone(t *testing.T) {
 				t.Errorf("err = %v, want nil", err)
 			}
 		})
+	}
+}
+
+// TestSpamMovesOfOneDeletedMessageReportGone: reporting, unspamming or
+// copying one message goes through messages.modify, so a message deleted on
+// the server is an error. They used batchModify, which answers success for
+// it, and the cache then indexed a message the server no longer held.
+func TestSpamMovesOfOneDeletedMessageReportGone(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/m1/modify") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Requested entity was not found."}}`))
+			return
+		}
+		fakeGmail().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	saved := gmailService
+	gmailService = func(report.Reporter, *Config) (*gmailapi.Service, error) {
+		return newGmailTestService(t, ts), nil
+	}
+	defer func() { gmailService = saved }()
+
+	rep, config, ids := report.Discard(), &Config{}, []email.ID{"m1"}
+	ops := map[string]func() error{
+		"report spam":   func() error { return reportSpamToGmailREST(rep, ids, config, "Archive") },
+		"move to inbox": func() error { return moveToInboxGmailREST(rep, ids, config, "Spam") },
+		"copy":          func() error { return copyEmailGmailREST(rep, config, ids, "Inbox", "Archive") },
+	}
+	for name, op := range ops {
+		if err := op(); !errors.Is(err, mailclient.ErrMessageGone) {
+			t.Errorf("%s: err = %v, want ErrMessageGone", name, err)
+		}
 	}
 }

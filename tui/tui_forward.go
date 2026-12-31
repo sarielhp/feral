@@ -8,6 +8,7 @@ import (
 	"net/mail"
 
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/mailclient"
 	"github.com/sarielhp/feral/pgp"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -31,14 +32,26 @@ func (m *tuiModel) forwardCmd(targetID email.ID) tea.Cmd {
 
 	// Through the accessor, as with reply: forwarding a message that was
 	// never downloaded fetches it first.
-	data, err := m.client.GetRawMessage(targetID)
+	origClient, err := m.targetClient(m.planAction([]email.ID{targetID}, m.currentF), targetID)
 	if err != nil {
 		return func() tea.Msg {
-			return composeEditorFinishedMsg{err: fmt.Errorf("could not retrieve the message being forwarded: %w", err)}
+			return composeEditorFinishedMsg{err: fmt.Errorf("could not find the account of the message being forwarded: %w", err)}
 		}
 	}
+	return m.fetchOriginal(targetID, func() (func() tea.Cmd, error) {
+		data, err := origClient.GetRawMessage(targetID)
+		if err != nil {
+			return nil, fmt.Errorf("could not retrieve the message being forwarded: %w", err)
+		}
+		// Here, not when the editor opens: gpg may wait for a passphrase.
+		processed := pgp.Process(context.Background(), data, pgp.Options{Verify: true, Decrypt: true})
+		return func() tea.Cmd { return m.openForward(processed, origClient) }, nil
+	})
+}
 
-	prepared, err := m.prepareForward(data)
+// openForward opens the editor on a forward of a message.
+func (m *tuiModel) openForward(processed pgp.Result, origClient mailclient.MailClient) tea.Cmd {
+	prepared, err := m.prepareForward(processed, origClient)
 	if err != nil {
 		return func() tea.Msg {
 			return composeEditorFinishedMsg{err: err}
@@ -65,13 +78,11 @@ type forwardPrepared struct {
 	body  string
 }
 
-// prepareForward turns a message's raw bytes into a forward. The PGP layer
-// runs first, as in the detail view, so an encrypted message forwards the
+// prepareForward turns a message into a forward. The PGP layer has run first, as in the detail view, so an encrypted message forwards the
 // plaintext it decrypts to and a signed one the part its signature covers:
 // the forward carries what the reader saw, not the envelope around it. The
 // original's attachments are re-attached and its subject marked as forwarded.
-func (m *tuiModel) prepareForward(data []byte) (*forwardPrepared, error) {
-	processed := pgp.Process(context.Background(), data, pgp.Options{Verify: true, Decrypt: true})
+func (m *tuiModel) prepareForward(processed pgp.Result, origClient mailclient.MailClient) (*forwardPrepared, error) {
 	orig, err := mail.ReadMessage(bytes.NewReader(processed.Raw))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse email: %w", err)
@@ -82,11 +93,15 @@ func (m *tuiModel) prepareForward(data []byte) (*forwardPrepared, error) {
 		body, _ = email.ExtractPlainBodyText(orig)
 	}
 
-	activeAcc, activeIdx := m.resolveActiveAccount()
+	_, activeIdx := m.resolveActiveAccount()
 	// A forward sends as the send-as address the original was sent to,
 	// as a reply does.
-	clientIdx, _ := m.clientAccountIndex(m.client)
+	clientIdx, _ := m.clientAccountIndex(origClient)
 	activeAcc, activeIdx, fromHeader := m.fromForHeaders(orig.Header, activeIdx, clientIdx)
+	client, err := m.sendingClient(activeAcc)
+	if err != nil {
+		return nil, err
+	}
 	atts, _ := email.ExtractAttachments(processed.Raw)
 	if atts == nil {
 		atts = []email.Attachment{}
@@ -94,12 +109,17 @@ func (m *tuiModel) prepareForward(data []byte) (*forwardPrepared, error) {
 
 	dec := new(mime.WordDecoder)
 	state := &composeState{
+		client:       client,
 		AccountIndex: activeIdx,
 		AccountName:  activeAcc.Name,
 		From:         fromHeader,
 		Subject:      email.FormatForwardSubject(email.DecDecode(dec, orig.Header.Get("Subject"))),
 		Attachments:  atts,
 		IsForward:    true,
+		// What came encrypted goes on encrypted unless the user says otherwise:
+		// the draft is uploaded when the editor closes, before any key is
+		// pressed, and it holds the text that was decrypted.
+		Encrypt: processed.Status != nil && processed.Status.Decrypted,
 	}
 	return &forwardPrepared{state: state, orig: orig, body: body}, nil
 }

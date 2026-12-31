@@ -109,7 +109,8 @@ func subjectDateKey(em *email.Email) string {
 // FolderIndex is an IdentityIndex plus the server and cache IDs seen in one
 // destination folder.
 type FolderIndex struct {
-	ids map[email.ID]bool
+	ids      map[email.ID]bool
+	contents map[string]email.ID
 	// complete reports whether this index was built from a successful
 	// listing of the folder. An index created only to record uploads made
 	// before any successful listing is incomplete: its absence of a
@@ -123,6 +124,7 @@ type FolderIndex struct {
 func NewFolderIndex(size int) *FolderIndex {
 	return &FolderIndex{
 		ids:           make(map[email.ID]bool, size),
+		contents:      make(map[string]email.ID, size),
 		IdentityIndex: NewIdentityIndex(size),
 	}
 }
@@ -189,6 +191,7 @@ func buildFolderIndex(destClient mailclient.Reader, destFolder label.Folder) (*F
 		}
 		if destEmail := email.ParseReader(bytes.NewReader(rawBytes), eID, ""); destEmail != nil {
 			idx.Add(eID, "", destEmail)
+			idx.contents[ContentHash(rawBytes)] = eID
 		}
 	}
 	idx.complete = true
@@ -199,6 +202,9 @@ func buildFolderIndex(destClient mailclient.Reader, destFolder label.Folder) (*F
 func (idx *FolderIndex) merge(other *FolderIndex) {
 	if other == nil {
 		return
+	}
+	for hash, id := range other.contents {
+		idx.contents[hash] = id
 	}
 	for id := range other.ids {
 		idx.ids[id] = true
@@ -221,13 +227,20 @@ type FolderCache map[label.Folder]*FolderIndex
 // key its index file is named by, not the spelling it was handed with. Two
 // spellings of one folder ("Archive", "archive") are one server folder and
 // one index file, so they must share one cached index within a run.
-func folderCacheKey(dest label.Folder) label.Folder {
+func folderCacheKey(client mailclient.Reader, dest label.Folder) label.Folder {
+	if client != nil && client.BackendType() == "jmap" {
+		return dest
+	}
 	return label.FromServer(cfg_g.SanitizeLabelForCache(dest.String()))
 }
 
 // For returns the index of dest, creating an empty one if there is none.
 func (c FolderCache) For(dest label.Folder) *FolderIndex {
-	key := folderCacheKey(dest)
+	return c.forClient(nil, dest)
+}
+
+func (c FolderCache) forClient(client mailclient.Reader, dest label.Folder) *FolderIndex {
+	key := folderCacheKey(client, dest)
 	if c[key] == nil {
 		c[key] = NewFolderIndex(1)
 	}
@@ -239,7 +252,7 @@ func (c FolderCache) For(dest label.Folder) *FolderIndex {
 // listing is never cached: the lookup fails open (the caller uploads rather
 // than wrongly skipping), and the next lookup lists the folder again.
 func InDest(destClient mailclient.Reader, destFolder label.Folder, msgID email.ID, srcEmail *email.Email, cache FolderCache) bool {
-	key := folderCacheKey(destFolder)
+	key := folderCacheKey(destClient, destFolder)
 	idx, cached := cache[key]
 	if cached && idx != nil && idx.complete {
 		return idx.Contains(msgID, srcEmail)

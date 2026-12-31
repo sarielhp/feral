@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/sarielhp/feral/cache/cachedir"
 	"github.com/sarielhp/feral/cache/dirlock"
@@ -115,6 +116,10 @@ type rewrite struct {
 // cache; a symlink is followed, so the file that changes is the real one and
 // not the link.
 func deleteFromMbox(path string, acct cachedir.Account, victims []email.ID) error {
+	return rewriteVerified(path, acct, victims, nil)
+}
+
+func rewriteVerified(path string, acct cachedir.Account, victims []email.ID, uploaded map[email.ID]string) error {
 	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return fmt.Errorf("resolve mbox %q: %w", path, err)
@@ -124,6 +129,11 @@ func deleteFromMbox(path string, acct cachedir.Account, victims []email.ID) erro
 		return err
 	}
 	defer l.release()
+	unlock, lockErr := dirlock.GuardFile(filepath.Join(acct.Path(), rewriteMarkerFile))
+	defer unlock()
+	if lockErr != nil {
+		return lockErr
+	}
 	if err = settleRewrite(l.file, path, acct); err != nil {
 		return err
 	}
@@ -146,6 +156,9 @@ func deleteFromMbox(path string, acct cachedir.Account, victims []email.ID) erro
 	want, err := victimHashes(acct, listed(victims, ids))
 	if err != nil || len(want) == 0 {
 		return err
+	}
+	if verifyErr := verifyUpload(want, uploaded); verifyErr != nil {
+		return verifyErr
 	}
 	if _, err = l.file.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -185,6 +198,18 @@ func listed(victims, ids []email.ID) []email.ID {
 		}
 	}
 	return out
+}
+
+func verifyUpload(want map[email.ID][32]byte, uploaded map[email.ID]string) error {
+	if uploaded == nil {
+		return nil
+	}
+	for id, sum := range want {
+		if uploaded[id] != fmt.Sprintf("%x", sum) {
+			return fmt.Errorf("message %s changed since upload: %w", id, ErrMboxChanged)
+		}
+	}
+	return nil
 }
 
 // victimHashes is the SHA-256 of each victim's cached copy, which its bytes in
@@ -416,6 +441,12 @@ func settleRewrite(f *os.File, path string, acct cachedir.Account) error {
 		return os.Remove(markerPath)
 	}
 	if f == nil {
+		// A writer may have taken its delivery lock before obtaining the cache lock.
+		if target, resolveErr := filepath.EvalSymlinks(path); resolveErr == nil {
+			if fi, statErr := os.Stat(target + ".lock"); statErr == nil && time.Since(fi.ModTime()) <= dotlockStaleAt {
+				return fmt.Errorf("mbox rewrite may still be active: %s", path)
+			}
+		}
 		opened, openErr := os.Open(path)
 		if openErr != nil {
 			return openErr

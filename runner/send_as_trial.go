@@ -282,8 +282,9 @@ func (s SendAsService) awaitTrialArrivals(clients sendAsTrialClients, targets []
 			return
 		}
 		s.rep().Printf(".")
-		s.sleep(poll)
-		waited += poll
+		pause := min(poll, wait-waited)
+		s.sleep(pause)
+		waited += pause
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/sarielhp/feral/cache/dirlock"
@@ -57,8 +58,23 @@ func (s OutboxService) Remove(config *cfg_g.Config, id string) error {
 // refuses it.
 func (s OutboxService) Release(config *cfg_g.Config, id string) error {
 	return lockedOutbox(config, "outbox retry changes the queue; refused under --dry-run", func(dir string) error {
-		return outbox.Release(dir, id)
+		item, _, err := outbox.Get(dir, id)
+		if err != nil {
+			return err
+		}
+		acc, err := queuedAccount(config, item.Account)
+		if err != nil {
+			return err
+		}
+		return outbox.RetryAs(dir, id, *acc)
 	})
+}
+
+func queuedAccount(config *cfg_g.Config, name string) (*cfg_acc.AccountConfig, error) {
+	if config == nil {
+		return nil, cfg_g.ErrNoAccounts
+	}
+	return cfg_g.NamedAccount(config.Accounts, name)
 }
 
 // lockedOutbox runs change on the outbox directory under its lock, the one
@@ -138,22 +154,18 @@ type outboxSendClient struct {
 	acc    cfg_acc.AccountConfig
 }
 
-// recordFailure notes a failed attempt on the entry, except when the account
-// itself refused because it is read-only: that attempt never happened.
-// hold sets aside an entry whose send may have happened: the next flush --
-// every poll of feral watch -- would otherwise send it again, and a message
-// whose answer was lost would arrive twice. The user checks Sent and either
-// releases it (msg outbox retry) or removes it.
-func (s OutboxService) hold(dir string, res outbox.FlushResult) outbox.FlushResult {
-	if err := outbox.Hold(dir, res.ID); err != nil {
-		s.rep().Warnf("Outbox message %s may have been sent, and holding it failed (%v): remove it before the next flush if it was", res.ID, err)
-		return res
-	}
+// reportHeld reports an entry left held because its send may have happened: the
+// next flush -- every poll of feral watch -- would otherwise send it again, and
+// a message whose answer was lost would arrive twice. The user checks Sent and
+// either releases it (msg outbox retry) or removes it.
+func (s OutboxService) reportHeld(res outbox.FlushResult) outbox.FlushResult {
 	res.Held = true
 	s.rep().Warnf("Outbox message %s may have been sent; held. Check Sent, then 'feral msg outbox retry %s' or 'feral msg outbox rm %s'", res.ID, res.ID, res.ID)
 	return res
 }
 
+// recordFailure notes a failed attempt on the entry, except when the account
+// itself refused because it is read-only: that attempt never happened.
 func (s OutboxService) recordFailure(dir string, e outbox.Entry, account string, sendErr error) outbox.FlushResult {
 	if !errors.Is(sendErr, mailclient.ErrReadOnlyOperationBlocked) {
 		if err := outbox.RecordAttempt(dir, e.ID, sendErr); err != nil {
@@ -169,6 +181,19 @@ func (s OutboxService) flushEntry(config *cfg_g.Config, dir string, e outbox.Ent
 		return outbox.FlushResult{ID: e.ID, Account: e.Account, Subject: e.Subject, Success: false, Err: err.Error()}
 	}
 
+	owner, err := queuedAccount(config, item.Account)
+	if err != nil || item.Sender != outbox.SenderFor(*owner) {
+		if err == nil {
+			err = errors.New("sender changed or unverified")
+		}
+		res := s.recordFailure(dir, e, item.Account, fmt.Errorf("%w; verify the sender before an explicit outbox retry", err))
+		if holdErr := outbox.Hold(dir, e.ID); holdErr != nil {
+			res.Err += fmt.Sprintf("; could not hold: %v", holdErr)
+			return res
+		}
+		res.Held = true
+		return res
+	}
 	cached, ok := clients[item.Account]
 	if !ok {
 		build := s.SendClient
@@ -179,25 +204,38 @@ func (s OutboxService) flushEntry(config *cfg_g.Config, dir string, e outbox.Ent
 		if err != nil {
 			return s.recordFailure(dir, e, e.Account, err)
 		}
+		if acc == nil || !strings.EqualFold(acc.Name, item.Account) || outbox.SenderFor(*acc) != item.Sender {
+			return s.recordFailure(dir, e, item.Account, errors.New("the sending client selected another account"))
+		}
 		cached = outboxSendClient{client: client, acc: *acc}
 		clients[item.Account] = cached
 	}
 	client, acc := cached.client, cached.acc
 
+	// Held before it is sent, not after: a flush killed between the server's
+	// answer and the entry's removal left it to be sent again.
+	if err := outbox.Hold(dir, e.ID); err != nil {
+		return outbox.FlushResult{ID: e.ID, Account: acc.Name, Subject: e.Subject, Err: fmt.Sprintf("not sent: could not set it aside first: %v", err)}
+	}
 	if err := client.SendEmail(raw); err != nil {
 		res := s.recordFailure(dir, e, acc.Name, err)
-		if sendOutcomeUnknown(err) {
-			return s.hold(dir, res)
+		if mailclient.OutcomeUnknown(err) {
+			return s.reportHeld(res)
+		}
+		// Certainly not sent, so the next flush may try again.
+		if relErr := outbox.Release(dir, e.ID); relErr != nil {
+			s.rep().Warnf("Outbox message %s was not sent and stays held (%v); 'feral msg outbox retry %s' releases it", e.ID, relErr, e.ID)
+			res.Held = true
 		}
 		return res
 	}
 
 	contacts.RecordSentRecipients(config, raw)
 	res := outbox.FlushResult{ID: e.ID, Account: acc.Name, Subject: e.Subject, Success: true}
-	// A sent message left in the outbox is sent again by the next flush, so a
-	// failed removal is reported, not dropped.
+	// It is held, so no flush sends it again, but it would go on being listed as
+	// one that may not have been sent.
 	if err := outbox.Remove(dir, e.ID); err != nil {
-		res.Err = fmt.Sprintf("sent, but not removed from the outbox (remove %s before the next flush): %v", e.ID, err)
+		res.Err = fmt.Sprintf("sent, but not removed from the outbox (remove %s): %v", e.ID, err)
 		s.rep().Warnf("Outbox message %s was sent but could not be removed: %v", e.ID, err)
 		return res
 	}

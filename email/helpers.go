@@ -8,29 +8,36 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"golang.org/x/text/encoding/ianaindex"
 )
 
 // truncatedMarker stands in for a trailing encoded word that was cut off.
 const truncatedMarker = " […]"
 
 var (
-	encodedWordRegexp           = regexp.MustCompile(`=\?[a-zA-Z0-9_-]+(?:\*[a-zA-Z0-9_-]+)?\?[qQbB]\?[^?]*\?=`)
-	incompleteEncodedWordRegexp = regexp.MustCompile(`(?i)\s*=\?[a-z0-9_-]*(?:\?[a-z0-9_-]*(?:\?[^?]*)?)?$`)
+	encodedWordRegexp           = regexp.MustCompile(`=\?[a-zA-Z0-9_.:+-]+(?:\*[a-zA-Z0-9_-]+)?\?[qQbB]\?[^?]*\?=`)
+	incompleteEncodedWordRegexp = regexp.MustCompile(`(?i)\s*=\?[a-z0-9_.:+-]*(?:\?[a-z0-9_-]*(?:\?[^?]*)?)?$`)
 )
 
+// defaultCharsetReader decodes an encoded word in the charsets mailers name,
+// through lookupCharset as a body is: it asked the IANA registry alone, which
+// has no decoder for gb2312, ks_c_5601-1987 (Outlook's Korean) or cp1252 under
+// those names, and passed their bytes through as they were. The bytes of a
+// charset nobody knows become valid UTF-8.
 func defaultCharsetReader(charset string, input io.Reader) (io.Reader, error) {
-	enc, err := ianaindex.MIME.Encoding(charset)
-	if err != nil || enc == nil {
-		return input, nil
+	if enc := lookupCharset(charset); enc != nil {
+		return enc.NewDecoder().Reader(input), nil
 	}
-	decoder := enc.NewDecoder()
-	if decoder == nil {
-		return input, nil
+	data, err := io.ReadAll(input)
+	if err != nil {
+		return nil, err
 	}
-	return decoder.Reader(input), nil
+	return strings.NewReader(strings.ToValidUTF8(string(data), "\uFFFD")), nil
 }
+
+// latin1Word is a word that says ISO-8859-1. Go decodes one itself, by the
+// letter: the quotes and dashes mailers mean by 0x80-0x9F became control
+// characters and were dropped. Read as windows-1252, as every body is.
+var latin1Word = regexp.MustCompile(`(?i)^=\?iso-8859-1((?:\*[a-z0-9_-]+)?\?)`)
 
 // DecodeHeader decodes MIME encoded-word headers using the provided decoder.
 // It handles UTF-8, ISO-8859-1, and other character sets.
@@ -91,7 +98,7 @@ func decodeHeaderRaw(dec *mime.WordDecoder, val string) string {
 			})
 		}
 		word := normalized[start:end]
-		decoded, err := decoder.Decode(word)
+		decoded, err := decoder.Decode(latin1Word.ReplaceAllString(word, "=?windows-1252$1"))
 		if err == nil {
 			tokens = append(tokens, token{
 				text:      decoded,

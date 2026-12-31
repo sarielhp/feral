@@ -131,7 +131,7 @@ func TestRefreshInAVirtualViewReReadsTheSet(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("R in a saved-search view must reload the set")
 	}
-	m.Update(cmd())
+	drain(t, m, cmd)
 	if m.currentF != virtualFolderPrefix+"last" {
 		t.Errorf("currentF = %q, want the view left as it was", m.currentF)
 	}
@@ -158,7 +158,7 @@ func TestRefreshInARemoteSearchViewSearchesAndCompleteSetLoadsNoMore(t *testing.
 	if cmd == nil {
 		t.Fatal("R in a search view must re-run the query")
 	}
-	cmd()
+	drain(t, m, cmd)
 	mock := m.client.(*mailclient.MockMailClient)
 	if mock.LastSearchQuery != "q" || mock.LastSearchLimit != remoteSearchPageSize {
 		t.Errorf("R searched %q with limit %d, want q with %d", mock.LastSearchQuery, mock.LastSearchLimit, remoteSearchPageSize)

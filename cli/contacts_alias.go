@@ -22,23 +22,30 @@ import (
 func contactsAliasSubcmd(session *Session) clihelp.Command {
 	return clihelp.Command{
 		Name:        "alias",
-		Title:       "contacts alias <set|rm>",
-		Description: "Set or remove a contact alias.",
+		Title:       "contacts alias <set|rm|export|import|sync|log>",
+		Description: "Set, remove, export, import or sync aliases.",
 		LongDescription: "Give a contact a nickname, rename one by naming it, or remove one, in the contacts book " +
 			"(contacts.json) the TUI's alias browser edits. `contacts alias set <who> <alias>` takes an address, " +
 			"or an existing alias, which it then renames. A nickname another contact already answers to is " +
-			"refused unless --rename-old renames theirs to <alias>_old. Under --read-only this is allowed, as " +
-			"in the TUI, because it records nothing about the server; under --dry-run it is refused and " +
-			"nothing is written.",
-		UsageLine: "feral contacts alias <set|rm> ...",
+			"refused unless --rename-old renames theirs to <alias>_old. `contacts alias export` and `import` move " +
+			"the stamps as one block, `sync` does that between the machines in config.json over ssh, and `log` " +
+			"lists the stamps newest first. Under --read-only setting, removing and importing are allowed, as in " +
+			"the TUI, because they record nothing about the server; under --dry-run they are refused and nothing " +
+			"is written.",
+		UsageLine: "feral contacts alias <set|rm|export|import|sync|log> ...",
 		Subcommands: []clihelp.Command{
 			contactsAliasSetSubcmd(session),
 			contactsAliasRmSubcmd(session),
+			contactsAliasExportSubcmd(session),
+			contactsAliasImportSubcmd(session),
+			contactsAliasSyncSubcmd(session),
+			contactsAliasLogSubcmd(session),
 		},
 		Examples: []clihelp.Example{
 			{Line: "feral contacts alias set dror@example.com dror", Description: "Give Dror the alias dror"},
 			{Line: "feral contacts alias set dror d.cohen --rename-old", Description: "Rename another holder's dror to dror_old"},
 			{Line: "feral contacts alias rm dror", Description: "Remove the alias dror"},
+			{Line: "feral contacts alias sync", Description: "Sync aliases with your other machines"},
 		},
 	}
 }

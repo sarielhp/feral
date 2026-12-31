@@ -1,14 +1,20 @@
 package gmail
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+
+	"github.com/sarielhp/feral/cache/dirlock"
+
+	"strings"
 
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/report"
-	"strings"
 
 	gmailapi "google.golang.org/api/gmail/v1"
 )
@@ -51,14 +57,18 @@ func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID,
 
 	// Resolve target label ID
 	destLabelID := ""
-	labelsRes, err := srv.Users.Labels.List("me").Do()
-	if err != nil {
-		return "", fmt.Errorf("failed to list Gmail labels: %w", err)
-	}
-	for _, l := range labelsRes.Labels {
-		if strings.EqualFold(l.Name, targetLabel) {
-			destLabelID = l.Id
-			break
+	if id, ok := systemLabelID(targetLabel); ok {
+		destLabelID = id
+	} else {
+		labelsRes, listErr := srv.Users.Labels.List("me").Do()
+		if listErr != nil {
+			return "", fmt.Errorf("failed to list Gmail labels: %w", listErr)
+		}
+		for _, l := range labelsRes.Labels {
+			if strings.EqualFold(l.Name, targetLabel) {
+				destLabelID = l.Id
+				break
+			}
 		}
 	}
 
@@ -66,21 +76,60 @@ func (c *client) UploadRawEmail(rawBytes []byte, target label.Folder) (email.ID,
 		return "", fmt.Errorf("target label %q not found on Gmail server", targetLabel)
 	}
 
-	msg := &gmailapi.Message{
-		Raw:      base64.URLEncoding.EncodeToString(rawBytes),
-		LabelIds: []string{destLabelID},
-	}
+	return c.insertAndFile(srv, rawBytes, destLabelID)
+}
 
+// A filter can undo an insert. Retain that object's ID until its labels
+// confirm filing, so a later retry repairs the same object.
+func (c *client) insertAndFile(srv *gmailapi.Service, raw []byte, dest string) (email.ID, error) {
+	var marker string
+	if !c.config.AccountCache.IsZero() {
+		dir := filepath.Join(c.config.AccountCache.Path(), "gmail_filing")
+		digest := fmt.Sprintf("%x-%x", sha256.Sum256(raw), sha256.Sum256([]byte(dest)))
+		marker = filepath.Join(dir, digest)
+		release, err := dirlock.GuardFile(filepath.Join(dir, digest[:2]))
+		defer release()
+		if err != nil {
+			return "", err
+		}
+		saved, err := os.ReadFile(marker)
+		if err == nil {
+			if len(saved) == 0 {
+				return "", fmt.Errorf("empty pending Gmail upload record %s", marker)
+			}
+			return finishFiling(srv, &gmailapi.Message{Id: string(saved)}, dest, marker)
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	msg := &gmailapi.Message{Raw: base64.URLEncoding.EncodeToString(raw), LabelIds: []string{dest}}
 	inserted, err := srv.Users.Messages.Insert("me", msg).Do()
 	if err != nil {
 		return "", err
 	}
-	// The message is uploaded: a failure to undo a filter must not fail the
-	// upload, or a mover would upload it a second time.
-	if undoErr := undoFilterSorting(srv, inserted.Id, inserted.LabelIds, destLabelID); undoErr != nil {
-		c.rep.Warnf("Uploaded to %s, but could not undo a Gmail filter that re-filed it: %v", targetLabel, undoErr)
+	if inserted.Id == "" {
+		return "", fmt.Errorf("the Gmail API did not identify the inserted message")
 	}
-	return email.ID(inserted.Id), nil
+	if marker != "" {
+		if err := dirlock.AtomicWrite(marker, []byte(inserted.Id), 0600); err != nil {
+			return email.ID(inserted.Id), fmt.Errorf("message inserted on Gmail with ID %s, could not record pending filing: %w", inserted.Id, err)
+		}
+	}
+	return finishFiling(srv, inserted, dest, marker)
+}
+
+func finishFiling(srv *gmailapi.Service, inserted *gmailapi.Message, dest, marker string) (email.ID, error) {
+	id := email.ID(inserted.Id)
+	if err := undoFilterSorting(srv, inserted.Id, inserted.LabelIds, dest); err != nil {
+		return id, fmt.Errorf("message inserted on Gmail with ID %s, filing in %s remains unconfirmed: %w", id, dest, err)
+	}
+	if marker != "" {
+		if err := os.Remove(marker); err != nil {
+			return id, fmt.Errorf("cannot retire pending filing of %s: %w", id, err)
+		}
+	}
+	return id, nil
 }
 
 // undoFilterSorting puts an inserted message back where it was uploaded to.
@@ -98,6 +147,9 @@ func undoFilterSorting(srv *gmailapi.Service, id string, have []string, destLabe
 		if err != nil {
 			return fmt.Errorf("read labels back: %w", err)
 		}
+		if got.Id != id {
+			return fmt.Errorf("unexpected Gmail message ID while verifying labels for %s", id)
+		}
 		have = got.LabelIds
 	}
 	add, remove := filterCorrection(have, destLabelID)
@@ -106,8 +158,14 @@ func undoFilterSorting(srv *gmailapi.Service, id string, have []string, destLabe
 	}
 	slog.Debug("gmail upload: undoing filter", slog.String("id", id), slog.Any("labels", have),
 		slog.Any("add", add), slog.Any("remove", remove))
-	_, err := srv.Users.Messages.Modify("me", id, &gmailapi.ModifyMessageRequest{AddLabelIds: add, RemoveLabelIds: remove}).Do()
-	return err
+	updated, err := srv.Users.Messages.Modify("me", id, &gmailapi.ModifyMessageRequest{AddLabelIds: add, RemoveLabelIds: remove}).Do()
+	if err != nil {
+		return err
+	}
+	if add, remove := filterCorrection(updated.LabelIds, destLabelID); len(add)+len(remove) != 0 || updated.Id != id {
+		return fmt.Errorf("the Gmail API did not confirm the requested labels for %s", id)
+	}
+	return nil
 }
 
 // filterCorrection is what to add to and remove from a message carrying have

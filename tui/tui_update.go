@@ -111,6 +111,35 @@ func (m *tuiModel) resizeModalViewports(msg tea.WindowSizeMsg) {
 }
 
 func (m *tuiModel) handleFoldersLoaded(msg foldersLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.gen != 0 && msg.gen != m.foldersFetchGen {
+		return m, nil
+	}
+	var next tea.Cmd
+	m.foldersFetching = false
+	if m.foldersFetchPending {
+		m.foldersFetchPending = false
+		next = m.refreshFoldersCmd()
+	}
+	if msg.err != nil {
+		if len(m.folders) > 0 {
+			// Every move refreshes the counts behind its own status: a
+			// refresh that failed leaves the tree as it was, and must not
+			// put an error over "Archived", which happened.
+			slog.Warn("folder list refresh failed; keeping the one shown", slog.Any("error", msg.err))
+			return m, next
+		}
+		m.endFetchLoad()
+		m.err = msg.err
+		m.showError = true
+		return m, next
+	}
+	if len(msg.folders) == 0 {
+		return m, next
+	}
+	cursorFolder := ""
+	if m.cursor >= 0 && m.cursor < len(m.entries) && m.entries[m.cursor].Node != nil {
+		cursorFolder = m.entries[m.cursor].Node.FullName
+	}
 	folders := msg.folders
 	// The synthetic views -- All Inboxes, and Flagged beside it --
 	// belong in the tree the folder pane shows (the global one);
@@ -144,23 +173,34 @@ func (m *tuiModel) handleFoldersLoaded(msg foldersLoadedMsg) (tea.Model, tea.Cmd
 	transferExpandedStates(m.tree, newTree)
 	m.tree = newTree
 	m.buildEntries()
+	if cursorFolder != "" {
+		for i, e := range m.entries {
+			if e.Node != nil && e.Node.FullName == cursorFolder {
+				m.cursor = i
+				break
+			}
+		}
+	}
 	targetFolder := "INBOX"
 	if m.client != nil {
 		targetFolder = m.client.InboxFolder().String()
 	}
-	resolved := label.ResolveFolder(folders, m.currentF, targetFolder)
-	if isUnifiedInbox(m.currentF) {
-		resolved = UnifiedInboxFolder
-	}
-	if isFlaggedTreeFolder(resolved) && !isFlaggedTreeFolder(m.currentF) {
-		// The tree's Flagged entry is a view, never the folder a
-		// load lands on: resolve again over the server's folders.
-		resolved = label.ResolveFolder(msg.folders, targetFolder, "INBOX")
+	resolved := m.currentF
+	if !isSearchView(m.currentF) && !isVirtualView(m.currentF) {
+		resolved = label.ResolveFolder(folders, m.currentF, targetFolder)
+		if isUnifiedInbox(m.currentF) {
+			resolved = UnifiedInboxFolder
+		}
+		if isFlaggedTreeFolder(resolved) && !isFlaggedTreeFolder(m.currentF) {
+			// The tree's Flagged entry is a view, never the folder a
+			// load lands on: resolve again over the server's folders.
+			resolved = label.ResolveFolder(msg.folders, targetFolder, "INBOX")
+		}
 	}
 	slog.Info("Update foldersLoadedMsg alignment", slog.String("oldCurrentF", m.currentF), slog.String("resolved", resolved), slog.String("targetFolder", targetFolder))
 	if resolved != m.currentF {
-		m.currentF = resolved
-		m.selectedID = ""
+		m.setCurrentFolder(resolved)
+		m.clearFolderRows()
 		m.loadCachedEmailsForFolder(m.currentF)
 		if !m.loadIsMutation() {
 			m.showLoad = ""
@@ -168,9 +208,13 @@ func (m *tuiModel) handleFoldersLoaded(msg foldersLoadedMsg) (tea.Model, tea.Cmd
 				m.showLoad = "Downloading..."
 			}
 		}
-		return m, m.loadEmailsCmd(m.currentF)
+		cmd := m.loadEmailsCmd(m.currentF)
+		if next != nil {
+			cmd = tea.Batch(cmd, next)
+		}
+		return m, cmd
 	}
-	return m, nil
+	return m, next
 }
 
 func (m *tuiModel) updateSelectionAfterEmailsLoaded() {
@@ -194,7 +238,13 @@ func (m *tuiModel) updateSelectionAfterEmailsLoaded() {
 	}
 	m.folderJustChanged = false
 	if !found {
-		m.eIdx = len(m.emails) - 1
+		// From the reader, the next message is the one after the row that
+		// left, not the end of the list.
+		if m.mode == modeDetail && !justChanged {
+			m.eIdx = min(max(0, m.eIdx), len(m.emails)-1)
+		} else {
+			m.eIdx = len(m.emails) - 1
+		}
 		if justChanged {
 			m.eIdx = m.openingIndex()
 		}
@@ -213,6 +263,7 @@ func (m *tuiModel) handleEmailsLoaded(msg emailsLoadedMsg) (tea.Model, tea.Cmd) 
 	if msg.folder != "" && msg.folder != m.currentF {
 		return m, nil
 	}
+	shownKey := m.scopedSelection(m.selectedID)
 	shownID := m.selectedID // the message triage's body shows, before the reload moves the cursor
 	slog.Info("emailsLoadedMsg replacing rawEmails", slog.Int("incomingEmails", len(msg.emails)), slog.Int("prevRawEmails", len(m.rawEmails)))
 	if msg.mergeFlags {
@@ -229,7 +280,7 @@ func (m *tuiModel) handleEmailsLoaded(msg emailsLoadedMsg) (tea.Model, tea.Cmd) 
 	m.reapplyFlagEdits(msg.flagGen)
 	var filtered []email.Email
 	for _, e := range msg.emails {
-		if _, pending := m.pendingEmails[e.ID]; !pending {
+		if _, pending := m.pendingEmails[m.rowKey(e)]; !pending {
 			filtered = append(filtered, e)
 		}
 	}
@@ -238,9 +289,21 @@ func (m *tuiModel) handleEmailsLoaded(msg emailsLoadedMsg) (tea.Model, tea.Cmd) 
 		// so it replaces the rows Esc will put back, not the ones shown.
 		m.savedRawEmails = filtered
 	} else {
+		wasListed := m.listsMessage(m.openID)
 		m.rawEmails = filtered
 		m.rebuildVisibleEmails()
+		justChanged := m.folderJustChanged
 		m.updateSelectionAfterEmailsLoaded()
+		if !justChanged && isUnifiedInbox(m.currentF) {
+			for i, row := range m.emails {
+				if m.rowKey(row) == shownKey {
+					m.eIdx, m.selectedID = i, row.ID
+					m.adjustScrollOffset()
+					break
+				}
+			}
+		}
+		m.noteOpenAfterReload(wasListed)
 	}
 	m.endFetchLoad()
 	slog.Info("emailsLoadedMsg DONE", slog.String("currentF", m.currentF), slog.Int("visibleEmails", len(m.emails)))
@@ -248,6 +311,11 @@ func (m *tuiModel) handleEmailsLoaded(msg emailsLoadedMsg) (tea.Model, tea.Cmd) 
 	var cmds []tea.Cmd
 	if cmd := m.triageAfterReload(shownID); cmd != nil {
 		cmds = append(cmds, cmd)
+	}
+	if m.splitPreview && m.mode == modeIndex && !m.triageOpen && shownID != "" && m.selectedID != "" && m.scopedSelection(m.selectedID) != shownKey {
+		// The previewed message left the folder: preview the row the keys
+		// now act on.
+		cmds = append(cmds, m.openPreviewCurrentEmail())
 	}
 	if len(msg.classifyIDs) > 0 {
 		cmds = append(cmds, m.bgClassifyCmd(msg.classifyIDs))
@@ -268,14 +336,29 @@ func (m *tuiModel) handleDetailLoaded(msg detailMsg) (tea.Model, tea.Cmd) {
 	// guard applies when the selection names a listed row, which is
 	// every load the UI dispatches; a load applied with no listed
 	// selection (a harness driving the pane directly) still applies.
+	if msg.owner != "" && msg.owner != m.ownerKey(m.currentEmailID()) {
+		return m, nil
+	}
 	if msg.id != "" && m.findEmailByID(m.currentEmailID()) != nil && msg.id != m.currentEmailID() {
 		return m, nil
 	}
+	if m.mode == modeDetail && msg.id != "" && m.openID != "" && msg.id != m.openID {
+		return m, nil
+	}
+	m.detailID = msg.id
 	m.detailH = msg.headers
 	m.detailFields = msg.fields
 	m.detail = msg.body
 	m.detailCrypto = msg.crypto
+	m.attachmentOwner, m.attachmentOriginal = msg.owner, msg.original
 	m.attachments = msg.attachments
+	m.attachmentKeys = nil
+	if len(m.attachments) > 0 && msg.owner != "" {
+		if account, err := m.attachmentCache(); err == nil {
+			m.attachments = m.visibleParts(account, msg.attachments)
+		}
+	}
+
 	m.rightVpAttFilename = ""
 	m.attachmentDrawer = false
 	m.detailSplitOpen = false
@@ -312,9 +395,12 @@ func (m *tuiModel) handleDetailLoaded(msg detailMsg) (tea.Model, tea.Cmd) {
 // it elsewhere. In a saved set the list *is* the set, so the set stops listing
 // it too: otherwise a refresh would bring back the row the user just moved.
 func (m *tuiModel) removeEmailFromList(id email.ID) {
-	m.dropFromSavedSet([]email.ID{id})
+	owner, _ := splitScope(id)
+	if owner == "" {
+		m.dropFromSavedSet([]email.ID{id})
+	}
 	for i, e := range m.emails {
-		if e.ID == id {
+		if m.rowKey(e) == id {
 			m.emails = append(m.emails[:i], m.emails[i+1:]...)
 			break
 		}
@@ -331,7 +417,8 @@ func (m *tuiModel) removeEmailFromList(id email.ID) {
 func (m *tuiModel) handleDoneMsg(msg doneMsg) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
 	m.removeEmailFromList(msg.id)
-	return m, m.loadEmailsCmd(m.currentF)
+	m.restoreThreadExpansion(msg.id)
+	return m, m.withFolderRefresh(m.loadEmailsCmd(m.currentF))
 }
 
 func (m *tuiModel) handleSpamDone(msg spamDoneMsg) (tea.Model, tea.Cmd) {
@@ -344,8 +431,10 @@ func (m *tuiModel) handleSpamDone(msg spamDoneMsg) (tea.Model, tea.Cmd) {
 func (m *tuiModel) handleRemoveDone(id email.ID, verb string, undo *undoBatch) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
 	m.removeEmailFromList(id)
+	_, backendID := splitScope(id)
+	m.restoreThreadExpansion(backendID)
 	m.reportUndoable(verb, undo)
-	return m, m.triageAdvanceAfterDone(id)
+	return m, m.withFolderRefresh(m.triageAdvanceAfterDone(backendID))
 }
 
 // handleMarkedSpamDone drops the moved messages from the index: the server
@@ -370,6 +459,9 @@ func (m *tuiModel) handleMarkedSpamDone(msg markedSpamDoneMsg) (tea.Model, tea.C
 		m.showError = true
 	}
 	m.saveStatusTime = time.Now()
+	if moved > 0 {
+		return m, m.withFolderRefresh(nil)
+	}
 	return m, nil
 }
 
@@ -402,15 +494,16 @@ func (m *tuiModel) handleSpamClassified(msg spamClassifiedMsg) (tea.Model, tea.C
 
 func (m *tuiModel) handleUnspamDone(msg unspamDoneMsg) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
+	m.forgetUndo([]email.ID{msg.id})
 	for i, e := range m.rawEmails {
-		if e.ID == msg.id {
+		if m.rowKey(e) == msg.id {
 			m.rawEmails[i].IsSpam = false
 			m.rawEmails[i].IsPolitical = false
 			m.rawEmails[i].IsBlacklisted = false
 		}
 	}
 	for i, e := range m.emails {
-		if e.ID == msg.id {
+		if m.rowKey(e) == msg.id {
 			m.emails[i].IsSpam = false
 			m.emails[i].IsPolitical = false
 			m.emails[i].IsBlacklisted = false
@@ -418,7 +511,7 @@ func (m *tuiModel) handleUnspamDone(msg unspamDoneMsg) (tea.Model, tea.Cmd) {
 	}
 	if !strings.EqualFold(m.currentF, "inbox") {
 		for i, e := range m.emails {
-			if e.ID == msg.id {
+			if m.rowKey(e) == msg.id {
 				m.emails = append(m.emails[:i], m.emails[i+1:]...)
 				break
 			}
@@ -431,7 +524,10 @@ func (m *tuiModel) handleUnspamDone(msg unspamDoneMsg) (tea.Model, tea.Cmd) {
 	} else {
 		m.selectedID = ""
 	}
-	return m, nil
+	m.restoreThreadExpansion(msg.id)
+	m.saveStatus = "Unspammed; moved to Inbox"
+	m.saveStatusTime = time.Now()
+	return m, m.withFolderRefresh(nil)
 }
 
 func (m *tuiModel) handleArchiveDone(msg archiveDoneMsg) (tea.Model, tea.Cmd) {
@@ -444,16 +540,22 @@ func (m *tuiModel) handleDeleteDone(msg deleteDoneMsg) (tea.Model, tea.Cmd) {
 
 func (m *tuiModel) handleBlockDone(msg blockDoneMsg) (tea.Model, tea.Cmd) {
 	m.showLoad = ""
-	if msg.err != nil {
-		m.err = msg.err
-		m.showError = true
-		return m, nil
+	if msg.err != nil && !msg.moved {
+		// As every refused action: the row comes back, and the status set at
+		// the key does not go on claiming a block.
+		m.saveStatus = ""
+		return m.handleErrMsg(errMsg{id: msg.id, err: msg.err})
 	}
 	m.removeEmailFromList(msg.id)
+	m.restoreThreadExpansion(msg.id)
 	m.screenerDropIDs([]email.ID{msg.id})
 	m.saveStatus = "Blocked " + msg.senderEmail + m.recordFinal("Blocked a sender", "blocking is a rule change", []email.ID{msg.id}, 1)
 	m.saveStatusTime = time.Now()
-	return m, nil
+	if msg.err != nil { // the message was filed, but the server's rule was not set
+		m.err = msg.err
+		m.showError = true
+	}
+	return m, m.withFolderRefresh(nil)
 }
 
 func (m *tuiModel) handleSaveEmailDone(msg saveEmailDoneMsg) (tea.Model, tea.Cmd) {
@@ -467,11 +569,14 @@ func (m *tuiModel) handleSaveEmailDone(msg saveEmailDoneMsg) (tea.Model, tea.Cmd
 			m.err = msg.err
 			m.showError = true
 		}
-		return m, nil
+		return m, m.withFolderRefresh(nil)
 	}
 	m.reportActionOutcome(msg.err,
 		fmt.Sprintf("failed to save message to %s", msg.folder),
 		fmt.Sprintf("Saved message to %s", msg.folder))
+	if msg.err == nil {
+		return m, m.withFolderRefresh(nil)
+	}
 	return m, nil
 }
 
@@ -486,6 +591,7 @@ func (m *tuiModel) handleErrMsg(msg errMsg) (tea.Model, tea.Cmd) {
 	// server still holds it in.
 	if msg.id != "" {
 		m.removePending(msg.id)
+		m.restoreThreadExpansion(msg.id)
 	}
 	// A failed load brings no restored message back to step onto.
 	m.triageRestoreID = ""
@@ -573,7 +679,7 @@ func (m *tuiModel) handleEmailSent(msg emailSentMsg) (tea.Model, tea.Cmd) {
 	var cmd, toast tea.Cmd
 	if sameSession {
 		quit := m.standaloneCompose || m.compose.quitAfterSend
-		encrypted := m.compose.Encrypt
+		encrypted, client := m.compose.Encrypt, m.composeClient()
 		m.showList()
 		m.compose = nil
 		m.saveStatus = "Email sent successfully!" + m.recordFinal("Sent a message", "a sent message cannot be recalled", nil, 1)
@@ -581,7 +687,7 @@ func (m *tuiModel) handleEmailSent(msg emailSentMsg) (tea.Model, tea.Cmd) {
 		toast = m.showSentToast()
 		// The server copy is now a draft of a sent message: retire it,
 		// after any upload still in flight has landed.
-		req := syncRequest{kind: syncRetire, client: m.client, encrypted: encrypted}
+		req := syncRequest{kind: syncRetire, client: client, encrypted: encrypted}
 		if quit {
 			cmd = m.requestQuitAfterSync(msg.session, req)
 		} else {
@@ -784,6 +890,8 @@ func (m *tuiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleRuleMsg(msg)
 	case undoDoneMsg:
 		return m.handleUndoDone(msg)
+	case originalFetchedMsg:
+		return m.handleOriginalFetched(msg)
 	case composeEditorFinishedMsg:
 		return m.handleComposeEditorFinished(msg)
 	case draftSyncedMsg:
@@ -821,9 +929,7 @@ func (m *tuiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case messageReadyForPipeMsg:
 		return m.handleMessageReadyForPipe(msg)
 	case pipeFinishedMsg:
-		m.reportActionOutcome(msg.err,
-			fmt.Sprintf("pipe to %q failed", msg.cmd),
-			fmt.Sprintf("Piped message to %q", msg.cmd))
+		m.reportPipeOutcome(msg)
 		return m, nil
 	case bulkArchiveDoneMsg, bulkDeleteDoneMsg, bulkMarkReadDoneMsg, bulkSpamDoneMsg, bulkFlagDoneMsg:
 		return m.handleBulkDone(msg)

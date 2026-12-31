@@ -94,6 +94,7 @@ func accountsOf(doc map[string]any) []string {
 
 const machineA = `{"format":1,"download_dir":"/a/cache","editor":"vim","password":"` + syncMarker + `",
 	"limit":50,"my_emails":["me@example.com"],"llm":{"model":"m1","api_key":"` + syncMarker + `"},
+	"machines":{"tvalis":{"ssh":"tvalis"}},"this_machine":"a",
 	"accounts":[{"name":"work","type":"jmap","username":"u@example.com","password":"` + syncMarker + `"},
 		{"name":"box","type":"mbox","path":"/a/mail.mbox"}]}`
 
@@ -129,7 +130,8 @@ func TestSync_FirstExportCarriesNoSecretOrMachineKey(t *testing.T) {
 			return err
 		}
 		data, _ := os.ReadFile(p)
-		for _, banned := range []string{syncMarker, "/a/cache", "vim", "read_only", "mail.mbox", `"box"`} {
+		for _, banned := range []string{syncMarker, "/a/cache", "vim", "read_only", "mail.mbox", `"box"`,
+			"tvalis", "this_machine"} {
 			if strings.Contains(string(data), banned) {
 				t.Errorf("%s holds %q", p, banned)
 			}
@@ -153,6 +155,9 @@ func TestSync_AnotherMachineTakesTheSharedStateAndKeepsItsOwn(t *testing.T) {
 	top := b.doc("config.json")
 	if top["download_dir"] != "/b/cache" || top["editor"] != "emacs" {
 		t.Errorf("machine B's own settings changed: %v", top)
+	}
+	if top["machines"] != nil || top["this_machine"] != nil {
+		t.Errorf("machine A's registry travelled to B: %v", top)
 	}
 	if top["limit"] != float64(50) || !slices.Equal(accountsOf(top), []string{"work"}) {
 		t.Errorf("machine B config = %v; want limit 50 and account work, no mbox account", top)

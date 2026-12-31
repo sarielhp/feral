@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/sarielhp/feral/cache/dirlock"
 	"github.com/sarielhp/feral/cfg_acc"
 )
 
@@ -213,7 +214,7 @@ func migrateGlobalEntities(fc *FileConfig) bool {
 		return false
 	}
 
-	fmt.Printf("[*] Migrating global rules/whitelist/blacklist to account-level...\n")
+	fmt.Fprintf(os.Stderr, "[*] Migrating global rules/whitelist/blacklist to account-level...\n")
 	for i := range *fc.Accounts {
 		acc := &(*fc.Accounts)[i]
 		if fc.Whitelist != nil && len(*fc.Whitelist) > 0 {
@@ -324,6 +325,22 @@ func SeedFileConfig() *FileConfig {
 }
 
 func loadOrInitFileConfig(configPath string, config *Config, noWrite bool) (*FileConfig, error) {
+	if !noWrite {
+		release, err := dirlock.GuardFile(configPath)
+		defer release()
+		if err != nil {
+			return nil, err
+		}
+		if err := checkNoPendingRename(filepath.Dir(configPath)); err != nil {
+			return nil, err
+		}
+	}
+	return readOrSeedConfig(configPath, config, noWrite)
+}
+
+// readOrSeedConfig establishes the initial configuration, including the
+// reload check after saving defaults. A writable caller holds the lock.
+func readOrSeedConfig(configPath string, config *Config, noWrite bool) (*FileConfig, error) {
 	configExists := true
 	if _, errStat := os.Stat(configPath); os.IsNotExist(errStat) {
 		configExists = false
@@ -350,7 +367,7 @@ func loadOrInitFileConfig(configPath string, config *Config, noWrite bool) (*Fil
 		if errRead != nil {
 			return nil, fmt.Errorf("error reading config file %s: %w", configPath, errRead)
 		}
-		loadedFc, errLoad := LoadConfigFile(configPath)
+		loadedFc, errLoad := loadFile(configPath, !noWrite)
 		if errLoad != nil {
 			return nil, fmt.Errorf("error loading config: %w", errLoad)
 		}
@@ -509,6 +526,8 @@ func applyFileToolPrefs(config *Config, fc *FileConfig) {
 		config.AttachmentSaveDir = fc.AttachmentSaveDir
 	}
 	config.SyncDir = fc.SyncDir
+	config.Machines = fc.Machines
+	config.ThisMachine = fc.ThisMachine
 	if fc.SaveLocations != nil {
 		config.SaveLocations = fc.SaveLocations
 	}

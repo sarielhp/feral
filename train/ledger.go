@@ -200,6 +200,23 @@ func (l *Ledger) Remove(id string) (bool, error) {
 	return true, nil
 }
 
+// RemoveAll drops ids and reports how many were recorded.
+func (l *Ledger) RemoveAll(ids []string) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	removed := 0
+	err := l.saveWithMergeLocked(func(recorded map[string]bool) {
+		for _, id := range ids {
+			if recorded[id] {
+				removed++
+				delete(recorded, id)
+			}
+		}
+	})
+	return removed, err
+}
+
 // Save writes the ledger as a sorted JSON array, replacing whichever shape was
 // there before.
 func (l *Ledger) Save() error {

@@ -73,7 +73,9 @@ func preselected(book *contacts.Book, addrs []string) []contacts.ScoredContact {
 		}
 		name, addr := splitAddress(entry)
 		if c := contacts.FindByAddress(book, addr); c != nil {
-			out = append(out, contacts.ScoredContact{Contact: *c})
+			selected := *c
+			selected.Emails = []string{addr}
+			out = append(out, contacts.ScoredContact{Contact: selected})
 			continue
 		}
 		out = append(out, contacts.ScoredContact{Contact: contacts.Contact{Name: name, Emails: []string{addr}}})

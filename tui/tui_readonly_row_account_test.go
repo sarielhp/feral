@@ -97,8 +97,8 @@ func TestMuteRefusedForRefusingAccount(t *testing.T) {
 			m := muteModel(t)
 			tc.apply(m)
 			m.Update(runeKey("M"))
-			if !m.showError || m.err == nil || !strings.Contains(m.err.Error(), "Read-Only") {
-				t.Errorf("M on a refusing account: err %v, want the read-only refusal", m.err)
+			if m.showError || m.err != nil || !strings.Contains(m.notice, "Simulated: would mute") {
+				t.Errorf("M on a refusing account: notice %q, err %v; want the read-only would notice", m.notice, m.err)
 			}
 			if got := mutedRoots(t, m); len(got) != 0 {
 				t.Errorf("a refused mute wrote %v", got)
@@ -114,7 +114,7 @@ func TestMuteRefusedForRefusingAccount(t *testing.T) {
 		t.Fatalf("setup mute = %v, want one muted thread", got)
 	}
 	m.cfg.Accounts[0].ReadOnly = true
-	m.showError, m.err = false, nil
+	m.showError, m.err, m.notice = false, nil, ""
 	m.Update(runeKey("M"))
 	if m.showError {
 		t.Errorf("unmuting under read-only was refused: %v", m.err)
@@ -158,10 +158,19 @@ func TestSubjectSuggestionRefusedUnderReadOnly(t *testing.T) {
 			}
 
 			// A send with an empty subject must not ask the model
-			// either: it falls through to the empty-subject warning.
-			m3, sendCmd := m.sendComposeEmailCmd()
-			if sendCmd != nil || m3.(*tuiModel).compose.suggestingSubject {
-				t.Errorf("send under %s started a suggestion (cmd %v)", mode.name, sendCmd != nil)
+			// either: the subject is guessed here, which sends nothing
+			// anywhere, and the send waits for its confirmation. F4 above
+			// filled the subject, so the send starts from a fresh draft.
+			m, _ = composeWithoutSubject(t, server.URL)
+			mode.apply(m)
+			m3, _ := m.sendComposeEmailCmd()
+			sent := m3.(*tuiModel).compose
+			if sent.suggestingSubject {
+				t.Errorf("send under %s started a suggestion", mode.name)
+			}
+			if sent.Subject != "q3_budget.xlsx" || !sent.subjectGuessed || !sent.SendConfirm {
+				t.Errorf("send under %s: subject=%q guessed=%v confirm=%v; want the guess, awaiting confirmation",
+					mode.name, sent.Subject, sent.subjectGuessed, sent.SendConfirm)
 			}
 			if *userMsg != "" {
 				t.Errorf("send under %s sent the message to the LLM: %q", mode.name, *userMsg)

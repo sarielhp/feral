@@ -239,7 +239,7 @@ func TestDraftSync_DiscardPromptDoesNotTakeEnter(t *testing.T) {
 	}
 }
 
-// Enter used to send from the compose screen and from the send question;
+// Enter is the safe no on the send question, as on every yes/no dialog;
 // only y sends.
 func TestDraftSync_EnterDoesNotSend(t *testing.T) {
 	m, mock := composeWithTrash(t)
@@ -249,8 +249,8 @@ func TestDraftSync_EnterDoesNotSend(t *testing.T) {
 	if m.compose.sending || len(mock.SentRawEmails) != 0 {
 		t.Fatal("Enter sent the message; only y may")
 	}
-	if !m.compose.SendConfirm {
-		t.Error("Enter closed the send question")
+	if m.compose.SendConfirm {
+		t.Error("Enter left the send question open; Enter is no and closes it")
 	}
 }
 

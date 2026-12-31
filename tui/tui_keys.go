@@ -421,12 +421,8 @@ func (m *tuiModel) openPreviewCurrentEmail() tea.Cmd {
 	m.detailVpDirty = true
 	m.vp.GotoTop()
 	var cmds []tea.Cmd
-	if !m.emails[m.eIdx].IsRead {
-		m.emails[m.eIdx].IsRead = true
-		m.noteRead(m.emails[m.eIdx].ID, true)
-		if cmd := m.markAsReadCmd(m.emails[m.eIdx].ID); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
+	if cmd := m.markReadOnOpen(m.eIdx); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
 	m.clearDetailHeaders()
 	m.detailCrypto = nil

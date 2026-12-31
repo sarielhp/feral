@@ -77,7 +77,11 @@ func notificationText(news []Notification) (string, string) {
 			lines = append(lines, fmt.Sprintf("…and %d more", len(news)-notifyListed))
 			break
 		}
-		lines = append(lines, markupEscaper.Replace(n.From+": "+n.Subject))
+		line := n.Subject
+		if n.From != "" { // a notice about several messages names no sender
+			line = n.From + ": " + n.Subject
+		}
+		lines = append(lines, markupEscaper.Replace(line))
 	}
 	return title, strings.Join(lines, "\n")
 }

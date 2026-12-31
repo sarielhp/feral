@@ -69,7 +69,7 @@ func (s *session) buildSandbox() string {
 	}
 	// ${0##*/} rather than basename: the stub runs on the sandbox PATH, where
 	// basename is not, and every line came out blank.
-	stub := "#!/bin/sh\nprintf '%s\\n' \"${0##*/} $*\" >> '" + s.toolLog + "'\nexit 1\n"
+	stub := "#!/bin/sh\nprintf '%s\\n' \"${0##*/} $*\" >> \"${FERAL_SANDBOX_LOG:-" + s.toolLog + "}\"\nexit 1\n"
 	for _, name := range sandboxStubs {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(stub), 0o700); err != nil {
 			s.t.Fatal(err)

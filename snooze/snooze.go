@@ -246,6 +246,11 @@ func snoozeOne(c Client, req Request, folder label.Folder, item Item) (Entry, er
 	}
 	if err := c.MoveEmail([]email.ID{item.ID}, label.FromServer(item.Folder), folder); err != nil {
 		moveErr := fmt.Errorf("move to %s: %w", folder, err)
+		if mailclient.OutcomeUnknown(err) {
+			// The server may have moved it. The record is the only thing that
+			// brings it back, and waking one that never left is harmless.
+			return Entry{}, fmt.Errorf("%w; it may have been moved, so its snooze until %s is kept", moveErr, req.Until.Local().Format("2006-01-02 15:04"))
+		}
 		if undoErr := withdraw(req, item.ID, previous); undoErr != nil {
 			return Entry{}, errors.Join(moveErr, fmt.Errorf("the snooze record could not be put back: %w", undoErr))
 		}
@@ -258,9 +263,18 @@ func snoozeOne(c Client, req Request, folder label.Folder, item Item) (Entry, er
 // replaced -- a message snoozed before keeps its record -- or removes the new
 // one.
 func withdraw(req Request, id email.ID, previous *Entry) error {
-	if previous != nil {
-		_, err := Put(req.Root, *previous, false)
-		return err
-	}
-	return Remove(req.Root, req.Account, id)
+	return update(req.Root, func(f *File) bool {
+		for i, entry := range f.Entries {
+			if !entry.same(req.Account, id) || !entry.Until.Equal(req.Until) || !entry.SnoozedAt.Equal(req.Now) {
+				continue
+			}
+			if previous != nil {
+				f.Entries[i] = *previous
+			} else {
+				f.Entries = append(f.Entries[:i], f.Entries[i+1:]...)
+			}
+			return true
+		}
+		return false
+	})
 }

@@ -61,7 +61,7 @@ func localNeedsQuotes(local string) bool {
 }
 
 // addressParser parses address headers as they arrive: an RFC 2047 name is
-// decoded in any charset the ianaindex knows. net/mail's own parser knows only
+// decoded in any charset lookupCharset knows. net/mail's own parser knows only
 // UTF-8, ISO-8859-1 and US-ASCII, and refuses the whole header for any other --
 // a Croatian name in ISO-8859-2 lost every recipient beside it.
 var addressParser = mail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: defaultCharsetReader}}

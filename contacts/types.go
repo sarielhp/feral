@@ -81,6 +81,9 @@ type Book struct {
 	// them here instead of bringing them back; see Remove and Unhide.
 	Hidden  []Contact `json:"hidden,omitempty"`
 	Updated time.Time `json:"updated"`
+	// AliasStamps records when each user alias last changed; nil means this
+	// book predates the table and the next Update seeds it.
+	AliasStamps *AliasStamps `json:"alias_stamps,omitempty"`
 }
 
 // NewBook returns an empty Book initialized with current timestamp.

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -52,15 +53,13 @@ func RunScanOnAccounts(out io.Writer, opts scan.Options, config *cfg_g.Config, l
 		reports = append(reports, folderReports...)
 		return false, nil
 	})
-	if err != nil {
-		return totalMoved, err
-	}
 	// One JSON document across every account scanned: a per-account array
 	// would concatenate into invalid JSON the moment -A named more than one.
-	if opts.JSON {
-		return totalMoved, scan.MarshalReports(out, reports)
+	// It holds what was scanned when another account failed, too.
+	if opts.JSON && (err == nil || len(reports) > 0) {
+		err = errors.Join(err, scan.MarshalReports(out, reports))
 	}
-	return totalMoved, nil
+	return totalMoved, err
 }
 
 // showByMessageID displays arg as a message ID, fetched through the
@@ -109,10 +108,16 @@ func showMessageByRef(opts show.Options, out io.Writer, config *cfg_g.Config, re
 		clients = append(clients, client)
 		return false, nil
 	})
-	if err != nil {
+	if len(clients) == 0 && err != nil {
 		return err
 	}
-	return showRefFromClients(opts, out, clients, ref)
+	// An account that could not be opened matters only if the others do not
+	// hold the message.
+	shown := showRefFromClients(opts, out, clients, ref)
+	if shown == nil {
+		return nil
+	}
+	return errors.Join(shown, err)
 }
 
 // showRefFromClients looks ref up in each client's cache, then -- for a full
@@ -178,15 +183,12 @@ func RunShowOnAccounts(opts show.Options, out io.Writer, config *cfg_g.Config, l
 		listings = append(listings, found...)
 		return false, nil
 	})
-	if err != nil {
-		return err
-	}
 	// One JSON document across every folder and account, as scan does it; a
 	// target message has already been written as its own object.
-	if opts.JSON && targetMsgID == "" {
-		return show.MarshalListings(out, listings)
+	if opts.JSON && targetMsgID == "" && (err == nil || len(listings) > 0) {
+		err = errors.Join(err, show.MarshalListings(out, listings))
 	}
-	return nil
+	return err
 }
 
 // runShowVirtualMailbox lists a saved result set. A saved set belongs to the
@@ -231,6 +233,11 @@ func ExportRulesToFile(rep report.Reporter, config *cfg_g.Config, filePath strin
 		return fmt.Errorf("failed to marshal rules: %w", err)
 	}
 
+	// --dry-run promises no writes at all, a file the user named included.
+	if config.DryRun {
+		rep.Infof("[DRY-RUN] Would export %d rule(s) to %s\n", len(rules), filePath)
+		return nil
+	}
 	if err := os.WriteFile(filePath, rulesBytes, 0600); err != nil {
 		return fmt.Errorf("failed to write rules to file %s: %w", filePath, err)
 	}

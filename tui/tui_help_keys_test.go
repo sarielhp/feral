@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -17,28 +18,34 @@ import (
 // width: a description cut at the frame would never be shown whole.
 func TestHelp_EveryDescriptionIsReachable(t *testing.T) {
 	t.Parallel()
+	byScreen := map[string][]string{}
+	for _, e := range helpModel(t).helpEntries() {
+		byScreen[e.screen] = append(byScreen[e.screen], e.desc)
+	}
 	widths := []int{120}
 	for w := 80; w <= 100; w += 2 {
 		widths = append(widths, w)
 	}
 	for _, width := range widths {
-		for i, scr := range helpScreens {
+		t.Run(fmt.Sprintf("w%d", width), func(t *testing.T) {
+			t.Parallel()
 			m := helpModel(t)
-			m.width, m.height = width, 40
-			m.showHelp, m.helpSection = true, i
-			var seen strings.Builder
-			for m.helpScroll = 0; m.helpScroll <= helpScrollBound(m); m.helpScroll++ {
-				seen.WriteString(stripANSI(m.View()))
-			}
-			for _, e := range m.helpEntries() {
-				if e.screen != scr.name {
-					continue
+			m.width, m.height, m.showHelp = width, 40, true
+			for i, scr := range helpScreens {
+				m.helpSection = i
+				bound := helpScrollBound(m)
+				var seen strings.Builder
+				for m.helpScroll = 0; m.helpScroll <= bound; m.helpScroll++ {
+					seen.WriteString(stripANSI(m.View()))
 				}
-				if !strings.Contains(seen.String(), e.desc) {
-					t.Errorf("%dx40 %s: %q never shown", width, scr.name, e.desc)
+				shown := seen.String()
+				for _, desc := range byScreen[scr.name] {
+					if !strings.Contains(shown, desc) {
+						t.Errorf("%dx40 %s: %q never shown", width, scr.name, desc)
+					}
 				}
 			}
-		}
+		})
 	}
 }
 

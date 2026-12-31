@@ -37,7 +37,9 @@ func newPullEnv(t *testing.T) *pullEnv {
 	}
 	e := &pullEnv{configDir: t.TempDir(), binDir: t.TempDir(), remoteHome: t.TempDir(), buf: &bytes.Buffer{}}
 	writeTree(t, e.configDir, map[string]string{
-		"config.json": `{"download_dir": "/here", "links": {}, "accounts": [{"name": "work", "type": "jmap"}]}`,
+		"config.json": `{"download_dir": "/here", "links": {},
+			"machines": {"laptop": {"ssh": "laptop"}}, "this_machine": "laptop",
+			"accounts": [{"name": "work", "type": "jmap"}]}`,
 	})
 	exe := filepath.Join(e.binDir, "feral")
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
@@ -126,6 +128,7 @@ func (e *pullEnv) remoteFixture(t *testing.T) string {
 	dir := filepath.Join(e.remoteHome, ".config", "feral")
 	writeTree(t, dir, map[string]string{
 		"config.json": `{"download_dir": "/there", "my_emails": ["me@x.example"],
+			"machines": {"tvalis": {"ssh": "tvalis"}}, "this_machine": "tvalis",
 			"links": {"hm": {"account": "home", "args": ["tui"]}},
 			"accounts": [{"name": "work", "type": "jmap"}, {"name": "home", "type": "gmail"}]}`,
 		"accounts/home/account.json":   `{"name": "home", "type": "gmail", "username": "h@x.example"}`,
@@ -157,10 +160,13 @@ func TestConfigPullDryRunWritesNothing(t *testing.T) {
 		t.Errorf("--dry-run changed files:\nbefore %v\nafter  %v", before, after)
 	}
 	out := e.buf.String()
-	for _, want := range []string{"would add", "account home", "token of account home", "symlink", "alias cy"} {
+	for _, want := range []string{"would add", "account home", "token of account home", "symlink", "contact Cy"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the dry run does not mention %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "alias cy") {
+		t.Errorf("contact aliases no longer travel, but the dry run mentions one:\n%s", out)
 	}
 }
 
@@ -189,6 +195,9 @@ func TestConfigPullAddsWhatIsMissing(t *testing.T) {
 	if fc.DownloadDir != "/here" || !slices.Equal(fc.MyEmails, []string{"me@x.example"}) {
 		t.Errorf("download_dir %q, my_emails %v", fc.DownloadDir, fc.MyEmails)
 	}
+	if len(fc.Machines) != 1 || fc.Machines["laptop"].SSH != "laptop" || fc.ThisMachine != "laptop" {
+		t.Errorf("pull took the machine registry: machines %v, this_machine %q", fc.Machines, fc.ThisMachine)
+	}
 	var home *cfg_acc.AccountConfig
 	for i := range *fc.Accounts {
 		if (*fc.Accounts)[i].Name == "home" {
@@ -212,8 +221,9 @@ func TestConfigPullAddsWhatIsMissing(t *testing.T) {
 		t.Errorf("signature of work = %q, %v", sig, ok)
 	}
 	book, err := contacts.LoadBook(filepath.Join(e.configDir, "contacts.json"))
-	if err != nil || contacts.FindByAddress(book, "cy@x.example") == nil {
-		t.Errorf("contacts: %v, %+v", err, book)
+	cy := contacts.FindByAddress(book, "cy@x.example")
+	if err != nil || cy == nil || len(cy.Aliases) != 0 {
+		t.Errorf("contacts: %v, %+v; want Cy without an alias", err, book)
 	}
 	if target, err := os.Readlink(filepath.Join(e.binDir, "hm")); err != nil || target != "feral" {
 		t.Errorf("symlink hm -> %q, %v", target, err)

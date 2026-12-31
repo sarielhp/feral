@@ -116,3 +116,24 @@ func probeCarriers(marker string) []string {
 	}
 	return carriers
 }
+
+// TestTuiProbeWritableNeedsLive holds the one way out of --read-only to a
+// live test account: --writable alone, or beside --demo or --fixtures,
+// is refused before anything starts.
+func TestTuiProbeWritableNeedsLive(t *testing.T) {
+	requireInteractive(t)
+	probe, err := filepath.Abs(filepath.Join("..", "tools", "tui_probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"start", "--writable"},
+		{"start", "--demo", "--writable"},
+		{"start", "--fixtures", "../testdata/screens", "--writable"},
+	} {
+		out := runProbeExpectFail(t, probe, args...)
+		if !strings.Contains(out, "--writable needs --live") {
+			t.Fatalf("tui_probe %s: refusal does not name --live:\n%s", strings.Join(args, " "), out)
+		}
+	}
+}

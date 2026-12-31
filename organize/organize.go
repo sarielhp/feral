@@ -57,145 +57,9 @@ func All(rep report.Reporter, config *cfg_g.Config, client interface {
 		if err := client.MoveEmail(messageIDs, matchedLabel, target); err != nil {
 			return fmt.Errorf("failed to move messages from %s: %w", matchedLabel, err)
 		}
-		for _, msgID := range messageIDs {
-			cd := client.Config().AccountCache
-			_ = folderindex.MoveBatch(cd, []email.ID{msgID}, matchedLabel.String(), target.String())
-		}
 		rep.Successf("Successfully archived %d message(s) from %s to %s.\n", len(messageIDs), matchedLabel, target)
 	}
 	return nil
-}
-
-func archiveTargetName(client interface {
-	mailclient.LabelReader
-	mailclient.BackendInfo
-	mailclient.ConfigProvider
-}) (string, error) {
-	if name := client.Capabilities().WellKnownFolders.Archive; name != "" {
-		return name, nil
-	}
-	labels, err := client.GetMatchingLabels("")
-	if err != nil {
-		return "", err
-	}
-	for _, l := range labels {
-		if strings.EqualFold(l, "archive") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		if strings.HasSuffix(strings.ToLower(l), "/archive") {
-			return l, nil
-		}
-	}
-	recFolder := client.InboxFolder().String()
-	if recFolder != "" && !strings.EqualFold(recFolder, "inbox") {
-		for _, l := range labels {
-			if strings.EqualFold(l, recFolder) {
-				return l, nil
-			}
-		}
-		for _, l := range labels {
-			if strings.HasSuffix(strings.ToLower(l), "/"+strings.ToLower(recFolder)) {
-				return l, nil
-			}
-		}
-	}
-	for _, l := range labels {
-		if strings.EqualFold(l, "received") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		if strings.HasSuffix(strings.ToLower(l), "/received") {
-			return l, nil
-		}
-	}
-
-	return "", fmt.Errorf("archive target folder not found on server (neither 'Archive' nor 'Received' exists)")
-}
-
-func trashTargetName(client mailclient.LabelReader) (string, error) {
-	labels, err := client.GetMatchingLabels("")
-	if err != nil {
-		return "", err
-	}
-	for _, l := range labels {
-		if strings.EqualFold(l, "trash") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		if strings.HasSuffix(strings.ToLower(l), "/trash") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		if strings.EqualFold(l, "deleted items") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		if strings.HasSuffix(strings.ToLower(l), "/deleted items") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		if strings.EqualFold(l, "deleted") {
-			return l, nil
-		}
-	}
-	return "", fmt.Errorf("trash target folder not found on server (neither 'Trash' nor 'Deleted Items' exists)")
-}
-
-func draftsTargetName(client interface {
-	mailclient.LabelReader
-	mailclient.BackendInfo
-}) (string, error) {
-	if name := client.Capabilities().WellKnownFolders.Drafts; name != "" {
-		return name, nil
-	}
-	labels, err := client.GetMatchingLabels("")
-	if err != nil {
-		return "", err
-	}
-	for _, l := range labels {
-		if strings.EqualFold(l, "drafts") || strings.EqualFold(l, "draft") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		lower := strings.ToLower(l)
-		if strings.HasSuffix(lower, "/drafts") || strings.HasSuffix(lower, "/draft") {
-			return l, nil
-		}
-	}
-	return "Drafts", nil
-}
-
-func sentTargetName(client interface {
-	mailclient.LabelReader
-	mailclient.BackendInfo
-}) (string, error) {
-	if name := client.Capabilities().WellKnownFolders.Sent; name != "" {
-		return name, nil
-	}
-	labels, err := client.GetMatchingLabels("")
-	if err != nil {
-		return "", err
-	}
-	for _, l := range labels {
-		if strings.EqualFold(l, "sent") || strings.EqualFold(l, "sent items") || strings.EqualFold(l, "sent messages") {
-			return l, nil
-		}
-	}
-	for _, l := range labels {
-		lower := strings.ToLower(l)
-		if strings.HasSuffix(lower, "/sent") || strings.HasSuffix(lower, "/sent items") || strings.HasSuffix(lower, "/sent messages") {
-			return l, nil
-		}
-	}
-	return "Sent", nil
 }
 
 // ArchiveByID moves the message named by targetID from the folder the cache
@@ -224,85 +88,62 @@ func ArchiveByID(rep report.Reporter, config *cfg_g.Config, client interface {
 		return fmt.Errorf("failed to move message: %w", err)
 	}
 
-	cd := client.Config().AccountCache
-	_ = folderindex.MoveBatch(cd, []email.ID{msgID}, folderName, target.String())
-
 	rep.Successf("Successfully archived message %s to %s.\n", targetID, target)
 	return nil
 }
 
-// ResolveArchiveTarget names the folder archived mail is filed into. The name comes from the server's
-// listing, or is the backend's well-known default.
+// ResolveArchiveTarget names the folder archived mail is filed into: the
+// account's archive, else its configured received folder or one called
+// Received.
 func ResolveArchiveTarget(client interface {
 	mailclient.LabelReader
 	mailclient.BackendInfo
 	mailclient.ConfigProvider
 }) (label.Folder, error) {
-	name, err := archiveTargetName(client)
+	archive, noArchive := client.SystemFolder(label.RoleArchive)
+	if !errors.Is(noArchive, label.ErrNoSystemFolder) || client.Capabilities().SingleFolder {
+		return archive, noArchive
+	}
+	names, err := client.GetMatchingLabels("")
 	if err != nil {
 		return label.Folder{}, err
 	}
-	return label.FromServer(name), nil
+	items := make([]label.Item, 0, len(names))
+	for _, name := range names {
+		items = append(items, label.Item{FullName: name})
+	}
+	stands := []string{"Received"}
+	if received := client.InboxFolder().String(); received != "" && !strings.EqualFold(received, "inbox") {
+		stands = []string{received, "Received"}
+	}
+	for _, name := range stands {
+		if found, err := label.FindSystemFolder(label.RoleArchive, items, name); err == nil {
+			return found, nil
+		}
+	}
+	return label.Folder{}, fmt.Errorf("%w; a folder called Received would do too", noArchive)
 }
 
-// ResolveTrashTarget names the folder deleted mail is moved to. The name comes from the server's
-// listing, or is the backend's well-known default.
-func ResolveTrashTarget(client mailclient.LabelReader) (label.Folder, error) {
-	name, err := trashTargetName(client)
-	if err != nil {
-		return label.Folder{}, err
-	}
-	return label.FromServer(name), nil
+// ResolveTrashTarget names the folder deleted mail is moved to: the one the
+// server keeps for it, never one that only has the name.
+func ResolveTrashTarget(client mailclient.SystemFolders) (label.Folder, error) {
+	return client.SystemFolder(label.RoleTrash)
 }
 
-// ResolveDraftsTarget names the folder drafts are saved in. The name comes from the server's
-// listing, or is the backend's well-known default.
-func ResolveDraftsTarget(client interface {
-	mailclient.LabelReader
-	mailclient.BackendInfo
-}) (label.Folder, error) {
-	name, err := draftsTargetName(client)
-	if err != nil {
-		return label.Folder{}, err
-	}
-	return label.FromServer(name), nil
+// ResolveDraftsTarget names the folder drafts are saved in.
+func ResolveDraftsTarget(client mailclient.SystemFolders) (label.Folder, error) {
+	return client.SystemFolder(label.RoleDrafts)
 }
 
-// ResolveSpamTarget names the folder ReportSpam files a message into, as each
-// backend's ReportSpam names it. A backend that fixes that folder declares
-// it as a well-known name -- Gmail's SPAM label (the configured
-// "[Gmail]/Spam" is not a label the API resolves), Outlook's "Junk Email",
-// which its ReportSpam uses whatever is configured -- and otherwise the
-// account's spam folder or "Spam" is used. An account with a single folder
-// has none.
-func ResolveSpamTarget(client interface {
-	mailclient.BackendInfo
-	mailclient.ConfigProvider
-}) (label.Folder, error) {
-	caps := client.Capabilities()
-	if caps.SingleFolder {
-		return label.Folder{}, errors.New("an mbox account has no spam folder")
-	}
-	if name := caps.WellKnownFolders.Spam; name != "" {
-		return label.FromServer(name), nil
-	}
-	if cfg := client.Config(); cfg != nil && cfg.SpamFolder != "" {
-		return label.FromServer(cfg.SpamFolder), nil
-	}
-	return label.FromServer("Spam"), nil
+// ResolveSpamTarget names the folder ReportSpam files a message into. An
+// account with a single folder has none.
+func ResolveSpamTarget(client mailclient.SystemFolders) (label.Folder, error) {
+	return client.SystemFolder(label.RoleSpam)
 }
 
-// ResolveSentTarget names the folder sent mail is kept in. The name comes from the server's
-// listing, or is the backend's well-known default.
-func ResolveSentTarget(client interface {
-	mailclient.LabelReader
-	mailclient.BackendInfo
-}) (label.Folder, error) {
-	name, err := sentTargetName(client)
-	if err != nil {
-		return label.Folder{}, err
-	}
-	return label.FromServer(name), nil
+// ResolveSentTarget names the folder sent mail is kept in.
+func ResolveSentTarget(client mailclient.SystemFolders) (label.Folder, error) {
+	return client.SystemFolder(label.RoleSent)
 }
 
 // IsAuthoredFolder reports whether folder holds mail the account's owner wrote
@@ -319,15 +160,20 @@ func IsAuthoredFolder(client interface {
 		return false
 	}
 	// A backend that recognises its Sent/Drafts spellings from the name
-	// alone declares them all; the answer is then name-only, with no
-	// listing to consult. Others are found by their resolved targets.
+	// alone declares them all; the answer is then name-only.
 	caps := client.Capabilities()
 	if len(caps.AuthoredFolderNames) > 0 {
 		return caps.IsAuthoredFolderName(name)
 	}
-	if sent, err := sentTargetName(client); err == nil && strings.EqualFold(sent, name) {
-		return true
+	for _, role := range []label.Role{label.RoleSent, label.RoleDrafts} {
+		// A second Sent, left by another program beside the account's own,
+		// holds the owner's mail too.
+		if label.HasUsualName(role, name) {
+			return true
+		}
+		if own, err := client.SystemFolder(role); err == nil && strings.EqualFold(own.String(), name) {
+			return true
+		}
 	}
-	drafts, err := draftsTargetName(client)
-	return err == nil && strings.EqualFold(drafts, name)
+	return false
 }

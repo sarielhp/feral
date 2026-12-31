@@ -4,15 +4,17 @@
 require_relative 'tooling'
 
 HELP = <<~TEXT
-  Usage: tools/build
+  Usage: tools/build [--no-cache]
 
   Build the repository's binaries into bin/. Nothing is installed.
 
   Options:
+    --no-cache  Rebuild even if the cached artifact matches the current tree.
     -h, --help  Show this help; nothing is run.
 TEXT
 
 Tooling.entry(HELP) do
-  abort 'Usage: tools/build' unless ARGV.empty?
+  abort 'Usage: tools/build [--no-cache]' unless ARGV.empty? || ARGV == ['--no-cache']
+  ENV['TOOLING_NO_CACHE'] = '1' if ARGV == ['--no-cache']
   Tooling.build
 end

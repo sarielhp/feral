@@ -20,12 +20,42 @@ package cachedir
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Account is one account's cache directory.
 type Account struct{ path string }
+
+// Reserved reports whether a name collides with shared data at the cache root.
+func Reserved(name string) bool {
+	switch SanitizeName(name) {
+	case "outbox", "drafts", "watcher", "mbox_views":
+		return true
+	}
+	return false
+}
+
+// CheckOwned refuses ambiguous paths and symlinks to shared directories.
+func CheckOwned(root string, account Account) error {
+	if root == "" || account.IsZero() {
+		return fmt.Errorf("no account cache configured")
+	}
+	path := account.Path()
+	if filepath.Clean(root) != filepath.Dir(path) || Reserved(filepath.Base(path)) {
+		return fmt.Errorf("refusing to modify %q: not an isolated account cache; separate shared files first", path)
+	}
+	fi, err := os.Lstat(path)
+	if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to modify linked cache %q", path)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
 
 // ForAccount is the cache directory for the account named name under root.
 // An account with no name, or one whose name sanitizes to nothing, uses
@@ -68,14 +98,27 @@ func (a Account) String() string { return a.path }
 // sequence unambiguous: a literal '~' never appears in the output outside of
 // one, so the string can always be parsed back into the rune sequence that
 // produced it.
-func SanitizeName(label string) string {
+func SanitizeName(label string) string { return strings.ToLower(SanitizeExact(label)) }
+
+// SanitizeExact preserves case for server paths where case distinguishes folders.
+// Invalid UTF-8 bytes are escaped as ~xNN~ (using 'x', which %x never emits),
+// keeping the mapping injective on all byte strings while leaving every valid
+// UTF-8 string bit-for-bit unchanged.
+func SanitizeExact(label string) string {
 	var sb strings.Builder
-	for _, r := range label {
+	for i := 0; i < len(label); {
+		r, size := utf8.DecodeRuneInString(label[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&sb, "~x%02x~", label[i])
+			i++
+			continue
+		}
+		i += size
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			sb.WriteRune(r)
 			continue
 		}
 		fmt.Fprintf(&sb, "~%x~", r)
 	}
-	return strings.ToLower(sb.String())
+	return sb.String()
 }

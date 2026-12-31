@@ -59,7 +59,7 @@ var configFields = map[string]syncPolicy{
 	"format":               syncFileMeta,
 	"username":             syncValue,
 	"password":             syncSecret,
-	"imap_host":            syncValue,
+	"imap_host":            syncLocal,
 	"download_dir":         syncLocal,
 	"limit":                syncValue,
 	"score_threshold":      syncValue,
@@ -91,13 +91,16 @@ var configFields = map[string]syncPolicy{
 	"my_emails":            syncSet,
 	"default_account":      syncLocal,
 	"sync_dir":             syncLocal,
+	"machines":             syncLocal,
+	"this_machine":         syncLocal,
 	"links":                syncKeyed,
 	"list_views":           syncKeyed,
 }
 
-// llmFields are the keys of config.json's llm object.
+// Service addresses stay with their credentials. Importing an endpoint
+// could send both a local key and mail to an unapproved provider.
 var llmFields = map[string]syncPolicy{
-	"endpoint":         syncValue,
+	"endpoint":         syncLocal,
 	"api_key":          syncSecret,
 	"model":            syncValue,
 	"temperature":      syncValue,
@@ -121,8 +124,8 @@ var accountFields = map[string]syncPolicy{
 	"type":              syncValue,
 	"username":          syncValue,
 	"password":          syncSecret,
-	"imap_host":         syncValue,
-	"jmap_session_url":  syncValue,
+	"imap_host":         syncLocal,
+	"jmap_session_url":  syncLocal,
 	"spam_folder":       syncValue,
 	"received_folder":   syncValue,
 	"spam_learn":        syncValue,
@@ -219,7 +222,6 @@ func exportedKeys() []string {
 	for _, name := range syncTextFiles {
 		out = append(out, "accounts[]/"+name)
 	}
-	out = append(out, SyncAliasesFile)
 	slices.Sort(out)
 	return out
 }

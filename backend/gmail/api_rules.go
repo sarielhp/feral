@@ -54,8 +54,8 @@ func matchRulesForCachedMessages(rep report.Reporter, messageIDs []email.ID, con
 }
 
 func resolveSourceLabelID(sourceLabelName string, labelNameToID map[string]string) (string, error) {
-	if strings.EqualFold(sourceLabelName, "inbox") {
-		return "INBOX", nil
+	if id, ok := systemLabelID(sourceLabelName); ok {
+		return id, nil
 	}
 	if id, ok := labelNameToID[strings.ToLower(sourceLabelName)]; ok {
 		return id, nil

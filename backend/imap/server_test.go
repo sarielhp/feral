@@ -29,6 +29,29 @@ const (
 type memHarness struct {
 	user *imapmemserver.User
 	addr string
+	// marked are system folders beyond the user's, by special-use mark.
+	marked map[string]goimap.MailboxAttr
+}
+
+// markingSession lists the harness's marked folders too, with their marks only
+// where the client asked for them, as RFC 6154 lets a server do. The memory
+// server itself keeps no marks.
+type markingSession struct {
+	imapserver.SessionIMAP4rev2
+	h *memHarness
+}
+
+func (s markingSession) List(w *imapserver.ListWriter, ref string, patterns []string, options *goimap.ListOptions) error {
+	for name, mark := range s.h.marked {
+		data := &goimap.ListData{Mailbox: name, Delim: '/'}
+		if options.ReturnSpecialUse {
+			data.Attrs = []goimap.MailboxAttr{mark}
+		}
+		if err := w.WriteList(data); err != nil {
+			return err
+		}
+	}
+	return s.SessionIMAP4rev2.List(w, ref, patterns, options)
 }
 
 // sizedLiteral adapts a strings.Reader to go-imap's LiteralReader, the
@@ -54,9 +77,10 @@ func startMemServer(t *testing.T) *memHarness {
 	mem := imapmemserver.New()
 	mem.AddUser(user)
 
+	h := &memHarness{user: user}
 	server := imapserver.New(&imapserver.Options{
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return mem.NewSession(), nil, nil
+			return markingSession{mem.NewSession().(imapserver.SessionIMAP4rev2), h}, nil, nil
 		},
 		Caps:         imapCapSet(),
 		InsecureAuth: true,
@@ -70,11 +94,12 @@ func startMemServer(t *testing.T) *memHarness {
 		_ = server.Close()
 		_ = listener.Close()
 	})
-	return &memHarness{user: user, addr: listener.Addr().String()}
+	h.addr = listener.Addr().String()
+	return h
 }
 
 func imapCapSet() goimap.CapSet {
-	return goimap.CapSet{goimap.CapIMAP4rev1: {}, goimap.CapIMAP4rev2: {}}
+	return goimap.CapSet{goimap.CapIMAP4rev1: {}, goimap.CapIMAP4rev2: {}, goimap.CapSpecialUse: {}, goimap.CapListExtended: {}}
 }
 
 // usePlaintextDial replaces the package dial seam with plaintext

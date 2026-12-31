@@ -166,7 +166,9 @@ func NewMailClient(acc cfg_acc.AccountConfig, config *cfg_g.Config, rep report.R
 	// that computation joins config.CacheRoot with the *current*
 	// sanitization of acc.Name, which is exactly the path this call moves
 	// the pre-H4 directory to if it is still sitting under the old one.
-	cfg_g.MigrateDirSanitization(config.CacheRoot, acc.Name)
+	if err := prepareCachePath(acc, config); err != nil {
+		return nil, err
+	}
 	localCfg := BuildAccountLocalConfig(acc, config)
 	if err := openAccountCache(localCfg.AccountCache, acc.Type, &localCfg); err != nil {
 		return nil, fmt.Errorf("account %s: %w", acc.Name, err)
@@ -213,7 +215,7 @@ func TokenPath(configDir string, acc cfg_acc.AccountConfig) (string, error) {
 // TokenFiles are the paths in configDir an account's OAuth token may be under,
 // current and legacy, each with the copy a login sets aside (".prev"). They
 // are named after the account, so renaming it moves each one. Nothing is
-// written to compute them, unlike TokenPath, which migrates a legacy name.
+// written to compute them. TokenPath also leaves legacy names in place.
 func TokenFiles(configDir string, acc cfg_acc.AccountConfig) []string {
 	paths := []string{}
 	spec, ok := lookupBackend(acc.Type)
@@ -266,8 +268,9 @@ type OutlookIDs struct {
 	Translate func(context.Context, []email.ID) (map[email.ID]email.ID, error)
 	// Verify proves on the account that Translate agrees with Graph's own
 	// immutable IDs.
-	Verify  func(context.Context) error
-	Account cachedir.Account // the account's cache
+	Verify        func(context.Context) error
+	Account       cachedir.Account // the account's cache
+	LegacyAccount cachedir.Account // checked path, adopted under the migration lock
 }
 
 // OutlookIDTranslator returns the account's ID translation, built with the
@@ -277,8 +280,46 @@ func OutlookIDTranslator(acc cfg_acc.AccountConfig, config *cfg_g.Config, rep re
 	if !strings.EqualFold(acc.Type, "outlook") {
 		return OutlookIDs{}, fmt.Errorf("account %q is %s, not outlook: only Outlook message IDs change on a move", acc.Name, acc.Type)
 	}
-	cfg_g.MigrateDirSanitization(config.CacheRoot, acc.Name)
+	legacy, err := checkedLegacyCache(acc, config)
+	if err != nil {
+		return OutlookIDs{}, err
+	}
 	localCfg := BuildAccountLocalConfig(acc, config)
+	if err := cachedir.CheckOwned(config.CacheRoot, localCfg.AccountCache); err != nil {
+		return OutlookIDs{}, err
+	}
 	t := outlook.NewIDTranslator(acc, &localCfg, rep)
-	return OutlookIDs{Translate: t.Translate, Verify: t.Verify, Account: localCfg.AccountCache}, nil
+	return OutlookIDs{Translate: t.Translate, Verify: t.Verify, Account: localCfg.AccountCache, LegacyAccount: legacy}, nil
+}
+
+// Never move a path until all configured owners have been checked. A
+// preview computes the current path without migrating anything.
+func prepareCachePath(acc cfg_acc.AccountConfig, config *cfg_g.Config) error {
+	legacy, err := checkedLegacyCache(acc, config)
+	if err != nil || legacy.IsZero() {
+		return err
+	}
+	cfg_g.MigrateDirSanitization(config.CacheRoot, acc.Name)
+	return nil
+}
+
+// The translator must not rename either cache before migration coordination.
+func checkedLegacyCache(acc cfg_acc.AccountConfig, config *cfg_g.Config) (cachedir.Account, error) {
+	legacy := cfg_g.LegacySanitizeLabelForCache(acc.Name)
+	if cachedir.Reserved(acc.Name) || cachedir.Reserved(legacy) {
+		return cachedir.Account{}, fmt.Errorf("account %q conflicts with shared cache storage; separate its files first", acc.Name)
+	}
+	if err := cfg_g.CheckAccountPaths(config.Accounts); err != nil {
+		return cachedir.Account{}, err
+	}
+	if config.CacheRoot == "" || config.DryRun || legacy == cfg_g.SanitizeLabelForCache(acc.Name) {
+		return cachedir.Account{}, nil
+	}
+	if _, err := cfg_g.NamedAccount(config.Accounts, acc.Name); err != nil && len(config.Accounts) != 0 {
+		return cachedir.Account{}, fmt.Errorf("cannot establish ownership of the legacy cache: %w", err)
+	}
+	if err := cachedir.CheckOwned(config.CacheRoot, cachedir.ForAccount(config.CacheRoot, legacy)); err != nil {
+		return cachedir.Account{}, err
+	}
+	return cachedir.ForAccount(config.CacheRoot, legacy), nil
 }

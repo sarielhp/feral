@@ -179,5 +179,5 @@ func renderDeadlinesAgenda(m *tuiModel) string {
 		Width(boxW).
 		Render(content)
 
-	return renderDimmedOverlay(m.width, m.height, m.renderBaseScreen(), box)
+	return renderDimmedOverlay(m.width, m.height, m.renderBaseForOverlay(), box)
 }

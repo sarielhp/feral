@@ -131,10 +131,20 @@ func matchDirect(c LabelReader, name string) (string, bool, error) {
 		// here: the full listing below can still resolve the name.
 		return "", false, nil
 	}
+	var exact []string
 	for _, l := range direct {
-		if strings.EqualFold(l, name) {
+		if l == name {
 			return l, true, nil
 		}
+		if strings.EqualFold(l, name) {
+			exact = append(exact, l)
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0], true, nil
+	}
+	if len(exact) > 1 {
+		return "", false, &AmbiguityError{Input: name, Candidates: exact}
 	}
 	if direct = label.Unique(direct); len(direct) == 1 {
 		return direct[0], true, nil

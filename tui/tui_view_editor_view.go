@@ -186,7 +186,7 @@ func viewEditorBottomLines(e *viewEditorState) []string {
 		}
 		return []string{" Name: " + e.promptText + "_", hint}
 	case e.confirm != viewEditorConfirmNone:
-		return []string{" " + e.confirmText(), " y: yes  n/Esc: no"}
+		return []string{" " + e.confirmText(), " y: yes · n/Esc: no"}
 	case e.note != "":
 		return []string{" " + e.note, " Space on/off  ←/→ width  f form  n new  r rename"}
 	}

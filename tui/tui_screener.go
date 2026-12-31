@@ -88,9 +88,10 @@ func (s *screenerState) current() (screenerGroup, bool) {
 }
 
 type screenerLoadedMsg struct {
-	folder string
-	emails []email.Email
-	err    error
+	account string
+	folder  string
+	emails  []email.Email
+	err     error
 }
 
 type screenerApproveDoneMsg struct {
@@ -123,11 +124,7 @@ func (m *tuiModel) openScreener() (tea.Model, tea.Cmd) {
 			folderErr = true
 		}
 	}
-	account := ""
-	if cfg := m.Config(); cfg != nil {
-		account = string(cfg.SelectedAccount)
-	}
-	m.screener = &screenerState{open: true, folder: folder, account: account}
+	m.screener = &screenerState{open: true, folder: folder, account: m.activeAccountName()}
 	m.screener.groups = m.screenerGroupsFromCache(folder)
 	m.screener.clampCursor()
 	if !folderErr {
@@ -141,7 +138,7 @@ func (m *tuiModel) closeScreener() {
 }
 
 func (m *tuiModel) screenerRefreshCmd(folder string) tea.Cmd {
-	client := m.client
+	client, account := m.client, m.activeAccountName()
 	if client == nil {
 		return nil
 	}
@@ -152,10 +149,10 @@ func (m *tuiModel) screenerRefreshCmd(folder string) tea.Cmd {
 	return func() tea.Msg {
 		ids, err := client.FetchAndDownloadEmails(label.FromServer(folder), "")
 		if err != nil {
-			return screenerLoadedMsg{folder: folder, err: err}
+			return screenerLoadedMsg{account: account, folder: folder, err: err}
 		}
 		ids = unionScreenerIDs(ids, screenerFolderIDs(cache, folder))
-		return screenerLoadedMsg{folder: folder, emails: screenerEmailsForIDs(client, cache, ids)}
+		return screenerLoadedMsg{account: account, folder: folder, emails: screenerEmailsForIDs(client, cache, ids)}
 	}
 }
 
@@ -207,7 +204,7 @@ func screenerEmailForID(client mailclient.MailClient, cache cachedir.Account, id
 }
 
 func (m *tuiModel) handleScreenerLoaded(msg screenerLoadedMsg) (tea.Model, tea.Cmd) {
-	if m.screener == nil || !m.screener.open {
+	if m.screener == nil || !m.screener.open || msg.account != m.screener.account {
 		return m, nil
 	}
 	if msg.err != nil {
@@ -408,10 +405,10 @@ func (m *tuiModel) refuseScreenerAction() bool {
 	if why == "" {
 		return false
 	}
-	m.err = errors.New(why)
-	m.showError = true
-	m.saveStatus = why
-	m.saveStatusTime = time.Now()
+	// A refusal is not an error: show it on the screener's status line,
+	// never as the red error banner with a retry offer.
+	m.err, m.showError = nil, false
+	m.screenerStatus(why)
 	return true
 }
 
@@ -458,24 +455,37 @@ func screenerApproveCmd(client mailclient.MailClient, folder string, inbox label
 		done.failed = slices.Clone(g.ids)
 		return done
 	}
+	// What moved is undoable however the approve ends: a partial move or a
+	// failed record used to leave the moved messages out of the undo stack,
+	// so z reached past them to an older action.
 	if err := client.MoveEmail(g.ids, label.FromServer(folder), inbox); err != nil {
 		done.err = err
 		done.moved = mailclient.AcceptedIDs(g.ids, err)
 		done.failed = screenerFailedIDs(g.ids, err)
+		done.undo = screenerUndo(client, folder, inbox, done.moved)
 		return done
 	}
 	done.moved = slices.Clone(g.ids)
+	done.undo = screenerUndo(client, folder, inbox, done.moved)
 	added, err := recordApprovedSender(client.Config(), g.addr)
 	if err != nil {
 		done.recordErr = err
 		return done
 	}
 	done.added = added
-	batch := newUndoBatch(client, inbox, label.FromServer(folder), slices.Clone(g.ids))
-	batch.approvedSender = g.addr
-	batch.approvedAdded = added
-	done.undo = &batch
+	done.undo.approvedSender = g.addr
+	done.undo.approvedAdded = added
 	return done
+}
+
+// screenerUndo is the batch that moves what an approve moved back to the
+// Screener folder, or nil when nothing moved.
+func screenerUndo(client mailclient.MailClient, folder string, inbox label.Folder, moved []email.ID) *undoBatch {
+	if len(moved) == 0 {
+		return nil
+	}
+	batch := newUndoBatch(client, inbox, label.FromServer(folder), slices.Clone(moved))
+	return &batch
 }
 
 func screenerFailedIDs(ids []email.ID, err error) []email.ID {
@@ -498,22 +508,31 @@ func (m *tuiModel) handleScreenerApproveDone(msg screenerApproveDoneMsg) (tea.Mo
 			msg.addr, len(msg.moved), msg.recordErr)
 		m.err = errors.New(text)
 		m.showError = true
-		m.screenerStatus(text)
+		m.screenerStatus(text + m.recordScreenerUndo(msg.undo))
 		return m, nil
 	}
 	if msg.err != nil {
 		text := screenerApproveErrorText(msg)
 		m.err = errors.New(text)
 		m.showError = true
-		m.screenerStatus(text)
+		m.screenerStatus(text + m.recordScreenerUndo(msg.undo))
 		return m, nil
 	}
 	text := fmt.Sprintf("Approved %s: moved %d message(s) to the inbox", msg.addr, len(msg.moved))
-	if msg.undo != nil {
-		text += m.recordUndo(undoEntry{verb: "Approved", batches: []undoBatch{*msg.undo}})
+	m.screenerStatus(text + m.recordScreenerUndo(msg.undo))
+	if len(msg.moved) > 0 {
+		return m, m.withFolderRefresh(nil)
 	}
-	m.screenerStatus(text)
 	return m, nil
+}
+
+// recordScreenerUndo records the undo batch of an approve that moved
+// anything, and returns the hint recordUndo adds to the status line.
+func (m *tuiModel) recordScreenerUndo(batch *undoBatch) string {
+	if batch == nil {
+		return ""
+	}
+	return m.recordUndo(undoEntry{verb: "Approved", batches: []undoBatch{*batch}})
 }
 
 func screenerApproveErrorText(msg screenerApproveDoneMsg) string {
@@ -775,6 +794,9 @@ func (m *tuiModel) kScreener(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case key == "B":
 		return m.blockScreenerSender()
 	case key == "l":
+		if g, ok := s.current(); ok {
+			m.screenerStatus(fmt.Sprintf("Left %s waiting in Screener", g.display()))
+		}
 		m.screenerMove(1)
 	case m.keyAction(groupList, k) == "undo":
 		return m.undoLast()

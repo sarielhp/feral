@@ -36,10 +36,10 @@ func TestResolveArchiveTarget(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "Archive suffix match",
+			name:    "Archive is not a nested namesake",
 			labels:  []string{"Inbox", "[Gmail]/Archive", "Spam"},
-			want:    "[Gmail]/Archive",
-			wantErr: false,
+			want:    "",
+			wantErr: true,
 		},
 		{
 			name:           "Configured receivedFolder exact match",
@@ -49,11 +49,11 @@ func TestResolveArchiveTarget(t *testing.T) {
 			wantErr:        false,
 		},
 		{
-			name:           "Configured receivedFolder suffix match",
+			name:           "Configured receivedFolder is not a nested namesake",
 			labels:         []string{"Inbox", "Personal/custom-received", "Spam"},
 			receivedFolder: "custom-received",
-			want:           "Personal/custom-received",
-			wantErr:        false,
+			want:           "",
+			wantErr:        true,
 		},
 		{
 			name:    "Default received exact match",
@@ -68,10 +68,10 @@ func TestResolveArchiveTarget(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "Default received suffix match",
+			name:    "Default received is not a nested namesake",
 			labels:  []string{"Inbox", "Mail/received", "Spam"},
-			want:    "Mail/received",
-			wantErr: false,
+			want:    "",
+			wantErr: true,
 		},
 		{
 			name:    "Neither exists error",
@@ -186,11 +186,9 @@ func TestResolveArchiveTargetGmailFallback(t *testing.T) {
 	config := &cfg_g.Config{Paths: cfg_g.Paths{ConfigDir: tempDir}, Policy: cfg_g.Policy{ReceivedFolder: "INBOX"}}
 
 	client := &mailclient.MockMailClient{
-		Labels: []string{"Inbox", "Spam", "Sent"},
-		Cfg:    config,
-		CapabilitiesVal: mailclient.Capabilities{
-			WellKnownFolders: mailclient.WellKnownFolders{Archive: "Archive"},
-		},
+		Labels:           []string{"Inbox", "Spam", "Sent"},
+		Cfg:              config,
+		SystemFolderVals: map[label.Role]string{label.RoleArchive: "Archive"},
 	}
 
 	got, err := organize.ResolveArchiveTarget(client)
@@ -213,10 +211,8 @@ func TestResolveDraftsTarget(t *testing.T) {
 	}
 
 	gmailClient := &mailclient.MockMailClient{
-		Labels: []string{"INBOX"},
-		CapabilitiesVal: mailclient.Capabilities{
-			WellKnownFolders: mailclient.WellKnownFolders{Drafts: "DRAFTS"},
-		},
+		Labels:           []string{"INBOX"},
+		SystemFolderVals: map[label.Role]string{label.RoleDrafts: "DRAFTS"},
 	}
 	gotGmail, err := organize.ResolveDraftsTarget(gmailClient)
 	if err != nil || gotGmail.String() != "DRAFTS" {
@@ -235,10 +231,8 @@ func TestResolveSentTarget(t *testing.T) {
 	}
 
 	gmailClient := &mailclient.MockMailClient{
-		Labels: []string{"INBOX"},
-		CapabilitiesVal: mailclient.Capabilities{
-			WellKnownFolders: mailclient.WellKnownFolders{Sent: "SENT"},
-		},
+		Labels:           []string{"INBOX"},
+		SystemFolderVals: map[label.Role]string{label.RoleSent: "SENT"},
 	}
 	gotGmail, err := organize.ResolveSentTarget(gmailClient)
 	if err != nil || gotGmail.String() != "SENT" {
@@ -299,6 +293,17 @@ func TestIsAuthoredFolder(t *testing.T) {
 	if !organize.IsAuthoredFolder(normalClient, label.FromServer("Drafts")) {
 		t.Error("IsAuthoredFolder(Drafts) = false, want true")
 	}
+	// A server's Sent under another name, and a second Sent beside it, which
+	// holds the owner's mail too; but not one nested somewhere.
+	german := &mailclient.MockMailClient{
+		Labels:           []string{"INBOX", "Gesendete Elemente", "Sent", "Lists/Sent"},
+		SystemFolderVals: map[label.Role]string{label.RoleSent: "Gesendete Elemente"},
+	}
+	for folder, want := range map[string]bool{"Gesendete Elemente": true, "Sent": true, "Lists/Sent": false} {
+		if got := organize.IsAuthoredFolder(german, label.FromServer(folder)); got != want {
+			t.Errorf("IsAuthoredFolder(%s) = %v, want %v", folder, got, want)
+		}
+	}
 	if organize.IsAuthoredFolder(normalClient, label.FromServer("Archive")) {
 		t.Error("IsAuthoredFolder(Archive) = true, want false")
 	}
@@ -311,24 +316,26 @@ func TestIsAuthoredFolder(t *testing.T) {
 func TestResolveSpamTarget(t *testing.T) {
 	tests := []struct {
 		name       string
+		server     string
 		caps       mailclient.Capabilities
 		configured string
 		want       string
 		wantErr    bool
 		wantErrMsg string
 	}{
-		{name: "fixed SPAM label", caps: mailclient.Capabilities{WellKnownFolders: mailclient.WellKnownFolders{Spam: "SPAM"}},
+		{name: "fixed SPAM label", server: "SPAM",
 			configured: "[Gmail]/Spam", want: "SPAM"},
-		{name: "fixed Junk Email", caps: mailclient.Capabilities{WellKnownFolders: mailclient.WellKnownFolders{Spam: "Junk Email"}},
+		{name: "fixed Junk Email", server: "Junk Email",
 			configured: "Junk", want: "Junk Email"},
 		{name: "configured folder", configured: "Junk Mail", want: "Junk Mail"},
 		{name: "default Spam", want: "Spam"},
 		{name: "single folder", caps: mailclient.Capabilities{SingleFolder: true}, wantErr: true,
-			wantErrMsg: "an mbox account has no spam folder"},
+			wantErrMsg: label.NoSystemFolder(label.RoleSpam).Error()},
 	}
 	for _, tt := range tests {
 		client := &mailclient.MockMailClient{CapabilitiesVal: tt.caps,
-			Cfg: &cfg_g.Config{Policy: cfg_g.Policy{SpamFolder: tt.configured}}}
+			SystemFolderVals: map[label.Role]string{label.RoleSpam: tt.server},
+			Cfg:              &cfg_g.Config{Policy: cfg_g.Policy{SpamFolder: tt.configured}}}
 		got, err := organize.ResolveSpamTarget(client)
 		if (err != nil) != tt.wantErr {
 			t.Fatalf("%s: err = %v, want error %v", tt.name, err, tt.wantErr)

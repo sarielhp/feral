@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sarielhp/feral/email"
+	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/snooze"
 	"github.com/sarielhp/feral/when"
 )
@@ -19,6 +20,10 @@ import (
 // back to the inbox, unread, when the time comes.
 
 const loadSnoozing = "Snoozing..."
+
+// snoozeNow is the clock the snooze prompt reads and its example is built
+// from; a variable so a test can fix the instant.
+var snoozeNow = time.Now
 
 // snoozeTarget is what H captured when the prompt opened: the message, the
 // plan that says which account and folder it is in, and what the record
@@ -38,6 +43,7 @@ type snoozeDoneMsg struct {
 	id     email.ID
 	until  time.Time
 	stayed bool
+	undo   *undoBatch
 	err    error
 }
 
@@ -84,7 +90,7 @@ func (m *tuiModel) executeSnooze(text string) (tea.Model, tea.Cmd) {
 	if target == nil {
 		return m, nil
 	}
-	now := time.Now()
+	now := snoozeNow()
 	until, err := when.Future(text, now)
 	if err != nil {
 		m.err = fmt.Errorf("snooze: %w", err)
@@ -136,8 +142,17 @@ func (m *tuiModel) runSnooze(t *snoozeTarget, root string, until, now time.Time)
 	entries, err := snooze.Snooze(client, snooze.Request{Root: root, Account: account, Until: until, Now: now},
 		[]snooze.Item{{ID: t.id, Folder: folder, Subject: t.subject, From: t.from}})
 	done.err = err
+	if err != nil || len(entries) != 1 {
+		return done
+	}
 	// Already in Snoozed: snooze.Snooze changed the time and moved nothing.
-	done.stayed = err == nil && len(entries) == 1 && strings.EqualFold(folder, entries[0].Folder)
+	done.stayed = strings.EqualFold(folder, entries[0].Folder)
+	if done.stayed {
+		return done
+	}
+	batch := newUndoBatch(client, label.FromServer(entries[0].Folder), label.FromServer(folder), []email.ID{t.id})
+	batch.snoozeRoot = root
+	done.undo = &batch
 	return done
 }
 
@@ -151,17 +166,22 @@ func (m *tuiModel) handleSnoozeDone(msg snoozeDoneMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	note := ""
 	if !msg.stayed {
 		// Drop it from every row list, as the other moves do: leaving
 		// it in rawEmails would resurrect it at the next rebuild.
 		m.removeEmailsByID([]email.ID{msg.id})
 		m.dropFromSavedSet([]email.ID{msg.id})
 		m.removePending(msg.id)
-		// The snooze moved it unrecorded: an older undo entry no longer
-		// knows where it is, so it forgets the message.
-		m.forgetUndo([]email.ID{msg.id})
+		if msg.undo != nil {
+			note = m.recordUndo(undoEntry{verb: "Snoozed", batches: []undoBatch{*msg.undo}})
+		} else {
+			// A snooze with no batch recorded still moved the message:
+			// an older entry no longer knows where it is.
+			m.forgetUndo([]email.ID{msg.id})
+		}
 	}
-	m.reportActionOutcome(nil, "", "Snoozed until "+msg.until.Local().Format("Mon Jan 2 15:04"))
+	m.reportActionOutcome(nil, "", "Snoozed until "+msg.until.Local().Format("Mon Jan 2 15:04")+note)
 	if msg.stayed {
 		// The row stayed (only its time changed), so triage's next is
 		// the following message, not this one again.
@@ -171,5 +191,5 @@ func (m *tuiModel) handleSnoozeDone(msg snoozeDoneMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	return m, m.triageAdvanceAfterDone(msg.id)
+	return m, m.withFolderRefresh(m.triageAdvanceAfterDone(msg.id))
 }

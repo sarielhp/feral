@@ -56,7 +56,9 @@ type MockMailClient struct {
 	InboxEntries   []InboxEntry
 	Err            error
 	InboxFolderVal string
-	BackendTypeVal string
+	// SystemFolderVals names system folders as a server's roles would.
+	SystemFolderVals map[label.Role]string
+	BackendTypeVal   string
 	// CapabilitiesVal is what Capabilities reports. The zero value is a
 	// conventional multi-folder backend, so a test that needs a capability
 	// (a single folder, well-known system names, IDs that change on a
@@ -70,8 +72,8 @@ type MockMailClient struct {
 	FailOn map[string]error
 
 	// FailOnMessage makes a batch operation fail for specific message IDs
-	// only. The mock records the IDs that succeeded and returns the first
-	// error, which is what a loop-based backend does mid-batch. Without this,
+	// only. The mock records the IDs that succeeded and returns a
+	// PartialMoveError naming the others, as the backends do. Without this,
 	// a partial failure cannot be expressed at all: Err fails everything.
 	FailOnMessage map[email.ID]error
 
@@ -157,14 +159,15 @@ func (m *MockMailClient) failure(method string) error {
 	return m.Err
 }
 
-// partition splits message IDs into those the mock accepts and the first error
-// among those it rejects. With no per-message failures configured it returns
-// the input untouched, so behavior is unchanged for tests that do not use it.
+// partition splits message IDs into those the mock accepts and, as Gmail, JMAP
+// and Outlook report it, a PartialMoveError naming those it rejects. With
+// no per-message failures configured it returns the input untouched, so
+// behavior is unchanged for tests that do not use it.
 func (m *MockMailClient) partition(messageIDs []email.ID) ([]email.ID, error) {
 	if len(m.FailOnMessage) == 0 {
 		return messageIDs, nil
 	}
-	var accepted []email.ID
+	var accepted, refused []email.ID
 	var firstErr error
 	for _, id := range messageIDs {
 		err, rejected := m.FailOnMessage[id]
@@ -172,11 +175,15 @@ func (m *MockMailClient) partition(messageIDs []email.ID) ([]email.ID, error) {
 			accepted = append(accepted, id)
 			continue
 		}
+		refused = append(refused, id)
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
-	return accepted, firstErr
+	if len(refused) == 0 {
+		return accepted, nil
+	}
+	return accepted, &PartialMoveError{Failed: refused, Err: firstErr}
 }
 
 // Validate reports the failure configured for it via FailOn or Err, or nil.
@@ -563,6 +570,38 @@ func (m *MockMailClient) InboxFolder() label.Folder {
 		return label.FromServer(m.Cfg.ReceivedFolder)
 	}
 	return label.FromServer("Inbox")
+}
+
+// SystemFolder answers from SystemFolderVals, else as a server without roles
+// would from Labels. Only spam never fails for want of a label, because most
+// tests that report spam list none: it is then the configured folder or Spam.
+func (m *MockMailClient) SystemFolder(role label.Role) (label.Folder, error) {
+	if err := m.failure("SystemFolder"); err != nil {
+		return label.Folder{}, err
+	}
+	if name := m.SystemFolderVals[role]; name != "" {
+		return label.FromServer(name), nil
+	}
+	if m.CapabilitiesVal.SingleFolder {
+		return label.Folder{}, label.NoSystemFolder(role)
+	}
+	labels, err := m.GetMatchingLabels("")
+	if err != nil {
+		return label.Folder{}, err
+	}
+	items := make([]label.Item, 0, len(labels))
+	for _, name := range labels {
+		items = append(items, label.Item{Name: name, FullName: name})
+	}
+	configured := ""
+	if role == label.RoleSpam {
+		configured = "Spam"
+		if m.Cfg != nil && m.Cfg.SpamFolder != "" {
+			configured = m.Cfg.SpamFolder
+		}
+		items = append(items, label.Item{Name: configured, FullName: configured})
+	}
+	return label.FindSystemFolder(role, items, configured)
 }
 
 // Capabilities returns CapabilitiesVal.

@@ -3,6 +3,7 @@ package email
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestFindOriginalMessageEnd_IgnoresInlineGreaterThan is a correctness
@@ -107,5 +108,34 @@ func TestReflowParagraphs_QuotedLinesKeepTheirBreaks(t *testing.T) {
 				t.Errorf("reflow added lines: %q", got)
 			}
 		})
+	}
+}
+
+// TestWrapText_LongBodyIsLinear: rejoining a paragraph rebuilt and
+// re-examined it whole for every line, and cutting a long word measured the
+// whole rest of it for every piece, so a 160 KB body of short lines took
+// 35 s to show, and 160 KB of accented letters seconds more. Bodies four
+// times that size now wrap well inside the deadline (the old code would take
+// many minutes), and the text survives.
+func TestWrapText_LongBodyIsLinear(t *testing.T) {
+	bodies := map[string]string{
+		"short lines":  strings.Repeat("a\n", 300_000),
+		"quoted lines": strings.Repeat("> > > a\n", 80_000),
+		"combining":    strings.Repeat("é", 200_000),
+		"wide":         strings.Repeat("日", 200_000),
+		"no space":     strings.Repeat("x", 600_000),
+	}
+	for name, body := range bodies {
+		start := time.Now()
+		got := WrapText(body, 20)
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("%s: wrapping took %v", name, d)
+		}
+		squash := func(s string) string {
+			return strings.Join(strings.Fields(strings.ReplaceAll(s, ">", "")), "")
+		}
+		if squash(got) != squash(body) {
+			t.Errorf("%s: wrapping lost or changed text", name)
+		}
 	}
 }

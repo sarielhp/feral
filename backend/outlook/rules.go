@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/sarielhp/feral/label"
 	"io"
 	"mime"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strings"
+
+	"github.com/sarielhp/feral/label"
+	"github.com/sarielhp/feral/report"
 
 	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/cfg_acc"
@@ -97,7 +100,7 @@ func (c *client) GetFilters() (mailclient.FilterListing, error) {
 	var res struct {
 		Value []graphRule `json:"value"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := decodeJSONBody(resp.Body, &res); err != nil {
 		return listing, err
 	}
 
@@ -149,26 +152,36 @@ func (c *client) ExportRules() error {
 	var res struct {
 		Value []graphRule `json:"value"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return fmt.Errorf("decoding rules failed: %w", err)
+	if decodeErr := decodeJSONBody(resp.Body, &res); decodeErr != nil {
+		return fmt.Errorf("decoding rules failed: %w", decodeErr)
 	}
 
-	if err := c.deleteExistingMailCliRules(res.Value); err != nil {
+	plan, err := c.ruleExportPlan()
+	if err != nil {
 		return err
 	}
-
-	reportedListRule := false
-	for i, rule := range c.config.Rules {
-		if strings.TrimSpace(rule.List) != "" {
-			if !reportedListRule {
-				c.rep.Warnf("Note: list rules are applied by feral, not exported to the server\n")
-				reportedListRule = true
-			}
+	if len(plan) == 0 {
+		return nil
+	}
+	var retire []graphRule
+	for _, old := range res.Value {
+		if !strings.HasPrefix(old.DisplayName, "mail_cli_rule_") {
 			continue
 		}
-		if err := c.exportSingleRule(rule, i); err != nil {
-			return err
+		if old.ID == "" {
+			return fmt.Errorf("managed Outlook rule %q is missing its ID", old.DisplayName)
 		}
+		retire = append(retire, old)
+		report.Or(c.rep).Infof("Existing rule %q (%s) would be retired after successful replacement.\n", old.DisplayName, old.ID)
+	}
+	if len(retire) > 0 && !c.config.ForceLearn {
+		return fmt.Errorf("replacing %d managed Outlook rules requires explicit --force", len(retire))
+	}
+	if err := c.stageRules(plan, res.Value); err != nil {
+		return err
+	}
+	if err := c.deleteExistingMailCliRules(retire); err != nil {
+		return err
 	}
 
 	c.rep.Successf("Successfully exported local rules to Outlook.\n")
@@ -180,8 +193,8 @@ func (c *client) deleteExistingMailCliRules(rules []graphRule) error {
 		if !strings.HasPrefix(r.DisplayName, "mail_cli_rule_") {
 			continue
 		}
-		url := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messagerules/%s", r.ID)
-		req, err := http.NewRequest(http.MethodDelete, url, nil)
+		endpoint := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messagerules/%s", url.PathEscape(r.ID))
+		req, err := http.NewRequest(http.MethodDelete, endpoint, nil)
 		if err != nil {
 			return err
 		}
@@ -203,18 +216,53 @@ func (c *client) exportSingleRule(rule cfg_acc.Rule, index int) error {
 	if strings.TrimSpace(rule.List) != "" {
 		return nil // a list rule is applied by feral, never posted to Graph
 	}
-	destFolderID, err := c.getFolderID(rule.Label)
+	prepared, err := c.planRule(rule, index)
 	if err != nil {
-		if ensureErr := c.EnsureLabelExists(label.FromServer(rule.Label)); ensureErr != nil {
-			return fmt.Errorf("ensure destination folder %q for rule %d: %w", rule.Label, index+1, ensureErr)
+		return err
+	}
+	_, err = c.postRule(prepared)
+	return err
+}
+
+func (c *client) ruleExportPlan() ([]plannedRule, error) {
+	var plan []plannedRule
+	reportedListRule := false
+	for i, rule := range c.config.Rules {
+		if strings.TrimSpace(rule.List) != "" {
+			if !reportedListRule {
+				c.rep.Warnf("Note: list rules are applied by feral, not exported to the server\n")
+				reportedListRule = true
+			}
+			continue
 		}
-		destFolderID, err = c.getFolderID(rule.Label)
+		if rule.Internal || (rule.Sender == "" && rule.Subject == "") {
+			continue
+		}
+		prepared, err := c.planRule(rule, i)
 		if err != nil {
-			return fmt.Errorf("resolve destination folder %q for rule %d: %w", rule.Label, index+1, err)
+			return nil, err
 		}
+		plan = append(plan, prepared)
+	}
+
+	return plan, nil
+}
+
+type plannedRule struct {
+	index int
+	body  []byte
+}
+
+func (c *client) planRule(rule cfg_acc.Rule, index int) (plannedRule, error) {
+	if strings.TrimSpace(rule.Label) == "" {
+		return plannedRule{}, fmt.Errorf("rule %d has no destination", index+1)
+	}
+	destFolderID, err := c.folderIDCreating(label.FromServer(rule.Label))
+	if err != nil {
+		return plannedRule{}, fmt.Errorf("destination folder %q for rule %d: %w", rule.Label, index+1, err)
 	}
 	if destFolderID == "" {
-		return fmt.Errorf("destination folder %q for rule %d not found", rule.Label, index+1)
+		return plannedRule{}, fmt.Errorf("destination folder %q for rule %d not found", rule.Label, index+1)
 	}
 
 	payload := map[string]interface{}{
@@ -237,16 +285,57 @@ func (c *client) exportSingleRule(rule cfg_acc.Rule, index int) error {
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("failed to marshal rule %d: %w", index+1, err)
+		return plannedRule{}, fmt.Errorf("failed to marshal rule %d: %w", index+1, err)
 	}
 
+	return plannedRule{index: index, body: bodyBytes}, nil
+}
+
+// stageRules only rolls back IDs returned by this run. An ambiguous POST
+// cannot safely be undone by a name lookup, since prior rules use those names.
+func (c *client) stageRules(plan []plannedRule, existing []graphRule) error {
+	known := make(map[string]bool)
+	for _, r := range existing {
+		known[r.ID] = true
+	}
+	var staged []graphRule
+	for _, r := range plan {
+		id, err := c.postRule(r)
+		if err == nil && known[id] {
+			err = fmt.Errorf("server reused Outlook rule ID %q", id)
+		}
+		if err != nil {
+			rollback := c.deleteExistingMailCliRules(staged)
+			if rollback != nil {
+				return fmt.Errorf("%w (undoing newly created rules also failed: %v)", err, rollback)
+			}
+			return err
+		}
+		known[id] = true
+		staged = append(staged, graphRule{ID: id, DisplayName: fmt.Sprintf("mail_cli_rule_%d", r.index+1)})
+	}
+	return nil
+}
+
+func (c *client) postRule(rule plannedRule) (string, error) {
+	index, bodyBytes := rule.index, rule.body
 	cResp, cErr := c.client.Post("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messagerules", "application/json", bytes.NewReader(bodyBytes))
 	if cErr != nil {
-		return fmt.Errorf("failed to export rule %d: %w", index+1, cErr)
+		return "", fmt.Errorf("failed to export rule %d: %w", index+1, cErr)
 	}
-	err = graphActionAnswer(cResp, fmt.Sprintf("failed to export rule %d", index+1))
-	_ = cResp.Body.Close()
-	return err
+	defer cResp.Body.Close()
+	what := fmt.Sprintf("failed to export rule %d", index+1)
+	if cResp.StatusCode != http.StatusCreated && cResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%s: status %d: %s", what, cResp.StatusCode, readErrorBody(cResp.Body))
+	}
+	var created graphRule
+	if err := decodeGraphAnswer(cResp, what, &created); err != nil {
+		return "", err
+	}
+	if created.ID == "" || created.ID == "." || created.ID == ".." {
+		return "", fmt.Errorf("%s: missing created rule ID", what)
+	}
+	return created.ID, nil
 }
 
 func (c *client) DeleteFilter(id string) error {

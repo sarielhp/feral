@@ -47,7 +47,7 @@ func (m *tuiModel) renderScreener() string {
 		lines = append(lines, "")
 	}
 	lines = append(lines, screenerStatusLine(m, width), divider, footer)
-	return lipgloss.NewStyle().Background(bg).Width(width).Height(m.height).Render(strings.Join(lines, "\n"))
+	return lipgloss.NewStyle().Background(bg).Width(width).Height(max(1, m.height-m.errorBannerRows())).Render(strings.Join(lines, "\n"))
 }
 
 func screenerHeaderText(s *screenerState) string {
@@ -122,7 +122,7 @@ func screenerRow(g screenerGroup, selected bool, senderW, countW, subjectW int, 
 }
 
 func screenerStatusLine(m *tuiModel, width int) string {
-	if m.saveStatus == "" {
+	if !m.saveStatusFresh() {
 		return ""
 	}
 	style := lipgloss.NewStyle().Foreground(lipgloss.Color("#88c0d0")).Bold(true)

@@ -24,8 +24,10 @@ func SendCmd(session *Session) clihelp.Command {
 		Group:       "Messages",
 		Description: "Send an email directly or from stdin.",
 		LongDescription: "Send an email via configured account or standard input pipe, with optional attachments and Cc/Bcc recipients. " +
-			"Without -s, and with an LLM endpoint configured, the subject line is written by the model from the body and the " +
-			"attachment names and printed before the send; set llm_auto_subject to false to keep sending without one. " +
+			"Without -s the subject line is guessed on this machine and printed before the send: the file name when the " +
+			"body says little more than \"attached\", \"Zoom link\" or the link's host and path for a bare link, else the " +
+			"first sentence. No model is asked here, so nothing waits on one; nothing is guessed for an --encrypt message, " +
+			"whose subject PGP leaves in the clear. Set llm_auto_subject to false to send without one. " +
 			"The account's signature (`account signature`) is appended under a \"-- \" line unless the body already has " +
 			"such a line or --no-signature is given; a --raw message is sent as it is. " +
 			"--from sends as the account's primary address or a send-as address (`account send-as import` or `account send-as add`); " +
@@ -34,7 +36,7 @@ func SendCmd(session *Session) clihelp.Command {
 			{Heading: "Sending later (--at)", Text: "With --at the message is built now, queued in the outbox with a due time, " +
 				"and sent by the first outbox flush at or after it: feral watch flushes after every clean poll, or run " +
 				"msg outbox flush from cron. The TUI never flushes, so with neither running the message waits; " +
-				"msg outbox ls shows when each one is due. Times are local: \"2026-11-20 08:00\", \"+2h\", \"+30m\", " +
+				"msg outbox ls shows when each one is due. Times are local: \"+2h\", \"+30m\", " +
 				"\"+1d\", \"today 17:00\", \"tomorrow 8am\" -- as in feral msg send --at \"tomorrow 8am\" -s Status boss " +
 				"< status.txt. A time already past is refused. Like --queue, --at is refused under --read-only."},
 		},
@@ -70,7 +72,7 @@ func SendCmd(session *Session) clihelp.Command {
 			{Line: `feral msg send -s "Quick update" --body "Everything on track" boss@company.com`, Description: "Send quick email with inline body"},
 			{Line: `feral msg send -s "Report" -a report.pdf -c team@company.com boss < body.txt`, Description: "Send with attachment, CC, and alias"},
 			{Line: `feral msg send -s "Dry run test" --dry-run user@example.com < body.txt`, Description: "Preview RFC822 message without sending"},
-			{Line: `feral msg send -a report.pdf boss`, Description: "Send a file with \"See attachment.\" as the body and an LLM-written subject"},
+			{Line: `feral msg send -a report.pdf boss`, Description: "Send a file with \"See attachment.\" as the body and its name as the subject"},
 			{Line: `feral msg send --raw < patch.eml`, Description: "Send pre-formatted RFC822 message directly (git send-email mode)"},
 		},
 	}
@@ -137,7 +139,7 @@ func runSend(session *Session, recipients []string) error {
 		PgpKeyID:    flagSendPgpKey,
 		From:        flagSendFrom,
 	}
-	fillSubjectFromLLM(session, &opts)
+	fillSubject(session, &opts)
 
 	return session.send().Send(session.Config, opts)
 }

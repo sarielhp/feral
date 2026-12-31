@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 
+	"github.com/sarielhp/feral/cache/folderindex"
 	"github.com/sarielhp/feral/cfg_g"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
@@ -20,7 +21,7 @@ import (
 // sameFolder reports whether two folder names are one folder, as the cache
 // keys them ("INBOX" and "Inbox" are one).
 func sameFolder(a, b string) bool {
-	return cfg_g.SanitizeLabelForCache(a) == cfg_g.SanitizeLabelForCache(b)
+	return folderindex.SameFolder(a, b)
 }
 
 // offersCopyToOwnInbox reports whether F5 lists the copy to this account's

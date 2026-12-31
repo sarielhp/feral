@@ -578,12 +578,13 @@ func (AccountService) MigrateOutlookIDs(ctx context.Context, config *cfg_g.Confi
 		return outlookids.Report{}, err
 	}
 	return outlookids.Migrate(ctx, outlookids.Options{
-		Account:     ids.Account,
-		AccountName: acc.Name,
-		CacheRoot:   config.CacheRoot,
-		Translate:   ids.Translate,
-		Verify:      ids.Verify,
-		Build:       app.Version,
+		Account:       ids.Account,
+		LegacyAccount: ids.LegacyAccount,
+		AccountName:   acc.Name,
+		CacheRoot:     config.CacheRoot,
+		Translate:     ids.Translate,
+		Verify:        ids.Verify,
+		Build:         app.Version,
 	})
 }
 

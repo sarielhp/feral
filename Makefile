@@ -1,7 +1,7 @@
 # Every target delegates to the canonical commands in tools/; the project
 # contract they read is tools/settings.rb. Use tools/commit directly for
 # messages with shell metacharacters.
-.PHONY: all build gate check ci lint snapshot commit bump install release test test-live interactive interactive-live interactive-monkey interactive-check fuzz screens audit review static-analysis push clean
+.PHONY: all build gate check ci lint snapshot commit bump install release test test-live test-live-fuzz interactive interactive-live interactive-monkey interactive-check fuzz screens audit review static-analysis push clean
 
 all: build
 
@@ -43,6 +43,10 @@ test:
 test-live:
 	ruby tools/test_live.rb
 
+LIVE_FUZZ_STEPS ?= 20
+test-live-fuzz:
+	ruby tools/test_live.rb --fuzz $(LIVE_FUZZ_STEPS) $(if $(LIVE_FUZZ_SEED),--seed $(LIVE_FUZZ_SEED)) $(if $(ACCOUNT),-A $(ACCOUNT))
+
 # Drives the TUI in kitty on a private Xvfb display; too slow for the gate.
 # Fails, naming the packages, when a required tool is missing.
 interactive:
@@ -78,9 +82,10 @@ fuzz:
 # under $(SCREENS_DIR) to read by eye.
 SCREENS_DIR ?= /tmp/$(USER)/feral/screens
 screens:
-	rm -rf $(SCREENS_DIR)
-	FERAL_SCREENS_DIR=$(SCREENS_DIR) go test ./tui/ -run TestScreens -count=1
-	@echo "screens written to $(SCREENS_DIR)"
+	@set -e; mkdir -p -- "$(SCREENS_DIR)"; \
+	out=$$(mktemp -d -- "$(SCREENS_DIR)/run-XXXXXXXX"); \
+	FERAL_SCREENS_DIR="$$out" go test ./tui/ -run TestScreens -count=1; \
+	echo "screens written to $$out"
 
 audit:
 	tools/go-audit --strict --quiet .

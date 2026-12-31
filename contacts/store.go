@@ -29,7 +29,16 @@ func DefaultPath(config *cfg_g.Config) string {
 
 // LoadBook reads the Book from the specified JSON file, or returns an empty Book if not found.
 func LoadBook(path string) (*Book, error) {
-	return loadJSONFile(path, "contacts", NewBook)
+	book, err := loadJSONFile(path, "contacts", NewBook)
+	if err != nil {
+		return nil, err
+	}
+	if book.AliasStamps != nil {
+		if err := fileformat.CheckAt(path, book.AliasStamps.Format, AliasStampsFormat); err != nil {
+			return nil, err
+		}
+	}
+	return book, nil
 }
 
 // loadJSONFile reads a JSON document into a new T, returning an empty one when
@@ -79,45 +88,39 @@ func SaveBook(path string, book *Book) error {
 // returns an error nothing is written and the error is returned. Returns the
 // book as saved.
 func Update(path string, change func(*Book) error) (*Book, error) {
-	if cfg_g.LocalWritesForbidden() {
-		return nil, fmt.Errorf("contacts %s: %w", path, cfg_g.ErrLocalWriteForbidden)
-	}
-	release, err := dirlock.GuardFile(path)
-	defer release()
-	if err != nil {
-		return nil, fmt.Errorf("lock contacts file %s: %w", path, err)
-	}
-	book, err := LoadBook(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := change(book); err != nil {
-		return nil, err
-	}
-	if err := SaveBook(path, book); err != nil {
-		return nil, err
-	}
-	return book, nil
+	return updateBook(path, func(book *Book) error {
+		if ensureStamps(book) {
+			reconcileStamps(book)
+		}
+		before := userAliases(book)
+		if err := change(book); err != nil {
+			return err
+		}
+		after := userAliases(book)
+		stampChanges(book, before, after)
+		retryPending(book)
+		return nil
+	})
 }
 
-// UpdateSource replaces contacts matching sourcePrefix with the given newContacts,
+// UpdateSource replaces contacts matching source with the given newContacts,
 // leaving all contacts from other sources intact. What the user added to a
 // replaced contact -- aliases, notes, edits -- is not the source's to drop:
 // it moves to the contact now standing for the same person, or to a manual
 // contact when none does. A contact the user hid stays hidden.
-func UpdateSource(book *Book, sourcePrefix string, newContacts []Contact) {
-	kept, replaced := splitBySource(book.Contacts, sourcePrefix)
-	keptHidden, oldHidden := splitBySource(book.Hidden, sourcePrefix)
+func UpdateSource(book *Book, source string, newContacts []Contact) {
+	kept, replaced := splitBySource(book.Contacts, source)
+	keptHidden, oldHidden := splitBySource(book.Hidden, source)
 	fresh, stillHidden := keepHidden(slices.Clone(newContacts), oldHidden)
 	book.Contacts = carryUserEdits(slices.Concat(kept, fresh), replaced)
 	book.Hidden = slices.Concat(keptHidden, stillHidden)
 	book.Updated = time.Now().UTC()
 }
 
-// splitBySource separates the contacts from sourcePrefix from the rest.
-func splitBySource(list []Contact, sourcePrefix string) (others, matching []Contact) {
+// splitBySource separates the contacts from source from the rest.
+func splitBySource(list []Contact, source string) (others, matching []Contact) {
 	for _, c := range list {
-		if strings.HasPrefix(c.Source, sourcePrefix) {
+		if c.Source == source {
 			matching = append(matching, c)
 			continue
 		}

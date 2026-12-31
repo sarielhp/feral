@@ -53,7 +53,7 @@ func TestPendingRead_SyncKeepsLocalMark(t *testing.T) {
 func TestPendingRead_ConfirmedIsNotRetriedButStillProtected(t *testing.T) {
 	acc := cachedir.At(t.TempDir())
 	_ = MarkIDsRead(acc, []email.ID{"r"}, nil)
-	if err := ConfirmReads(acc, []email.ID{"r"}); err != nil {
+	if err := LoadPendingReads(acc).Finish(acc, []email.ID{"r"}, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := LoadPendingReads(acc); len(got) != 0 {
@@ -90,14 +90,14 @@ func TestPendingRead_RetryFailuresDropTheMark(t *testing.T) {
 	acc := cachedir.At(t.TempDir())
 	_ = MarkIDsRead(acc, []email.ID{"r"}, nil)
 	for i := 1; i < PendingReadMaxTries; i++ {
-		if err := NoteReadRetryFailed(acc, []email.ID{"r"}); err != nil {
+		if err := LoadPendingReads(acc).Finish(acc, []email.ID{"r"}, false); err != nil {
 			t.Fatal(err)
 		}
 		if got := LoadPendingReads(acc)["r"].Tries; got != i {
 			t.Fatalf("after %d failures tries = %d", i, got)
 		}
 	}
-	_ = NoteReadRetryFailed(acc, []email.ID{"r"})
+	_ = LoadPendingReads(acc).Finish(acc, []email.ID{"r"}, false)
 	if got := LoadPendingReads(acc); len(got) != 0 {
 		t.Errorf("a mark that failed %d times is still pending: %v", PendingReadMaxTries, got)
 	}

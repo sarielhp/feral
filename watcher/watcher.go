@@ -63,12 +63,17 @@ func (o Options) normalized() Options {
 // Deps is what the watcher needs from the layers around it. Every field is
 // supplied by the caller, so the package names no backend and prints nothing.
 type Deps struct {
+	preview  *State // dry-run watermark scoped to a single watcher
 	Config   *cfg_g.Config
 	Reporter report.Reporter
 
 	// ClientFor builds a reader for one account. It is how the watcher reaches
 	// a backend without importing one.
 	ClientFor func(acc cfg_acc.AccountConfig) (mailclient.Reader, error)
+	// Reload, called before each poll but the first, puts the accounts as
+	// they are on disk into Config and reports whether they changed. Nil
+	// keeps the accounts Run started with.
+	Reload func() (bool, error)
 
 	// Flush sends whatever the offline outbox holds. Nil skips it.
 	Flush func() error
@@ -112,6 +117,9 @@ type Deps struct {
 	// screenTracker remembers which screening refusals this run has
 	// already reported; Run sets it.
 	screenTracker *screenTracker
+	// quiet names the accounts whose first poll has yet to succeed under
+	// Options.QuietFirstPoll; Run sets it.
+	quiet quietAccounts
 }
 
 // clientCache keeps one client per account across polls, so a poll costs
@@ -165,11 +173,19 @@ func Run(ctx context.Context, deps Deps, opts Options) error {
 	if deps.Config == nil {
 		return cfg_g.ErrNoAccounts
 	}
-	release, err := HoldWatchLock(deps.Config.CacheRoot)
-	if err != nil {
-		return err
+	if deps.Config.DryRun {
+		state, err := LoadState(deps.Config.CacheRoot)
+		if err != nil {
+			return err
+		}
+		deps.preview = state
+	} else {
+		release, err := HoldWatchLock(deps.Config.CacheRoot)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
-	defer release()
 	now := deps.Now
 	if now == nil {
 		now = time.Now
@@ -185,7 +201,7 @@ func Run(ctx context.Context, deps Deps, opts Options) error {
 		}
 	}
 	deps.clients = &clientCache{clients: map[string]mailclient.Reader{}}
-	deps.relays = &relayTracker{alerted: map[string]time.Time{}}
+	deps.relays = &relayTracker{alerted: map[string]time.Time{}, badSince: map[string]time.Time{}}
 	deps.screenTracker = &screenTracker{warned: map[string]bool{}}
 	accounts, err := watchedAccounts(deps.Config, opts.Account)
 	if err != nil {
@@ -193,16 +209,14 @@ func Run(ctx context.Context, deps Deps, opts Options) error {
 	}
 	rep.Infof("watch: polling %d account(s) every %s", len(accounts), opts.Interval)
 
+	if opts.QuietFirstPoll {
+		deps.quiet = newQuietAccounts(accounts)
+	}
 	wait := opts.Interval
-	quiet := opts.QuietFirstPoll
 	for {
-		cycleOpts, cycleNotifier := opts, notifier
-		if quiet {
-			cycleOpts.OnMail, cycleNotifier = "", recordOnly{rep}
-		}
 		wakeSnoozed(ctx, deps, rep, now)
 		checkFollowUps(ctx, deps, rep, now)
-		err := pollOnce(ctx, deps, cycleOpts, rep, cycleNotifier, accounts, now)
+		err := pollOnce(ctx, deps, opts, rep, notifier, accounts, now)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -211,13 +225,39 @@ func Run(ctx context.Context, deps Deps, opts Options) error {
 			rep.Warnf("watch: %v", err)
 			wait = backoff(wait)
 		} else {
-			quiet = false
 			wait = opts.Interval
 		}
 		if !sleep(ctx, wait) {
 			return nil
 		}
+		accounts = deps.reloaded(rep, opts, accounts)
 	}
+}
+
+// reloaded is the accounts to poll next: those on disk if they changed, else
+// accounts. A configuration that cannot be read, or that no longer has the one
+// account watched, is reported and changes nothing.
+func (d Deps) reloaded(rep report.Reporter, opts Options, accounts []cfg_acc.AccountConfig) []cfg_acc.AccountConfig {
+	if d.Reload == nil {
+		return accounts
+	}
+	changed, err := d.Reload()
+	if err != nil {
+		rep.Warnf("watch: the changed configuration cannot be used yet: %v", err)
+		return accounts
+	}
+	if !changed {
+		return accounts
+	}
+	fresh, err := watchedAccounts(d.Config, opts.Account)
+	if err != nil {
+		rep.Warnf("watch: %v", err)
+		return accounts
+	}
+	// The clients were built from the old settings.
+	clear(d.clients.clients)
+	rep.Infof("watch: the configuration changed; polling %d account(s)", len(fresh))
+	return fresh
 }
 
 // watchedAccounts resolves which accounts to poll: the named one, or all of
@@ -255,12 +295,45 @@ func pollOnce(ctx context.Context, deps Deps, opts Options, rep report.Reporter,
 			checkRelay(ctx, deps, rep, account, now())
 			continue
 		}
-		if err := checkAccount(ctx, deps, opts, rep, notifier, account, now); err != nil {
+		accountOpts, accountNotifier := deps.quiet.apply(account.Name, opts, notifier, rep)
+		if err := checkAccount(ctx, deps, accountOpts, rep, accountNotifier, account, now); err != nil {
 			rep.Warnf("watch: %s: %v", account.Name, err)
 			errs = append(errs, fmt.Errorf("%s: %w", account.Name, err))
+			continue
 		}
+		deps.quiet.done(account.Name)
 	}
 	return errors.Join(errs...)
+}
+
+// quietAccounts holds, under Options.QuietFirstPoll, the accounts whose
+// first poll has not yet succeeded. Each leaves it on its own first success:
+// it used to be one flag for the whole watcher, cleared only by a cycle in
+// which every account succeeded, so one account that kept failing kept every
+// other account recording its new mail without a word for the whole session.
+type quietAccounts map[string]bool
+
+func newQuietAccounts(accounts []cfg_acc.AccountConfig) quietAccounts {
+	q := quietAccounts{}
+	for _, account := range accounts {
+		q[account.Name] = true
+	}
+	return q
+}
+
+// apply returns the options and notifier to poll the account with: a quiet
+// account runs no --on-mail hook and only records what it finds.
+func (q quietAccounts) apply(name string, opts Options, notifier Notifier, rep report.Reporter) (Options, Notifier) {
+	if !q[name] {
+		return opts, notifier
+	}
+	opts.OnMail = ""
+	return opts, recordOnly{rep}
+}
+
+// done ends the account's quiet poll.
+func (q quietAccounts) done(name string) {
+	delete(q, name)
 }
 
 // checkAccount polls one account: list the newest messages in its inbox, work out which
@@ -278,12 +351,26 @@ func checkAccount(ctx context.Context, deps Deps, opts Options, rep report.Repor
 	}
 
 	root := deps.Config.CacheRoot
-	state, err := readState(root)
-	if err != nil {
-		return err
+	state := deps.preview
+	if state == nil {
+		load := readState
+		if deps.Config.DryRun {
+			load = LoadState
+		}
+		state, err = load(root)
+		if err != nil {
+			return err
+		}
+	}
+	record := func() error {
+		if deps.Config.DryRun {
+			state.MarkSeen(account.Name, ids, now())
+			return nil
+		}
+		return commitSeen(root, account.Name, ids, now())
 	}
 	if !state.Known(account.Name) {
-		if err := commitSeen(root, account.Name, ids, now()); err != nil {
+		if err := record(); err != nil {
 			return err
 		}
 		rep.Infof("watch: %s: first run; recorded %d existing message(s) without notifying",
@@ -303,7 +390,7 @@ func checkAccount(ctx context.Context, deps Deps, opts Options, rep report.Repor
 		// Leave the watermark alone, so the next watcher announces them.
 		return nil
 	}
-	return commitSeen(root, account.Name, ids, now())
+	return record()
 }
 
 // recordOnly is the notifier of a quiet first poll: what it is handed is

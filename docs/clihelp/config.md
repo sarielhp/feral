@@ -27,6 +27,7 @@ feral config [subcommand]
 | [check (validate)](config-check.md) | Validate config, DNS, and Bogofilter. |
 | [pull](config-pull.md) | Add settings missing here from another host. |
 | [sync](config-sync.md) | Sync settings through a shared directory. |
+| [machine](config-machine.md) | Register the machines to sync aliases with. |
 | [llm](config-llm.md) | Test the configured LLM endpoint. |
 
 ## Flags

@@ -306,6 +306,13 @@ func runMboxMergeMode(w io.Writer, srcPath, destPath string, dryRun bool) error 
 		return fmt.Errorf("cannot merge file into itself")
 	}
 
+	if !dryRun {
+		release, err := lockArchive(destPath)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	if _, err := ValidateMboxFile(srcPath); err != nil {
 		return fmt.Errorf("pre-validation failed for source mbox %q: %w", srcPath, err)
 	}
@@ -417,53 +424,21 @@ func filterNewMessages(srcMsgs, destMsgs []mboxEntry) []mboxEntry {
 }
 
 func executeMerge(w io.Writer, destPath string, destMsgs, newMsgs []mboxEntry) error {
-	tmpPath := destPath + ".tmp"
-	success := false
-	defer func() {
-		if !success {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := writeMergedTempFile(tmpPath, destPath, newMsgs); err != nil {
-		return fmt.Errorf("failed to write merged file: %w", err)
-	}
-
-	if err := postValidateMerge(tmpPath, destPath, len(destMsgs), newMsgs); err != nil {
+	err := replaceArchive(destPath, func(tmp *os.File) error {
+		return writeMergedTempFile(tmp, destPath, newMsgs)
+	}, func(path string) error { return postValidateMerge(path, destPath, len(destMsgs), newMsgs) })
+	if err != nil {
 		return err
 	}
-
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return fmt.Errorf("failed to atomically replace destination file: %w", err)
-	}
-	success = true
-
 	total := len(destMsgs) + len(newMsgs)
 	fmt.Fprintf(w, "%s Successfully merged %d message(s) into %s (total: %d messages)\n", app.PrefixSuccess, len(newMsgs), destPath, total)
 	return nil
 }
 
-func writeMergedTempFile(tmpPath, destPath string, newMsgs []mboxEntry) error {
-	destBytes, err := os.ReadFile(destPath)
-	if err != nil {
+func writeMergedTempFile(tmpFile *os.File, destPath string, newMsgs []mboxEntry) error {
+	if err := copyExistingArchive(tmpFile, destPath); err != nil {
 		return err
 	}
-
-	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	defer tmpFile.Close()
-
-	if _, err := tmpFile.Write(destBytes); err != nil {
-		return err
-	}
-	if len(destBytes) > 0 && destBytes[len(destBytes)-1] != '\n' {
-		if _, err := tmpFile.Write([]byte("\n")); err != nil {
-			return err
-		}
-	}
-
 	for _, msg := range newMsgs {
 		if _, err := tmpFile.WriteString(msg.envelope); err != nil {
 			return err
@@ -478,7 +453,7 @@ func writeMergedTempFile(tmpPath, destPath string, newMsgs []mboxEntry) error {
 		}
 	}
 
-	return tmpFile.Sync()
+	return nil
 }
 
 func postValidateMerge(tmpPath, destPath string, origDestCount int, newMsgs []mboxEntry) error {

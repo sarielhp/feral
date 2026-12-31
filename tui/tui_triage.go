@@ -90,12 +90,8 @@ func (m *tuiModel) triageShowCurrent() tea.Cmd {
 	em := m.emails[m.eIdx]
 	m.selectedID = em.ID
 	var cmds []tea.Cmd
-	if !em.IsRead {
-		m.emails[m.eIdx].IsRead = true
-		m.noteRead(em.ID, true)
-		if cmd := m.markAsReadCmd(em.ID); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
+	if cmd := m.markReadOnOpen(m.eIdx); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
 	m.vp.GotoTop()
 	m.vp.SetContent("")
@@ -157,6 +153,11 @@ func (m *tuiModel) triageRestoreAfterUndo(batches []undoBatch) email.ID {
 	if folder == "" {
 		folder = m.currentF
 	}
+	return undoRestoredID(batches, folder)
+}
+
+// undoRestoredID is the first message an undo moved back into folder.
+func undoRestoredID(batches []undoBatch, folder string) email.ID {
 	for _, b := range batches {
 		restoredHere := isUnifiedInbox(folder) || strings.EqualFold(b.to.String(), folder)
 		if len(b.ids) > 0 && len(b.flagged) == 0 && b.to.String() != "" && restoredHere {

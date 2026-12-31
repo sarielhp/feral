@@ -219,7 +219,7 @@ func TestTUI_Compose_WarnEmptySubjectOrBody(t *testing.T) {
 
 	// View rendering should show warning dialog
 	rendered := m2.renderComposeScreen()
-	if !strings.Contains(rendered, "WARNING: EMPTY EMAIL FIELDS") {
+	if !strings.Contains(rendered, "Send anyway?") || !strings.Contains(rendered, "Subject is empty") {
 		t.Errorf("expected warning dialog in rendered view, got:\n%s", rendered)
 	}
 

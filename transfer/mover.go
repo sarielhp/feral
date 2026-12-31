@@ -4,7 +4,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/sarielhp/feral/cache"
+	"github.com/sarielhp/feral/cache/msg"
 	"github.com/sarielhp/feral/email"
 	"github.com/sarielhp/feral/label"
 	"github.com/sarielhp/feral/mailclient"
@@ -95,8 +98,9 @@ type Mover struct {
 	opts     Options
 	dests    FolderCache
 	ensured  map[label.Folder]bool
-	journal  *Journal  // nil when copying, or when nothing may be recorded
-	pending  []Removal // confirmed and owed a removal, under Defer
+	journal  *Journal          // nil when copying, or when nothing may be recorded
+	pending  []Removal         // confirmed and owed a removal, under Defer
+	read     map[email.ID]bool // the source's read marks, once needed
 }
 
 // NewMover prepares a transfer from source on src to dst. With a Remover it
@@ -177,7 +181,7 @@ func (m *Mover) Copy(it Item) Result {
 	if err != nil {
 		return failed(StageUpload, err)
 	}
-	m.dests.For(it.Dest).Add(srcID, destID, it.Parsed)
+	m.dests.forClient(m.dst, it.Dest).Add(srcID, destID, it.Parsed)
 	return Result{DestID: destID}
 }
 
@@ -192,22 +196,33 @@ func (m *Mover) Move(it Item) Result {
 	}
 	srcID := m.sourceMatchID(it.ID)
 	exists := InDest(m.dst, it.Dest, srcID, it.Parsed, m.dests)
-	var destID email.ID
+	hash := ContentHash(it.Raw)
+	if hash == "" {
+		return failed(StageConfirm, errors.New("missing source bytes"))
+	}
+	idx := m.dests.forClient(m.dst, it.Dest)
+	destID, identical := idx.contents[hash]
+	if exists && !identical {
+		return failed(StageConfirm, fmt.Errorf("matching identity in %s but different or unverified bytes: %w", it.Dest, ErrLeftInPlace))
+	}
 	if !exists {
 		var err error
 		if destID, err = m.copyOrUpload(it); err != nil {
 			return failed(StageUpload, err)
 		}
 		if destID == "" {
-			if confirmed, err := Confirm(m.dst, it.Dest, srcID, it.Parsed); !confirmed || err != nil {
+			if destID, err = m.confirmContent(it.Dest, hash); err != nil {
 				return failed(StageConfirm, err)
 			}
 		}
-		m.dests.For(it.Dest).Add(srcID, destID, it.Parsed)
+		idx.Add(srcID, destID, it.Parsed)
+		idx.contents[hash] = destID
 	}
 
 	removal := Removal{ID: it.ID, Hash: ContentHash(it.Raw)}
-	m.record(Entry{SourceFolder: m.source.String(), SourceID: string(it.ID), DestID: string(destID), DestFolder: it.Dest.String(), Hash: removal.Hash})
+	if err := m.record(Entry{SourceFolder: m.source.String(), SourceID: string(it.ID), DestID: string(destID), DestFolder: it.Dest.String(), Hash: removal.Hash}); err != nil {
+		return failed(StageRemove, fmt.Errorf("saving delivery receipt: %w", err))
+	}
 	if m.opts.Defer {
 		m.pending = append(m.pending, removal)
 		return Result{Existed: exists, DestID: destID}
@@ -256,22 +271,37 @@ func (m *Mover) Flush() (removed, kept []email.ID, err error) {
 	return removed, kept, nil
 }
 
+// A header match alone cannot authorize removal after an upload without an ID.
+func (m *Mover) confirmContent(dest label.Folder, hash string) (email.ID, error) {
+	delay := ConfirmRetryDelay
+	for attempt := 0; attempt < MaxConfirmRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+		idx, ok := buildFolderIndex(m.dst, dest)
+		if id := idx.contents[hash]; ok && id != "" {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("uploaded bytes not confirmed in %s: %w", dest, ErrLeftInPlace)
+}
+
 // ContentHash is the hex SHA-256 of a message's raw bytes, as a Removal and
 // the journal carry it.
 func ContentHash(raw []byte) string {
-	if raw == nil {
+	if len(raw) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
-// record and forget write the journal when there is one. A journal write that
-// fails does not stop the transfer: the journal only shortens the work of a
-// rerun, which dedup on the destination already makes safe.
-func (m *Mover) record(e Entry) {
+// record must persist the delivery receipt before the source can be removed.
+func (m *Mover) record(e Entry) error {
 	if m.journal != nil {
-		_ = m.journal.RecordUpload(e)
+		return m.journal.RecordUpload(e)
 	}
+	return nil
 }
 
 func (m *Mover) forget(folder, id string) {
@@ -312,7 +342,46 @@ func (m *Mover) copyOrUpload(it Item) (email.ID, error) {
 		}
 		return it.ID, err
 	}
-	return m.dst.UploadRawEmail(it.Raw, it.Dest)
+	destID, err := m.dst.UploadRawEmail(it.Raw, it.Dest)
+	if err == nil && destID != "" {
+		m.carryMarks(it.ID, destID)
+	}
+	return destID, err
+}
+
+// carryMarks gives an uploaded message the marks the source has on it: unread,
+// and the star. A server files an upload as read, so new mail moved to another
+// account was never seen as new there. A mark that cannot be set is reported,
+// never a failed transfer. A file account's read state is feral's own record,
+// in which old mail nobody opened here is unread, so nothing is carried from
+// one.
+func (m *Mover) carryMarks(srcID, destID email.ID) {
+	cfg := m.src.Config()
+	if cfg == nil || cfg.AccountCache.IsZero() || m.src.Capabilities().RemoveByDelete {
+		return
+	}
+	if m.read == nil {
+		m.read = cache.LoadReadState(cfg.AccountCache)
+	}
+	ids := []email.ID{destID}
+	if !m.read[srcID] {
+		if err := m.dst.MarkAsUnread(ids); err != nil {
+			m.opts.Reporter.Warnf("%s arrived marked as read: %v\n", destID, err)
+		}
+	}
+	if info, err := msg.GetInfo(cfg.AccountCache, srcID); err == nil && info.Flagged {
+		if err := m.dst.SetFlagged(ids, true); err != nil {
+			m.opts.Reporter.Warnf("%s arrived without its star: %v\n", destID, err)
+		}
+	}
+}
+
+func removalIDs(msgs []Removal) []email.ID {
+	ids := make([]email.ID, len(msgs))
+	for i, msg := range msgs {
+		ids[i] = msg.ID
+	}
+	return ids
 }
 
 // Recover finishes the removals an interrupted run left in j, one batch per
@@ -327,6 +396,10 @@ func Recover(j *Journal, remove Remover, rep report.Reporter) {
 	byFolder := make(map[string][]Entry)
 	var order []string
 	for _, e := range pending {
+		if !e.Verified {
+			rep.Warnf("Holding legacy removal %s in %s without proof of delivery; verify both copies before retrying the move", e.SourceID, e.SourceFolder)
+			continue
+		}
 		if _, seen := byFolder[e.SourceFolder]; !seen {
 			order = append(order, e.SourceFolder)
 		}
@@ -342,7 +415,17 @@ func Recover(j *Journal, remove Remover, rep report.Reporter) {
 		// A source the server no longer has is removed already: the run
 		// that recorded it may have got as far as that, and the trash
 		// been emptied since. Kept, it would fail every run from now on.
-		if _, err := remove(label.FromServer(folder), msgs); err != nil && !errors.Is(err, mailclient.ErrMessageGone) {
+		_, err := remove(label.FromServer(folder), msgs)
+		var partial *mailclient.PartialMoveError
+		if errors.As(err, &partial) && len(msgs) > 1 {
+			accepted := mailclient.AcceptedIDs(removalIDs(msgs), err)
+			for _, id := range accepted {
+				_ = j.RecordDeleted(folder, string(id))
+			}
+			rep.Warnf("Held %d failed removals in %s for individual reconciliation: %v", len(partial.Failed), folder, err)
+			continue
+		}
+		if err != nil && !errors.Is(err, mailclient.ErrMessageGone) {
 			rep.Warnf("Failed to delete %d message(s) from %s during journal recovery: %v", len(msgs), folder, err)
 			continue
 		}

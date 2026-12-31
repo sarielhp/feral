@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/sarielhp/feral/cfg_acc"
 	"github.com/sarielhp/feral/email"
@@ -62,27 +61,7 @@ func resolveMessageFolder(srv *gmailapi.Service, msgID email.ID, idToName map[st
 	if err != nil || len(meta.LabelIds) == 0 {
 		return "INBOX"
 	}
-	var candidateFolders []string
-	for _, lid := range meta.LabelIds {
-		name := idToName[lid]
-		if name == "" {
-			name = lid
-		}
-		if ignoredGmailLabels[name] || strings.HasPrefix(name, "CATEGORY_") {
-			continue
-		}
-		candidateFolders = append(candidateFolders, name)
-	}
-
-	for _, c := range candidateFolders {
-		if !gmailSystemLabels[c] {
-			return c
-		}
-	}
-	if len(candidateFolders) > 0 {
-		return candidateFolders[0]
-	}
-	return "INBOX"
+	return resolveFolderFromLabels(meta.LabelIds, idToName)
 }
 
 // fetchLatestAccountEmailsREST fetches the latest N emails across the entire Gmail account in a single query.

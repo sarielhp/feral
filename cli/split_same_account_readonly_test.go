@@ -41,7 +41,7 @@ func TestExecuteSplitMoveSameAccountReadOnlyReportsWouldMove(t *testing.T) {
 	session := &Session{Config: &cfg_g.Config{Paths: cfg_g.Paths{CacheRoot: root}}, Out: &out, Err: &errBuf}
 
 	err := executeSplitMove(session, src, src, []email.ID{"m1"},
-		label.FromServer("INBOX"), label.FromServer("Receipts"), cachedir.At(srcDir), "src:INBOX", "src:Receipts")
+		label.FromServer("INBOX"), label.FromServer("Receipts"), "src:INBOX", "src:Receipts")
 	if strings.Contains(errBuf.String(), "Successfully moved/removed") {
 		t.Errorf("same-account split on a read-only account claimed success for a simulated move (err=%v):\n%s", err, errBuf.String())
 	}
